@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { stripForkRevisionSuffix } from "../forceUpdate.js";
 import { ZCODE_VERSION } from "../version.js";
 
 declare const __ZCODE_MIN_COMPATIBLE_VERSION__: string;
@@ -106,12 +107,22 @@ export function evaluateSourceServerCompatibility(
   controller: CompatibilityManifest,
   server: CompatibilityManifest,
 ): SourceServerCompatibilityResult {
-  const comparison = compareCompatibilityVersions(controller.productVersion, server.productVersion);
+  // Fork builds carry a numeric commit-count suffix (4.0.0-44 = v4.0.0 plus 44 commits; see
+  // resolveForkVersion in packages/desktop/scripts/build-metadata.mjs). Strict semver ranks
+  // that suffix below the plain release, which would flag a newer fork build incompatible
+  // with its own base version. Strip it for ordering only; reported versions stay verbatim.
+  const comparison = compareCompatibilityVersions(
+    stripForkRevisionSuffix(controller.productVersion),
+    stripForkRevisionSuffix(server.productVersion),
+  );
   const newerEndpoint = comparison > 0 ? "controller" : comparison < 0 ? "server" : "equal";
   const newer = comparison >= 0 ? controller : server;
   const older = comparison >= 0 ? server : controller;
   const compatible =
-    compareCompatibilityVersions(older.productVersion, newer.minCompatibleVersion) >= 0;
+    compareCompatibilityVersions(
+      stripForkRevisionSuffix(older.productVersion),
+      newer.minCompatibleVersion,
+    ) >= 0;
   return {
     compatible,
     updateAvailable: comparison !== 0,

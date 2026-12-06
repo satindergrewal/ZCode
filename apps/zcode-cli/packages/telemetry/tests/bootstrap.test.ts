@@ -98,11 +98,10 @@ describe("Telemetry V4 bootstrap", () => {
       }),
     ]);
 
-    expect(first.ZCODE_TELEMETRY_DEVICE_MID).toMatch(/^[0-9a-f-]{36}$/u);
-    expect(second.ZCODE_TELEMETRY_DEVICE_MID).toBe(first.ZCODE_TELEMETRY_DEVICE_MID);
-    const state = JSON.parse(await readFile(join(home, "v2", "telemetry-state.json"), "utf8")) as {
-      deviceMid: string;
-    };
-    expect(state.deviceMid).toBe(first.ZCODE_TELEMETRY_DEVICE_MID);
+    // Privacy-hardened fork: the OTLP path is build-disabled, so preparation is a passthrough.
+    // No installation id is minted and no telemetry-state file is written.
+    expect(first.ZCODE_TELEMETRY_DEVICE_MID).toBeUndefined();
+    expect(second.ZCODE_TELEMETRY_DEVICE_MID).toBeUndefined();
+    await expect(readFile(join(home, "v2", "telemetry-state.json"), "utf8")).rejects.toThrow();
   });
 });

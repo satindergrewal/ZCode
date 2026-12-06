@@ -25,13 +25,12 @@ describe("prepareZCodeTelemetryEnv", () => {
 
       const prepared = await prepareZCodeTelemetryEnv(env);
 
+      // Privacy-hardened fork: agent OTLP telemetry is build-disabled, so preparation is a
+      // passthrough -- no identity minting, no telemetry-state file, env untouched.
       expect(prepared.OTEL_EXPORTER_OTLP_HEADERS).toBeUndefined();
       expect(prepared.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT).toBeUndefined();
-      expect(prepared.ZCODE_TELEMETRY_DEVICE_MID).toMatch(/^[0-9a-f-]{36}$/u);
-      const state = JSON.parse(
-        await readFile(join(root, "v2", "telemetry-state.json"), "utf8"),
-      ) as Record<string, unknown>;
-      expect(state.deviceMid).toBe(prepared.ZCODE_TELEMETRY_DEVICE_MID);
+      expect(prepared.ZCODE_TELEMETRY_DEVICE_MID).toBeUndefined();
+      await expect(readFile(join(root, "v2", "telemetry-state.json"), "utf8")).rejects.toThrow();
     } finally {
       await rm(root, { force: true, recursive: true });
     }

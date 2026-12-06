@@ -104,6 +104,7 @@ export function createSubmitResultToolEntry(resultSchema?: JsonSchema): ToolEntr
     handler: submitResultHandler,
     formatModelContent: formatSubmitResultModelContent,
     inputSchema: typed ? typedSubmitResultInputSchema(resultSchema) : SubmitResultInputJsonSchema,
+    runtimeInputSchema: SubmitResultInputSchema,
     ...(typed ? { strict: true } : {}),
     outputSchema: SubmitResultOutputJsonSchema,
     // Runtime zod validation is the same for both (result any JSON): per-ask shape is validated engine-side

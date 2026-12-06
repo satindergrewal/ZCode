@@ -96,6 +96,10 @@ export async function executeArtifactPublish(
     // bytes / uri come from the store receipt: that is the copy **actually persisted**, and the one read back later.
     bytes: written.bytes,
     uri: written.uri,
+    // The locally decided MIME rides to the caller: binary carries the extension-table /
+    // opts.contentType result, markdown is always text/markdown. Without it the UI cannot
+    // pick the viewer and falls back to the download card.
+    contentType: payload.contentType,
     ...(payload.kind === "binary" ? { sourcePath: payload.sourcePath } : {}),
     // The engine has no clock (pure core, replayable), so this side stamps the publish time. It is a required field.
     publishedAt: Date.now(),

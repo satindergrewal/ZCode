@@ -40,7 +40,9 @@ describe("显式 Subagent 选择使用注入的公共解析", () => {
     expect(projected.detail).toContain(`reason=${reason}`);
     expect(projected.message).toContain(reason);
     expect(projected.message).toContain(original.providerId);
-    expect(projected.message).toMatch(/[\u4e00-\u9fff]/);
+    // English-only policy: the projected tool error is developer-facing copy from
+    // subagent-selection.ts; assert the human-readable prefix instead of a locale.
+    expect(projected.message).toMatch(/^Cannot start subagent: /);
     const result = createErrorResult(
       { id: "tool-selection", name: "Agent", input: {} } as Parameters<typeof createErrorResult>[0],
       caught!,

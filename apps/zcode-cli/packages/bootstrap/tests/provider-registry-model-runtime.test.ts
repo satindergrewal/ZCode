@@ -231,13 +231,13 @@ describe("ApiProviderModelRuntime", () => {
       runtime.modelFactory({
         selection: { providerId: "api-provider", modelId: "missing" },
       }),
-    ).toThrow("Provider Registry 中不存在 Model");
+    ).toThrow("Model missing from the Provider Registry");
   });
 
   it("缺失 Provider 直接报错", () => {
     const { runtime } = captureRuntime(new ProviderRegistry([provider()]));
     expect(() => runtime.modelFactory({ selection: selection("missing") })).toThrow(
-      "Provider Registry 中不存在 Provider: missing",
+      "Provider missing from the Provider Registry: missing",
     );
   });
 

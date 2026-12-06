@@ -130,7 +130,7 @@ describe("goal tools", () => {
       'return {"passed": true, "reason": "<quote the greeting or reply evidence>", "nextAction": ""}',
     );
     expect(verifierPrompt).toContain("Do not ask the user for a concrete task as nextAction");
-    expect(verifierPrompt).toContain("`你好`");
+    expect(verifierPrompt).toContain("`hello`");
   });
 
   it("keeps explicit verifier failure without nextAction", () => {

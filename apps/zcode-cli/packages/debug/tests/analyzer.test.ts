@@ -442,7 +442,7 @@ describe("debug analyzer", () => {
     });
 
     expect(response.sources.find((source) => source.kind === "eventlog")?.warning).toContain(
-      "不是合法 JSON",
+      "is not valid JSON.",
     );
     expect(response.traces[0]?.traceId).toBe("trace-debug");
   });
@@ -485,7 +485,7 @@ describe("debug analyzer", () => {
     });
     expect(detail.cacheReports[0]?.segments).toEqual([]);
     expect(detail.cacheReports[0]?.limitations[0]).toBe(
-      "SQLite 里有聚合缓存 token，但没有逐文本 cache report。",
+      "SQLite has aggregate cache tokens but no per-text cache report.",
     );
     expect(detail.contextUsageSnapshots[0]).toMatchObject({
       totalTokens: 100,
@@ -493,11 +493,13 @@ describe("debug analyzer", () => {
       confidence: "low",
     });
     expect(detail.contextUsageSnapshots[0]?.categories[0]).toMatchObject({
-      name: "模型输入（SQLite 聚合）",
+      name: "Model input (SQLite aggregate)",
       source: "other",
       tokens: 100,
     });
-    expect(detail.contextUsageSnapshots[0]?.warnings[0]).toContain("无法拆分");
+    expect(detail.contextUsageSnapshots[0]?.warnings[0]).toContain(
+      "cannot be split",
+    );
   });
 });
 

@@ -1,15 +1,19 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { runActiveTargetContinuationLoop } from "../src/runtime/methods/target-continuation-loop.js";
-import { executeTargetContinuationCommand } from "../src/runtime/methods/target.js";
+import { executeTargetContinuationWithOutcome } from "../src/runtime/methods/target.js";
 import type { AgentRuntimeInternal } from "../src/runtime/internal.js";
 import { TELEMETRY_INPUT_ORIGIN_ATTRIBUTE } from "../src/runtime/methods/input-intent-persistence.js";
-vi.mock("../src/runtime/methods/target.js", () => ({ executeTargetContinuationCommand: vi.fn() }));
+vi.mock("../src/runtime/methods/target.js", () => ({
+  // The loop consumes the outcome envelope, not the bare TurnResult: executed carries the
+  // result, every other kind ends the round without a turn.
+  executeTargetContinuationWithOutcome: vi.fn(),
+}));
 it("goal 首轮 intent 清理后，后续自动轮仍保留手机因果来源", async () => {
-  const execute = vi.mocked(executeTargetContinuationCommand);
+  const execute = vi.mocked(executeTargetContinuationWithOutcome);
   execute
-    .mockResolvedValueOnce({} as never)
-    .mockResolvedValueOnce({} as never)
-    .mockResolvedValueOnce(null);
+    .mockResolvedValueOnce({ kind: "executed", result: {}, verifiedHealthy: true } as never)
+    .mockResolvedValueOnce({ kind: "executed", result: {}, verifiedHealthy: true } as never)
+    .mockResolvedValueOnce({ kind: "skipped" } as never);
   const traceContext = { traceId: "trace", spanId: "span", attributes: {} };
   await runActiveTargetContinuationLoop.call(
     { runtimeCommandQueue: { hasPending: () => false }, config: {} } as AgentRuntimeInternal,
@@ -38,7 +42,7 @@ vi.mock("../src/runtime/methods/background-notifications.js", () => ({
 }));
 vi.mock("../src/runtime/off-peak/runtime.js", () => ({ refreshOffPeakWork: vi.fn() }));
 
-beforeEach(() => vi.mocked(executeTargetContinuationCommand).mockReset());
+beforeEach(() => vi.mocked(executeTargetContinuationWithOutcome).mockReset());
 
 it.each([
   ["desktop", "mobile"],
@@ -68,11 +72,11 @@ it.each([
       traceContext,
     } as never),
   );
-  const execute = vi.mocked(executeTargetContinuationCommand);
+  const execute = vi.mocked(executeTargetContinuationWithOutcome);
   execute
-    .mockResolvedValueOnce({} as never)
-    .mockResolvedValueOnce({} as never)
-    .mockResolvedValueOnce(null);
+    .mockResolvedValueOnce({ kind: "executed", result: {}, verifiedHealthy: true } as never)
+    .mockResolvedValueOnce({ kind: "executed", result: {}, verifiedHealthy: true } as never)
+    .mockResolvedValueOnce({ kind: "skipped" } as never);
   const executeTurnCommand = vi
     .fn<AgentRuntimeInternal["executeTurnCommand"]>()
     .mockResolvedValue({} as never);

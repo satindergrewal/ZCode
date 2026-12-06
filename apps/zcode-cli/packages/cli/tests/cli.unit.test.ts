@@ -1691,7 +1691,7 @@ test("command center explains skipped goal continuation in plan mode", async () 
   assert.equal(continued, true);
   assert.match(result.response, /Goal active/);
   assert.match(result.response, /Optimize performance/);
-  assert.match(result.response, /Plan mode 下已记录 goal，但不会自动继续。/);
+  assert.match(result.response, /Goal recorded under plan mode; it will not auto-continue./);
 });
 
 test("command center asks before replacing an existing goal", async () => {

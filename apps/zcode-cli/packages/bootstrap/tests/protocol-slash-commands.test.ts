@@ -57,6 +57,10 @@ describe("protocol slash command surface", () => {
         { name: "workflow", source: "builtin" },
         { name: "compact", source: "builtin" },
         { name: "init", source: "builtin" },
+        // App-only builtins append after the shared panel list (slash-command-surface.ts):
+        // plan stays Composer-local, mission is the fork's continuation toggle.
+        { name: "plan", source: "builtin" },
+        { name: "mission", source: "builtin" },
         { name: "review", source: "custom" },
         { name: "ship", source: "custom" },
       ]);

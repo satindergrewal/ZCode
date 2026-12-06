@@ -24,3 +24,7 @@ vendor
 
 # Lowering 的人工可审查契约快照不是 tsc 产物，干净 checkout 也必须可运行测试。
 !packages/dynamic-workflow/tests/lowering/expected/*.js
+
+# Runtime artifact: sqlite migration test backups fall back to the package root
+# when a fixture uses a relative dbPath (dataRoot resolves to the cwd).
+packages/adapters/backup/

@@ -30,7 +30,7 @@ describe("observation events", () => {
       await appendFile(logPath, `${JSON.stringify({ message: "after" })}\n`, "utf8");
       const eventText = await readUntil(reader, "event: change");
 
-      expect(eventText).toContain("结构化日志");
+      expect(eventText).toContain("structured logs");
       expect(eventText).toContain(logDir);
     } finally {
       await reader.cancel();

@@ -123,7 +123,7 @@ export function compareSemverVersions(leftVersion: string, rightVersion: string)
 // startup gate on every launch. The suffix is a commit count, not a prerelease: drop a
 // trailing purely numeric single segment before the gate comparison. Alphanumeric or
 // multi-segment prereleases (for example 4.0.0-beta.1) keep strict semver ordering.
-function stripForkRevisionSuffix(version: string): string {
+export function stripForkRevisionSuffix(version: string): string {
   const match = version.trim().replace(/^v/i, "").match(/^(\d+\.\d+\.\d+)-\d+$/);
   return match?.[1] ?? version;
 }

@@ -1134,9 +1134,12 @@ describe("v4 原生 sendQueuedNow", () => {
       envelope("sendQueuedNow", { queueItemId: "q-1" }),
     );
 
+    // Fork mission semantics: promotion is not a user abort -- the goal stays active and the
+    // promoted prompt's post-turn goal loop continues it, so the pause is suppressed.
     expect(stopActiveForegroundExecution).toHaveBeenCalledWith({
       preserveQueueAutoDrainOnCancel: true,
       reason: "v4 sendQueuedNow preempts active turn",
+      suppressGoalPauseOnCancel: true,
     });
     expect(controller.signal.aborted).toBe(false);
     expect(calls).toEqual(["runtime-stop", "release", "resend"]);
@@ -1171,9 +1174,11 @@ describe("v4 原生 sendQueuedNow", () => {
       envelope("sendText", { text: "send this now", requestedDelivery: "startNow" }),
     );
 
+    // Same fork suppression as sendQueuedNow: startNow preemption keeps the goal running.
     expect(stopActiveForegroundExecution).toHaveBeenCalledWith({
       preserveQueueAutoDrainOnCancel: true,
       reason: "v4 sendText startNow preempts active turn",
+      suppressGoalPauseOnCancel: true,
     });
   });
 
@@ -1217,9 +1222,11 @@ describe("v4 原生 sendQueuedNow", () => {
     );
 
     expect(record.activeAbortController).toBeUndefined();
+    // Fork suppression rides along here too: notification promotion keeps the goal alive.
     expect(stopActiveForegroundExecution).toHaveBeenCalledWith({
       preserveQueueAutoDrainOnCancel: true,
       reason: "v4 sendQueuedNow preempts active turn",
+      suppressGoalPauseOnCancel: true,
     });
     expect(calls).toEqual(["runtime-stop", "runtime-release", "resend"]);
     expect(app.removeQueueItem).toHaveBeenCalledWith(
@@ -1359,8 +1366,11 @@ describe("v4 原生 sendQueuedNow", () => {
     const record = makeRecord({ app, activeAbortController: controller });
     const host = makeHost(record);
     await new V4CommandExecutor(host).execute(envelope("sendQueuedNow", { queueItemId: "q-1" }));
-    expect(calls).toEqual(["pause", "abort"]);
-    expect(host.legacyMutations).toContain("send_queued_now_goal_paused");
+    // Fork mission semantics: queue promotion suppresses the goal pause entirely -- the goal
+    // stays active and the promoted prompt's post-turn goal loop continues it. Only the
+    // foreground execution is aborted, and no goal-paused legacy mutation fires.
+    expect(calls).toEqual(["abort"]);
+    expect(host.legacyMutations).not.toContain("send_queued_now_goal_paused");
   });
 
   it("5s 超时：锁始终不释放 → V4SessionIdleTimeoutError，且不重发", async () => {
@@ -1391,6 +1401,7 @@ describe("v4 原生 sendQueuedNow", () => {
     expect(stopActiveForegroundExecution).toHaveBeenCalledWith({
       preserveQueueAutoDrainOnCancel: true,
       reason: "v4 sendQueuedNow preempts active turn",
+      suppressGoalPauseOnCancel: true,
     });
   });
 
