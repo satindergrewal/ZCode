@@ -470,8 +470,8 @@ async function sendQueuedNow(
       const started = await startPromptTurn(host, record, {
         content: queueItem.text,
         inputId: queueItem.sourceCommandId,
-        // A manual promotion that actually preempts the old execution is a human steer too; automatic drain never sets this mark.
-        ...(preempted && !attachments?.length ? { inputPresentation: "user_steer" as const } : {}),
+        // A manual promotion reads as a plain user message even when it preempts the old
+        // execution, exactly like an automatic drain (rationale in sendText).
         intent,
         requireIdle: true,
         // Root cause: promotion used to replay only inputId and the denylist, dropping the

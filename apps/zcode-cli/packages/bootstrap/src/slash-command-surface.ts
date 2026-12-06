@@ -1,4 +1,7 @@
-import { BUILTIN_ZCODE_SLASH_COMMAND_HELP_ENTRIES } from "@zcode/shared";
+import {
+  BUILTIN_ZCODE_SLASH_COMMAND_HELP_ENTRIES,
+  type ZCodeSlashCommand,
+} from "@zcode/shared";
 
 /**
  * The app `/` panel and plus menu render in this order (the UI keeps no ordering allowlist). `workflow` follows `goal`: both are

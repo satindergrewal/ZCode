@@ -1,0 +1,89 @@
+import { PassThrough } from "node:stream";
+import { flushE2ECoverage } from "./shutdown.js";
+const PROTOCOL_SHUTDOWN_TIMEOUT_MS = 1_500;
+const PROTOCOL_INPUT_DRAIN_MS = 100;
+const COVERAGE_FLUSH_ALLOWANCE_MS = 500;
+const SIGNAL_EXIT_CODES = { SIGINT: 130, SIGTERM: 143, SIGHUP: 129 };
+/** The sole exit owner of the CLI entry; installed before the runtime loads, not contingent on run() returning. */
+export function createProtocolProcessLifecycle(options = {}) {
+    const source = options.input ?? process.stdin;
+    const output = options.output ?? process.stdout;
+    const stderr = options.stderr ?? process.stderr;
+    const input = new PassThrough();
+    const controller = new AbortController();
+    const exit = options.exitProcess ?? ((code) => process.exit(code));
+    let deadlineAt;
+    let exitCode = 0;
+    let deadlineTimer;
+    let drainTimer;
+    let completion;
+    const stop = (error, code = error ? 1 : 0) => {
+        if (deadlineAt !== undefined)
+            return;
+        exitCode = code;
+        const timeoutMs = options.timeoutMs ??
+            PROTOCOL_SHUTDOWN_TIMEOUT_MS +
+                (process.env.ZCODE_E2E_COVERAGE === "1" ? COVERAGE_FLUSH_ALLOWANCE_MS : 0);
+        deadlineAt = Date.now() + timeoutMs;
+        // Keep the ref: even if the init Promise never settles and no IO remains, a terminal state must be delivered.
+        deadlineTimer = setTimeout(() => exit(exitCode), timeoutMs);
+        if (error)
+            controller.abort(error);
+        else
+            drainTimer = setTimeout(() => controller.abort(new Error("Protocol input closed")), PROTOCOL_INPUT_DRAIN_MS);
+    };
+    const onInputEnd = () => stop();
+    const onIoError = (error) => stop(error);
+    const onOutputClose = () => stop(new Error("Protocol output closed"));
+    const signals = process.platform === "win32"
+        ? ["SIGINT", "SIGTERM"]
+        : ["SIGINT", "SIGTERM", "SIGHUP"];
+    for (const signal of signals) {
+        const listener = () => stop(new Error(`Protocol received ${signal}`), SIGNAL_EXIT_CODES[signal]);
+        // on, not once: repeated signals must neither bypass cleanup nor reset the first deadline.
+        process.on(signal, listener);
+    }
+    source.on("end", onInputEnd);
+    source.on("close", onInputEnd);
+    source.on("error", onIoError);
+    output.on("error", onIoError);
+    output.on("close", onOutputClose);
+    input.on("error", onIoError);
+    // Consume raw stdin from startup to observe parent EOF; the backpressure buffer keeps bytes not yet consumed by the protocol.
+    source.pipe(input);
+    if (source.readableEnded)
+        onInputEnd();
+    return {
+        input,
+        signal: controller.signal,
+        get deadlineAt() {
+            return deadlineAt;
+        },
+        requestShutdown: stop,
+        complete(code) {
+            completion ??= (async () => {
+                stop(code === 0 ? undefined : new Error("Protocol command failed"), code);
+                if (drainTimer)
+                    clearTimeout(drainTimer);
+                controller.abort(new Error("Protocol command completed"));
+                await Promise.all([flush(output), flush(stderr), flushE2ECoverage()]);
+                if (deadlineTimer)
+                    clearTimeout(deadlineTimer);
+                exit(exitCode);
+            })();
+            return completion;
+        },
+    };
+}
+function flush(stream) {
+    return new Promise((resolve) => {
+        if (!stream.writable)
+            return resolve();
+        try {
+            stream.write("", () => resolve());
+        }
+        catch {
+            resolve();
+        }
+    });
+}

@@ -38,6 +38,7 @@ import {
 import { collectDisabledPaths } from "../skill-command-overrides.js";
 import { parseProviderQualifiedModelSelection } from "./provider-registry-selection.js";
 import type { ZCodeAppOptions } from "./types.js";
+import type { McpPort } from "@zcode/contracts";
 
 export interface ScriptWorkflowAgentRuntimeDeps {
   agentTelemetry: AgentExecutionTelemetryPort;
@@ -51,6 +52,8 @@ export interface ScriptWorkflowAgentRuntimeDeps {
   imageProcessorPort: ImageProcessorPort;
   pdfDocumentPort?: PdfDocumentPort;
   logger: Logger;
+  /** MCP port shared with the parent runtime; absent when the app runs without MCP. */
+  mcpPort?: McpPort;
   /** 父会话的 model factory：child 与主 turn 从同一份 Registry 视图造 Model，不各自冻结。 */
   modelFactory: NonNullable<AgentRuntimeDeps["modelFactory"]>;
   permissionService: PermissionService;

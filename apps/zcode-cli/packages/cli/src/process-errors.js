@@ -1,0 +1,86 @@
+import { randomUUID } from "node:crypto";
+import { ZCODE_PROCESS_DIAGNOSTIC_PREFIX, ZCODE_PROCESS_DIAGNOSTIC_NAME_MAX_CHARS, ZCODE_PROCESS_DIAGNOSTIC_MESSAGE_MAX_CHARS, ZCODE_PROCESS_DIAGNOSTIC_STACK_MAX_CHARS, } from "@zcode/shared/process-diagnostic";
+/**
+ * Installs the last process-level exception boundary for protocol-style CLIs.
+ *
+ * Keep one diagnostic, then hand off to the entry lifecycle for a bounded shutdown. Unknown exceptions must not keep
+ * the process accepting work, let alone recursively report failures writing to a broken stderr; callers must install the stderr outlet boundary first.
+ */
+export function installCliProcessErrorBoundary(options) {
+    const target = options.target ?? process;
+    const stderr = options.stderr ?? process.stderr;
+    let monitoredException;
+    let fatal = false;
+    const reportFatal = (kind, origin, reason) => {
+        if (fatal)
+            return;
+        fatal = true;
+        writeProcessErrorDiagnostic(stderr, kind, origin, reason);
+        options.onFatal(reason);
+    };
+    const onUncaughtExceptionMonitor = (error, origin) => {
+        monitoredException = {
+            error,
+            origin: typeof origin === "string" ? origin : "uncaughtException",
+        };
+    };
+    const onUncaughtException = (error) => {
+        const matchingMonitor = monitoredException?.error === error ? monitoredException : undefined;
+        const origin = matchingMonitor ? matchingMonitor.origin : "uncaughtException";
+        monitoredException = undefined;
+        // Under Node's strict mode uncaughtException fires first, then unhandledRejection.
+        // Report uniformly from the rejection listener so one Promise error never yields two different errorIds.
+        if (origin === "unhandledRejection")
+            return;
+        reportFatal("uncaughtException", origin, error);
+    };
+    const onUnhandledRejection = (reason) => {
+        monitoredException = undefined;
+        reportFatal("unhandledRejection", "unhandledRejection", reason);
+    };
+    target.on("uncaughtExceptionMonitor", onUncaughtExceptionMonitor);
+    target.on("uncaughtException", onUncaughtException);
+    target.on("unhandledRejection", onUnhandledRejection);
+    return () => {
+        target.off("uncaughtExceptionMonitor", onUncaughtExceptionMonitor);
+        target.off("uncaughtException", onUncaughtException);
+        target.off("unhandledRejection", onUnhandledRejection);
+        monitoredException = undefined;
+    };
+}
+function writeProcessErrorDiagnostic(stderr, kind, origin, reason) {
+    try {
+        const detail = formatProcessError(reason).slice(0, ZCODE_PROCESS_DIAGNOSTIC_STACK_MAX_CHARS);
+        const diagnostic = {
+            version: 1,
+            errorId: randomUUID(),
+            kind,
+            origin: origin === "unhandledRejection" ? origin : "uncaughtException",
+            name: (reason instanceof Error ? reason.name || "Error" : "Error").slice(0, ZCODE_PROCESS_DIAGNOSTIC_NAME_MAX_CHARS),
+            message: (reason instanceof Error ? reason.message : detail).slice(0, ZCODE_PROCESS_DIAGNOSTIC_MESSAGE_MAX_CHARS),
+            ...(reason instanceof Error && reason.stack ? { stack: detail } : {}),
+            occurredAt: Date.now(),
+        };
+        // Root cause: while the process lives, old stderr only reaches debug, which the Electron SDK cannot capture for child processes.
+        // Add a single-line structured event the Host can forward immediately, keeping the readable text for old Hosts and the crash tail.
+        stderr.write(`${ZCODE_PROCESS_DIAGNOSTIC_PREFIX}${JSON.stringify(diagnostic)}\n[zcode] process error kind=${kind} origin=${origin}\n${detail}\n`);
+    }
+    catch {
+        // Diagnostic output must not punch through the process-level exception boundary again.
+    }
+}
+function formatProcessError(reason) {
+    if (reason instanceof Error) {
+        return reason.stack || `${reason.name}: ${reason.message}`;
+    }
+    if (typeof reason === "string") {
+        return reason;
+    }
+    try {
+        const serialized = JSON.stringify(reason);
+        return serialized === undefined ? String(reason) : serialized;
+    }
+    catch {
+        return String(reason);
+    }
+}

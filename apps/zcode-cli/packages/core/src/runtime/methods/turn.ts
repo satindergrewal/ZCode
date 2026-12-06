@@ -152,10 +152,24 @@ export async function executeTurnCommand(
   options?: ExecuteTurnOptions,
   startReservation?: ActiveTurnStartReservation,
 ): Promise<TurnResult> {
-  // Plain Turns read Session Selection/output style after async init;
-  // mid-init switches crossed admission and hit a started Turn.
-  // Freeze this turn facts pre-await; later config changes apply next turn.
-  const admittedModelSelection = options?.intent?.modelSelection ?? this.getSessionModelSelection();
+  // 普通 Turn 过去在异步初始化完成后才读取 Session Selection/输出样式，
+  // 初始化期间发生的切模会越过 admission 边界，错误影响已经开始的 Turn。
+  // 这里在任何 await 之前冻结本轮事实；后续配置变化只作用于下一轮。
+  const offPeakTurn = prepareOffPeakTurn(this, options);
+  options = offPeakTurn.options;
+  const admittedModelSelection =
+    options?.intent?.modelSelection ??
+    (options && "executionSelection" in options
+      ? options.executionSelection
+      : this.getSessionModelSelection());
+  // 加速轮期间新输入可以更新 Session 续跑选择；卡过期必须回到本轮启动时的普通模型。
+  const highspeedFallbackSelection = options?.modelExecution?.selectionFallback
+    ? structuredClone(
+        "highspeedFallbackSelection" in options.modelExecution
+          ? options.modelExecution.highspeedFallbackSelection
+          : this.getSessionModelSelection(),
+      )
+    : undefined;
   const admittedOutputStyle = this.config.outputStyle;
   const compactInstructions = parseCompactCommand(input);
   const rewindCommand = parseRewindCommand(input);
@@ -198,8 +212,8 @@ export async function executeTurnCommand(
   let userMessageId: MessageId | undefined;
   let loopState: RegularTurnLoopState | undefined;
   let shouldRetryTitleGenerationAfterTurn = false;
-  // A live worked-N-seconds-no-terminal suspect: an await before the inner Turn try/catch
-  // rejecting straight through. Log the phase and handled-ness to reconstruct the stall.
+  // 线上“已工作 N 秒”但没有终态的根因候选是：内层 Turn try/catch 之前的 await
+  // 拒绝直接穿出。记录当前阶段并区分是否已被内层处理，便于生产日志还原卡点。
   let turnPhase = "queued";
   let turnFailureHandled = false;
   let finishPreparation: () => void = () => {};
@@ -270,7 +284,7 @@ export async function executeTurnCommand(
             ? createTurnModel(this, {
                 requestDependencies: options?.modelExecution?.requestDependencies,
                 selection: admittedModelSelection,
-                // Execution handles with a fallback declaration retry 0 times: on failure, hand straight to the turn step's session-model fallback.
+                // 带退回声明的执行句柄 0 次重试：失败立刻交给 turn step 退回会话模型。
                 retryBudget: resolveExecutionModelRetryBudget({
                   selection: admittedModelSelection,
                   selectionFallback: options?.modelExecution?.selectionFallback,
@@ -278,20 +292,12 @@ export async function executeTurnCommand(
               })
             : undefined;
       } catch (error) {
-        // Sync lag / dead model can fail pre-inner-try; logging alone leaves admitted input
-        // terminal-less and invisible on desktop/phone; reuse the outcome, no sync wait, no re-choice.
-        turnFailureHandled = true;
-        const coreError = createTurnFailureError(error, turnAbortSignal, "Model creation failed");
-        await appendTurnOutcomeEvent(this, {
-          coreError,
-          events,
-          durationMs: Date.now() - turnStartedAtMs,
-          turnPhase: "model_creation",
-          inputId: options?.inputId,
-          traceContext: turnTraceContext,
-          fallbackMessage: "Model creation failed",
-          logEvent: "turn.failed",
-          logLabel: "Turn",
+        let reportedCreationError = error;
+        const creationFallbackMatch = matchExecutionSelectionCreationFallback({
+          error,
+          selection: admittedModelSelection,
+          selectionFallback: options?.modelExecution?.selectionFallback,
+          selectionScope: options?.modelExecution?.selectionScope,
         });
         const selectionFallback = options?.modelExecution?.selectionFallback;
         if (creationFallbackMatch && admittedModelSelection && selectionFallback) {
@@ -400,15 +406,32 @@ export async function executeTurnCommand(
           }
         }
       }
-      let phaseStartedAt = startTurnPhase("context_initialization");
-      if (this.contextInitialized) {
-        // Each later model step re-projects Context on the Model it actually holds;
-        // Session Selection only picks future Models, never execution fact.
-        rebuildContextPrefix(this, { model: admittedModel });
-      } else {
-        // First-round init built the full Context on the admitted Model; another rebuild
-        // would construct the same Prefix twice. The branches are exclusive; one build per model step.
-        await this.ensureContextInitialized(turnTraceContext, admittedModel);
+      let phaseStartedAt: number;
+      // Bug 根因：创建错误确定后仍执行 Context/SessionStart，会在 TurnStarted 前被二次 I/O 错误覆盖，
+      // 并提前消费一次性 SessionStart。失败轮跳过它们，只复用后续输入持久化与终态主链。
+      if (!creationFailure) {
+        phaseStartedAt = startTurnPhase("context_initialization");
+        if (this.contextInitialized) {
+          // 每个后续 model step 都按该步骤实际持有的 Model 重新投影 Context；
+          // Session Selection 只决定未来创建哪个 Model，不能充当执行事实。
+          rebuildContextPrefix(this, { model: admittedModel });
+        } else {
+          // 首轮初始化已经用 admitted Model 构造并安装完整 Context，随后再 rebuild
+          // 会把同一 Prefix 连续构造两次。未初始化与已初始化分支互斥，每个 model step 只构造一次。
+          await this.ensureContextInitialized(turnTraceContext, admittedModel);
+        }
+        completeTurnPhase("context_initialization", phaseStartedAt);
+        throwIfTurnAborted(turnAbortSignal);
+        phaseStartedAt = startTurnPhase("session_start_hooks");
+        const sessionStartHookResult = await this.runSessionStartHooks(
+          "startup",
+          turnTraceContext,
+          turnAbortSignal,
+          admittedModel,
+        );
+        completeTurnPhase("session_start_hooks", phaseStartedAt);
+        // 首轮会话行还没创建，结果先放进待写槽，会话写库后再提交（见下方 session_persistence）。
+        stageSessionStartContext(this, sessionStartHookResult.additionalContexts);
       }
 
       if (compactInstructions !== null) {
@@ -465,16 +488,22 @@ export async function executeTurnCommand(
       await commitPendingSessionStartContext(this, turnTraceContext);
       await this.persistPendingWorktreeCreationTimeline(turnTraceContext);
       await ensureGroupTaskPermissionScope(this.sessionStore, this.sessionId, options?.intent);
-      // An execution-scoped temp Provider (off-peak jobs) owns this turn model, no
-      // Session Selection write; plain Submissions apply their atomic choice at start.
-      const submissionModel = await applySubmissionExecutionState(
-        this,
-        options?.intent,
-        turnTraceContext,
-        options?.modelExecution,
-        admittedModel,
-      );
-      startedTarget = await this.readSessionTargetForContext(turnTraceContext);
+      // execution-scoped 临时 Provider（例如闲时任务）拥有本轮自己的模型，不改写
+      // Session Selection；普通 Submission 才在真正开跑时应用其原子选择。
+      // 创建失败轮不再应用：重复建模会在主 try 之外再次抛错；也不改写选择、mode、plan，
+      // 不占用目标轮次。
+      const submissionModel = creationFailure
+        ? undefined
+        : await applySubmissionExecutionState(
+            this,
+            options?.intent,
+            turnTraceContext,
+            options?.modelExecution,
+            admittedModel,
+          );
+      startedTarget = creationFailure
+        ? null
+        : await this.readSessionTargetForContext(turnTraceContext);
       completeTurnPhase("target_read", phaseStartedAt);
       if (startedTarget?.status !== "active") {
         startedTarget = null;
@@ -483,9 +512,9 @@ export async function executeTurnCommand(
         options?.skipInputRecord === true
           ? (options.recordedInputMessageId ?? createMessageId())
           : createMessageId();
-      // Attachment display metadata rides TurnStarted (v4 projection, userInput row.attachments).
-      // Workspace checkpoints hang off the user messageId; mint the id before TurnStarted
-      // so the projection finds the checkpoint by turn rowId — no counted-but-empty expansion.
+      // 附件展示元信息随 TurnStarted 下发（v4 投影 → userInput row.attachments）。
+      // workspace checkpoint 挂在 user messageId 上；先生成 id 再发 TurnStarted，
+      // v4 投影才能用 turn rowId 找回该轮文件 checkpoint，避免摘要有计数但展开查空。
       const attachmentMetas = summarizeTurnAttachmentsForEvent(attachments);
       const isFirstMessage = await readFirstMessageAttribution(
         this.sessionStore,
@@ -626,8 +655,7 @@ export async function executeTurnCommand(
           userPromptHookResult.additionalContexts,
         );
         injectReferencedSessionContextReminderIntoMessageHistory.call(this, input, options);
-        // Topic originals are read on demand as standard text attachments; trusted-source archives must not regenerate hidden context.
-        injectDateChangeReminderIntoMessageHistory.call(this);
+        // 话题原文由标准文本附件按需读取，可信来源归档不能再次生成隐藏上下文。
         const resolvedAttachments = await resolveTurnAttachments(attachments, {
           abortSignal: turnAbortSignal,
           artifactStore: this.artifactStore,
@@ -687,9 +715,9 @@ export async function executeTurnCommand(
             runtimeInputMetadata(options.inputPresentation) ??
               runtimeMetadataForSyntheticUserMessageSource(inputSource),
           );
-          // A /goal auto-continuation is a runtime-injected internal user-role input,
-          // not a new chat message. Persist raw input for recovery/debug
-          // but model-only semantics keep it out of user bubbles.
+          // /goal 自动续跑是 runtime 注入给模型的内部 user-role 输入，
+          // 不是用户在聊天里新发的一条消息。持久化时保留 raw 输入供恢复/排查使用，
+          // 但用 model-only 语义阻止 UI-facing snapshot 把它渲染成用户气泡。
           await this.persistSyntheticUserNoticeForSession({
             messageID: userMessageId,
             metadata: {
@@ -735,9 +763,9 @@ export async function executeTurnCommand(
                 : entry;
             }),
           );
-          // /init and custom slash commands expand the input into a longer internal
-          // prompt; model-visible history takes the expansion, while UI, session title and
-          // resume snapshots show the raw query the user typed.
+          // /init 和自定义 slash command 会把模型输入展开成较长的内部
+          // prompt。模型可见的历史必须使用展开后的 input，但 UI 展示、会话标题和
+          // 恢复快照只能展示用户真实提交的原始 query。
           await this.persistUserPrompt(
             userMessageId,
             displayInput,
@@ -782,16 +810,16 @@ export async function executeTurnCommand(
           await this.appendEvent(fallbackEvent, turnTraceContext);
           events.push(fallbackEvent);
         }
-        // Config reads used to preceder input display/persistence; a failure made sent messages vanish from the UI.
-        // Pin this turn's definition after the original input record; errors/cancel reuse this layer's finalization, and no title or model request starts.
+        // 配置读取曾早于输入展示/持久化，失败会让已发送消息从界面消失。
+        // 在原有输入记录后固定本轮定义，错误/取消复用本层收尾，且不启动标题或模型请求。
         await this.prepareAgentDefinitions({
           signal: turnAbortSignal,
           traceContext: turnTraceContext,
         });
         throwIfTurnAborted(turnAbortSignal);
         if (options?.skipInputRecord !== true && options?.inputVisibility !== "model-only") {
-          // Why: title generation used to wait for the main turn to succeed; on user stop/cancel of the first request
-          // never let it start. Generate async post first-persist, safe from main-link cancels.
+          // 修复原因：标题生成以前等主 turn 成功后才启动，用户 stop/cancel 首轮请求时
+          // generated title 永远没有机会发起。首条 query 持久化后即可异步生成，避免被主链路取消拖死。
           const titleGenerationStarted = maybeStartSessionTitleGeneration.call(
             this,
             displayInput,
@@ -803,18 +831,6 @@ export async function executeTurnCommand(
             },
           );
           shouldRetryTitleGenerationAfterTurn = !titleGenerationStarted;
-        }
-        // Append plugin reminders only after the user message hits history and session store:
-        // provider shape stays user then system, and cold hydration replays that order.
-        // Why: input may be command-expanded; parsing that grants plugin:// inside templates
-        // user-reference semantics; parse only the persisted canonical displayInput.
-        // Internal model-only continuations are not new intent; no reparse.
-        if (options?.inputVisibility !== "model-only") {
-          await this.injectPluginReferenceReminderFromTurn(
-            displayInput,
-            turnTraceContext,
-            options?.toolDisallowlist,
-          );
         }
 
         this.messageHistory.setCacheMiss();
@@ -834,7 +850,7 @@ export async function executeTurnCommand(
         loopState = {
           activeTurn,
           ...(options?.automationId ? { automationId: options.automationId } : {}),
-          // The off-peak identity enters loop state; the execution boundary denies OffPeakCreate.
+          // 闲时派发轮的身份进入 loop state，供工具执行边界 deny OffPeakCreate。
           ...(options?.offPeakTaskId ? { offPeakTaskId: options.offPeakTaskId } : {}),
           ...(options?.offPeakExecutionId
             ? { offPeakExecutionId: options.offPeakExecutionId }
@@ -857,9 +873,12 @@ export async function executeTurnCommand(
           ...(options?.modelExecution?.selectionScope === "execution"
             ? { modelSelectionScope: "execution" as const }
             : {}),
-          // When the speed-up card expires mid-tool-execution, the turn does not fail wholesale; it falls back to the Session Selection to finish.
-          ...(options?.modelExecution?.selectionFallback
-            ? { selectionFallback: options.modelExecution.selectionFallback }
+          // 加速卡回退仅使用启动时快照，不随随后接纳的用户选择变化。
+          ...(!creationFallback && options?.modelExecution?.selectionFallback
+            ? {
+                selectionFallback: options.modelExecution.selectionFallback,
+                highspeedFallbackSelection,
+              }
             : {}),
           ...(options?.modelExecution?.subagents && effectiveExecutionSelection
             ? {
@@ -880,8 +899,8 @@ export async function executeTurnCommand(
           tokenCount: 0,
           toolCallCount: 0,
           turnRequestState: {
-            // The Turn borrows the canonical members once; explicit commits advance; the entry
-            // follows MessageHistory immutability.
+            // Turn 只借一次 canonical 成员集合，之后由显式 commit 推进；entry 本身
+            // 遵循 MessageHistory 的不可变约定。
             entries: [...this.messageHistory.borrowReadOnlyRuntimeEntries()],
             outputTokenContinuationCount: 0,
           },
@@ -908,8 +927,8 @@ export async function executeTurnCommand(
         turnMachine = loopState.turnMachine;
 
         const turnUsage = createModelUsageSummaryFromEvents(events);
-        // Settle goal usage/active-run, then pin the exact goal/verifier boundary; only when both
-        // persist may TurnComplete open the final assistant fork to projection/UI.
+        // goal usage/active-run 先结算，再固定 exact goal/verifier boundary；只有两者都
+        // 已持久化，TurnComplete 才能让 projection/UI 开放最终 assistant fork。
         await this.accountTargetTurnCompletion({
           inputID: targetRunInputID,
           startedAtMs: turnStartedAtMs,
@@ -963,8 +982,8 @@ export async function executeTurnCommand(
           userMessageId,
         });
         if (shouldRetryTitleGenerationAfterTurn && userMessageId) {
-          // Models needing pre-request header refresh
-          // would burn the auth refresh window on a pre-turn title, failing the real user message.
+          // 需要请求前刷新 provider runtime headers 的模型
+          // 若在主 turn 前生成标题，会先占用鉴权刷新窗口，导致真正的用户消息失败。
           maybeStartDeferredSessionTitleGeneration.call(
             this,
             displayInput,
@@ -984,7 +1003,7 @@ export async function executeTurnCommand(
           status: "completed",
           toolCallCount: loopState.toolCallCount,
         });
-        // Single-shot policy suppresses this successful Turn extraction only; Session Memory config untouched.
+        // 单轮执行策略只抑制本次成功 Turn 的后台提取，不修改 Session Memory 配置。
         if (options?.modelExecution?.memoryExtraction !== "skip") {
           scheduleProjectMemoryExtraction(this, {
             model: loopState.model,
@@ -1080,9 +1099,9 @@ export async function executeTurnCommand(
             });
           }
         }
-        // A plain TurnError ends this turn; accepted future inputs stay.
-        // The v4 TurnError projection error-pauses the queue; the runtime closes inline drain
-        // and holds queued input for explicit resume.
+        // 普通 TurnError 只结束当前 turn，不撤销已经 accepted 的 future input。
+        // V4 TurnError 投影将队列切成 error-paused，runtime 同步关闭行内 drain，
+        // 保留排队输入，等待用户显式继续。
         if (activeTurn && coreError.type !== CoreErrorType.TurnCancelled) {
           const pendingInputs = (await this.rebuildProjection()).pendingSteerInputs;
           if (pendingInputs.length > 0) {
@@ -1095,14 +1114,14 @@ export async function executeTurnCommand(
           !preserveQueueAutoDrainOnCancel &&
           activeTurn.pendingInputs.length > 0
         ) {
-          // Keep the runtime grant in lockstep with the projection: on TurnComplete(cancelled)+queue>0 it
-          // sets queue.autoDrain false (held); the runtime drain gate must flip too,
-          // or a turn started during held drains new items and forks from the projection.
+          // runtime 授权位与投影同步：投影在 TurnComplete(cancelled)+queue>0 时把
+          // queue.autoDrain 置 false（held），runtime 的 drain 门也必须同步翻转，
+          // 否则 held 期间新起的 turn 会把后续入队项 drain 掉，与投影语义分叉。
           this.queueAutoDrain = false;
           this.queueExternalDrainActive = false;
         }
 
-        // A background wake can cancel pre-loopState; keep the dequeued-result facts anyway.
+        // background wake 可能在 loopState 初始化前取消；此时仍要保留已 dequeue 的结果事实。
         const backgroundSubagentResultConsumed =
           options?.backgroundSubagentResultConsumed === true ||
           loopState?.backgroundSubagentResultConsumed === true;
@@ -1187,7 +1206,7 @@ export async function executeTurnCommand(
         traceContext: turnTraceContext,
       });
     } catch (error) {
-      // Cleanup failures never override a finished/failed turn; the backend sweeps at session close.
+      // 生命周期清理失败不能覆盖已经完成/失败的主 turn；backend 会在 session close 再兜底释放。
       this.logger?.warn("Browser turn cleanup failed", {
         error: error instanceof Error ? error.message : String(error),
         event: "browser.turn_cleanup.failed",
