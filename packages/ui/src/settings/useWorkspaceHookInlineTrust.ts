@@ -21,16 +21,27 @@ import {
 export function useWorkspaceHookInlineTrust(input: {
   workspacePath?: string | null;
   workspaceIdentity?: string;
+  authorityKey?: string;
   hooksService?: IHooksService;
   rpcReady?: boolean;
+  /**
+   * 列表的加载目标，缺省等于 workspacePath/workspaceIdentity。受管 worktree 审核时发现路径是
+   * worktree、identity 是项目 key（D23）：review/command binding 仍按项目匹配，刷新与无会话
+   * 授权必须按 worktree 发现，否则会写入源仓库的摘要（ZP-20261110-06）。
+   */
+  hooksTarget?: { workspacePath: string; workspaceIdentity?: string };
 }) {
   const { intl } = useZCodeIntl();
   const contextServices = useServices();
-  // Settings' PluginScopeMenu can select a non-active (remote) workspace.
-  // If the post-trust refresh or the settings pretrust fallback went through useServices()'s context service
-  // (pinned to the active tab's host), RPCs would hit the wrong host; while remote-waiting the fallback would
-  // worse, send cross-boundary RPC to a disconnected proxy. So hooksService must be passed in resolved against the
-  // target workspace, and with rpcReady=false both fallback and refresh disable: an unusable trust link beats a wrong host.
+  const loadWorkspacePath = input.hooksTarget?.workspacePath ?? input.workspacePath;
+  const loadWorkspaceIdentity = input.hooksTarget
+    ? input.hooksTarget.workspaceIdentity
+    : input.workspaceIdentity;
+  // Settings 的 PluginScopeMenu 可以选中非当前激活的（远程）workspace。
+  // 信任后的列表刷新与 settings 预信任回退若走 useServices() 的 context 服务（指向激活
+  // tab 的 host），RPC 会打到错误 host；remote-waiting 时 fallback 更会把越界 RPC 发给
+  // 断连代理。因此 hooksService 必须由调用方传入按 target workspace 解析的服务，且
+  // rpcReady=false 时禁用 fallback 与 refresh——信任链路宁可不可用，不可打错 host。
   const hooksService =
     input.rpcReady === false
       ? undefined
@@ -62,7 +73,7 @@ export function useWorkspaceHookInlineTrust(input: {
       ),
   );
 
-  // Refresh the list when the review binding ends, or the inline button sticks on a pre-trust snapshot.
+  // 审核绑定结束后刷新列表，避免 Trust 已落盘但行内按钮仍停留在旧快照。
   const previousReviewInteractionId = useRef(activeReviewInteractionId);
   useEffect(() => {
     const settled = didWorkspaceHookReviewSettle({
@@ -70,20 +81,22 @@ export function useWorkspaceHookInlineTrust(input: {
       currentInteractionId: activeReviewInteractionId,
     });
     previousReviewInteractionId.current = activeReviewInteractionId;
-    if (!settled || !input.workspacePath || !canUseHooksService) return;
-    // Capture the triple at the same instant as the service, so a scope switch during the refresh cannot pollute the new workspace.
+    if (!settled || !loadWorkspacePath || !canUseHooksService) return;
+    // 三元组与 service 同刻捕获，防止 refresh 等待期间 scope 切换后污染新 workspace。
     const service = hooksService!;
     const target = {
-      workspacePath: input.workspacePath,
-      workspaceIdentity: input.workspaceIdentity,
+      workspacePath: loadWorkspacePath,
+      workspaceIdentity: loadWorkspaceIdentity,
+      authorityKey: input.authorityKey,
     };
     void refreshHooks(service, target);
   }, [
     activeReviewInteractionId,
     canUseHooksService,
     hooksService,
-    input.workspaceIdentity,
-    input.workspacePath,
+    input.authorityKey,
+    loadWorkspaceIdentity,
+    loadWorkspacePath,
     refreshHooks,
   ]);
 
@@ -97,6 +110,7 @@ export function useWorkspaceHookInlineTrust(input: {
           hook,
           workspacePath: input.workspacePath,
           workspaceIdentity: input.workspaceIdentity,
+          grantWorkspacePath: loadWorkspacePath,
           ...(service.grantWorkspaceHookTrust
             ? {
                 grantWithoutSession: (target) => service.grantWorkspaceHookTrust!(target),
@@ -124,13 +138,14 @@ export function useWorkspaceHookInlineTrust(input: {
           }
           return;
         }
-        // On success refresh atomically against the originating target; a mid-wait scope switch is dropped by the store guard.
+        // 成功后按发起时的 target 原子刷新；等待期间 scope 已切换则由 store 守卫丢弃。
         await refreshHooks(service, {
-          workspacePath: input.workspacePath,
-          workspaceIdentity: input.workspaceIdentity,
+          workspacePath: loadWorkspacePath,
+          workspaceIdentity: loadWorkspaceIdentity,
+          authorityKey: input.authorityKey,
         });
       } catch (cause) {
-        logger.error("[workspace-hook-trust] inline trust command failed", { cause });
+        logger.error("[workspace-hook-trust] 行内信任命令失败", { cause });
         toast(cause instanceof Error ? cause.message : String(cause));
       } finally {
         setTrustingHookId(null);
@@ -139,9 +154,12 @@ export function useWorkspaceHookInlineTrust(input: {
     [
       canUseHooksService,
       hooksService,
+      input.authorityKey,
       input.workspaceIdentity,
       input.workspacePath,
       intl,
+      loadWorkspaceIdentity,
+      loadWorkspacePath,
       refreshHooks,
     ],
   );

@@ -1,12 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import {
-  TID_RESOURCE_MANAGER_TAB,
-  testId,
-  type ResourceUsageCategory,
-  type ResourceUsageSnapshot,
-  type StorageManagementBridge,
-  type NetworkCaptureBridge,
-} from "@zcode/shared";
+import type { ResourceManagerAppProps, ResourceManagerTab } from "@/resource-manager/contract.js";
+import { type ResourceUsageCategory, type ResourceUsageSnapshot } from "@zcode/shared";
+import { TID_RESOURCE_MANAGER_TAB, testId } from "@zcode/shared/test-ids";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs.js";
 import { useZCodeIntl } from "@/i18n/index.js";
 import { StorageSection } from "./storage/StorageSection.js";
@@ -20,19 +15,8 @@ import {
   type ResourceUsageGroupView,
 } from "./resourceUsageView.js";
 
-export interface ResourceManagerAppProps {
-  /** Absent = bridge unavailable (e.g. non-desktop). */
-  getSnapshot?: () => Promise<ResourceUsageSnapshot>;
-  setSamplingActive?: (active: boolean) => void;
-  /** Storage bridge (window.resourceManager.storage); absent = tab shows unavailable. */
-  storage?: StorageManagementBridge;
-  network?: NetworkCaptureBridge;
-  refreshIntervalMs?: number;
-  /** Initial tab, CPU by default. */
-  initialTab?: ResourceManagerTab;
-}
+export type { ResourceManagerAppProps, ResourceManagerTab } from "@/resource-manager/contract.js";
 
-export type ResourceManagerTab = "cpu" | "memory" | "storage" | "network";
 const RESOURCE_MANAGER_TABS: ResourceManagerTab[] = ["cpu", "memory", "storage", "network"];
 const TAB_LABEL_IDS: Record<ResourceManagerTab, string> = {
   cpu: "resourceManager.cpu",
@@ -44,13 +28,14 @@ const TAB_LABEL_IDS: Record<ResourceManagerTab, string> = {
 const DEFAULT_REFRESH_INTERVAL_MS = 1_000;
 const CATEGORY_LABEL_IDS: Record<ResourceUsageCategory, string> = {
   base: "resourceManager.category.base",
+  task: "resourceManager.category.task",
   "builtin-plugin": "resourceManager.category.builtinPlugin",
   "community-plugin": "resourceManager.category.communityPlugin",
 };
 
 /**
- * Resource manager window UI.
- * Lives in packages/ui for Tailwind scanning; the desktop renderer entry only mounts it.
+ * 资源管理器窗口 UI。
+ * 组件放在 packages/ui 内是为了纳入 Tailwind 扫描；desktop 的独立 renderer 入口只负责挂载。
  */
 export function ResourceManagerApp({
   getSnapshot,
@@ -62,12 +47,13 @@ export function ResourceManagerApp({
 }: ResourceManagerAppProps) {
   const { intl } = useZCodeIntl();
   const [tab, setTab] = useState<ResourceManagerTab>(initialTab);
-  // CPU/memory share one snapshot; pause polling on the storage tab to spare disk IO.
+  // CPU / 内存共用一份进程快照；存储 tab 激活时停止轮询，避免和扫盘争抢 IO。
   const pollingActive = tab === "cpu" || tab === "memory";
   const [snapshot, setSnapshot] = useState<ResourceUsageSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Record<ResourceUsageCategory, boolean>>({
     base: true,
+    task: true,
     "builtin-plugin": true,
     "community-plugin": true,
   });
@@ -83,7 +69,7 @@ export function ResourceManagerApp({
     let inFlight = false;
 
     async function refresh() {
-      // Serial requests: no overlap while a slow Host sample is in flight.
+      // 请求串行：上一轮未返回（Host 采样慢）时不叠加新请求。
       if (inFlight) return;
       inFlight = true;
       try {
@@ -104,7 +90,7 @@ export function ResourceManagerApp({
     return () => {
       disposed = true;
       window.clearInterval(interval);
-      // Cancelling the timer is not enough; abort in-flight Host samples on unmount.
+      // 停止 renderer 定时器还不够，Host 在途采样也必须随页面生命周期取消。
       setSamplingActive?.(false);
     };
   }, [getSnapshot, intl, pollingActive, refreshIntervalMs, setSamplingActive]);
@@ -171,7 +157,7 @@ export function ResourceManagerApp({
   );
 }
 
-/** CPU/memory tab: metric cards left, grouped list showing the active column. */
+/** CPU / 内存 tab 的正文：左侧对应指标卡，右侧分组列表只显示当前指标列。 */
 function UsageTabContent({
   metric,
   snapshot,

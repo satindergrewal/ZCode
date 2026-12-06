@@ -1,18 +1,18 @@
 /* eslint-disable max-lines */
 /**
- * LexicalChatInput, the Lexical-based chat composer.
+ * LexicalChatInput — 基于 Lexical 的聊天输入框
  *
- * Lexical-based chat composer with slash commands and mention tags.
- * - Enter sends, Shift+Enter breaks the line
- * - IME-safe input
- * - Auto height (3 rows at rest, scrolls past that)
- * - Disabled state
- * - Trigger panels for `/` and `@` via SlashCommandPlugin / MentionPlugin
+ * 基于 Lexical 的聊天输入框，支持 slash command 和 mention tag。
+ * - Enter 发送，Shift+Enter 换行
+ * - 支持 IME 输入
+ * - 自动高度（默认显示 3 行，超出后滚动）
+ * - disabled 状态
+ * - 通过 SlashCommandPlugin / MentionPlugin 支持 `/` / `@` 的触发面板
  *
- * A presentation shell only — no conversation orchestration — with three adapters:
- * 1. useChatViewActiveTaskProvider from @/v4/activeTaskProvider.js (config-side reads);
- * 2. ChatComposerPasteEvent narrowed to the struct type this file exports;
- * 3. the mention panel toggles via enableMentionPanel; slash commands always read the CLI workspace catalog.
+ * 独立输入展示壳，不承载会话编排逻辑，仅做三处适配：
+ * 1. useChatViewActiveTaskProvider 来自 @/v4/activeTaskProvider.js（配置面读取）；
+ * 2. ChatComposerPasteEvent 收口为本文件导出的结构类型；
+ * 3. mention 面板用 enableMentionPanel 控制；slash command 始终读取 CLI workspace catalog。
  */
 import { $getPromptMarkdown } from "@/mentions/promptSerialization.js";
 import { PromptClipboardPlugin } from "@/mentions/PromptClipboardPlugin.js";
@@ -29,11 +29,13 @@ import { HistoryPlugin } from "@lexical/react/LexicalHistoryPlugin";
 import { useLexicalComposerContext } from "@lexical/react/LexicalComposerContext";
 import {
   $createParagraphNode,
+  $createRangeSelection,
   $createTextNode,
   $getSelection,
   $getNodeByKey,
   $setSelection,
   $getRoot,
+  $isElementNode,
   $isParagraphNode,
   $isRangeSelection,
   $isTextNode,
@@ -41,9 +43,17 @@ import {
   KEY_ARROW_UP_COMMAND,
   KEY_BACKSPACE_COMMAND,
   COMMAND_PRIORITY_HIGH,
+  COMMAND_PRIORITY_LOW,
+  CLEAR_HISTORY_COMMAND,
+  COMPOSITION_END_COMMAND,
+  COMPOSITION_START_COMMAND,
+  HISTORY_MERGE_TAG,
   KEY_ENTER_COMMAND,
   type EditorState,
   type LexicalEditor,
+  type NodeKey,
+  type PointType,
+  type TextNode,
 } from "lexical";
 import { SlashCommandPlugin } from "./SlashCommandPlugin.js";
 import type { AppSlashCommand } from "./slashCommandHelpers.js";
@@ -61,20 +71,36 @@ import { resolveMobileInputTextSizeClassName } from "@/lib/mobileTextInput.js";
 import type { MentionItemData } from "@/mentions/mentionTypes.js";
 import type { ComposerMentionPrefill } from "@/store/zcodeSessionStoreTypes.js";
 
-/** The old useChatComposer is gone; paste events narrow to this minimal structural type (ClipboardEvent-compatible). */
+/** 旧 useChatComposer 已删；粘贴事件收口为最小结构类型（ClipboardEvent 结构兼容）。 */
 export interface ChatComposerPasteEvent {
   clipboardData: DataTransfer | null;
   preventDefault: () => void;
   stopPropagation?: () => void;
 }
 
+export interface UserInputPresence {
+  raw: boolean;
+  trimmed: boolean;
+}
+
 export interface LexicalChatInputHandle {
   clear: () => void;
+  clearHistory: () => void;
   focus: () => void;
   getEditorState: () => EditorState;
   getMarkdown: () => string;
   getText: () => string;
   appendText: (text: string) => void;
+  /**
+   * 语音输入：用识别快照替换「语音文字」，首次在光标处插入（docs/chat/composer-voice-input.md）。
+   * 用户在语音文字末尾追加的文字保留在其后。preserveSelection 时不移动用户光标。
+   * 返回 false 表示语音文字本身已被用户改过，本次不写入。
+   */
+  setVoiceText: (text: string, options?: { preserveSelection?: boolean }) => boolean;
+  /** 语音输入开始：记录此刻的光标，用户在首个识别结果前接管时，最终文本插到这里 */
+  beginVoiceText: () => void;
+  /** 语音输入结束：remove 时删除语音文字（Escape），否则保留为普通文本 */
+  endVoiceText: (options: { remove: boolean }) => void;
   appendFileMention: (
     label: string,
     value: string,
@@ -177,7 +203,7 @@ export function shouldNormalizeLeadingChineseSlashAliasInput({
   );
 }
 
-/** Extract editor content; mention nodes emit their markdown here */
+/** 提取编辑器内容；mention 节点会在这里输出 markdown */
 function getEditorMarkdown(editorState: EditorState): string {
   let text = "";
   editorState.read(() => {
@@ -192,7 +218,7 @@ function replaceEditorText(editor: LexicalEditor, text: string) {
       const root = $getRoot();
       root.clear();
 
-      // Lexical getTextContent() joins paragraphs with \n\n; mirror that so newlines do not double.
+      // Lexical getTextContent() 用 \n\n 分隔段落，对称处理防止换行翻倍
       for (const line of text.split("\n\n")) {
         const paragraph = $createParagraphNode();
         if (line) {
@@ -257,7 +283,7 @@ export function replaceEditorWithMention(
       const root = $getRoot();
       root.clear();
       const paragraph = $createParagraphNode();
-      // Keep the trailing space so typing continues seamlessly; selection correctness rests on the TextNode text/DOM contract.
+      // 预填后保留空格供用户直接继续输入；选区正确性由 TextNode 文本/DOM 契约保证。
       const trailing = $createTextNode(trailingText || " ");
       paragraph.append($createPromptMentionNode(mention), trailing);
       root.append(paragraph);
@@ -268,10 +294,10 @@ export function replaceEditorWithMention(
 }
 
 /**
- * Insert a structured mention at the draft start, preserving existing Lexical nodes and paragraphs.
+ * 在草稿开头插入结构化 mention，同时保留已有 Lexical 节点和段落。
  *
- * Do not rebuild via getMarkdown to setMention: setMention is replace-style prefill and would
- * reinsert old mentions as plain TextNodes, downgrading live plugin/file/skill chips.
+ * 不能通过 getMarkdown → setMention 重建：setMention 是替换型预填，会把旧 mention
+ * 序列化后作为普通 TextNode 放回编辑器，导致已有 Plugin / 文件 / Skill chip 降级。
  */
 export function prependEditorMentionIfMissing(
   editor: LexicalEditor,
@@ -339,9 +365,9 @@ function replaceEditorWithSkillMention(
         $createPromptMentionNode({
           id: `prefill-skill:${skillName}`,
           category: "skills",
-          // The prefill path inserted a skill node, but its stored markdown stayed fixed at `$slug`, so
-          // entries like New Skill silently degraded on insert despite holding full translations. Pass the
-          // original markdown through and show the frontmatter name directly; no further UI munging of the title.
+          // 预填入口之前虽然会插入 skill node，但节点里保存的 markdown 仍固定成 `$slug`，
+          // 导致像 New Skill 这种入口即使理论上有完整转译内容，进入输入框后也会被悄悄降级。
+          // 这里显式透传原始 markdown，并直接显示 frontmatter name，避免 UI 再加工 skill 标题。
           label: skillName,
           value: skillName,
           markdown,
@@ -444,6 +470,205 @@ function appendEditorPlainText(editor: LexicalEditor, text: string) {
   );
 }
 
+type VoicePoint = { key: NodeKey; offset: number; type: "text" | "element" };
+
+/** 录音开始点：坐标加上记录时开始点之前的内容，用来判断开始点是否仍然指向同一处 */
+type VoiceStartPoint = VoicePoint & { before: string };
+
+function $readVoicePoint(point: PointType): VoicePoint {
+  return { key: point.key, offset: point.offset, type: point.type };
+}
+
+/** 开始点之前的内容：文本节点取 offset 前的文字；元素节点取 offset 前子节点的 key 序列 */
+function $readContentBefore(point: VoicePoint): string | null {
+  const node = $getNodeByKey(point.key);
+  if (point.type === "text") {
+    return $isTextNode(node) ? node.getTextContent().slice(0, point.offset) : null;
+  }
+  return $isElementNode(node)
+    ? node
+        .getChildren()
+        .slice(0, point.offset)
+        .map((child) => child.getKey())
+        .join(",")
+    : null;
+}
+
+function $readVoiceStartPoint(point: PointType): VoiceStartPoint | null {
+  const value = $readVoicePoint(point);
+  const before = $readContentBefore(value);
+  return before === null ? null : { ...value, before };
+}
+
+/**
+ * 修复原因：只检查 offset 是否越界时，用户在开始点之前插入或删除文字后旧 offset 仍被当作有效，
+ * 语音文字会插进原有文字中间（E2E：「ab前缀」变成「ab你好世界前缀」）。
+ * 现在要求开始点之前的内容与记录时一致，开始点之后的改动（例如用户紧接着打字）不影响。
+ */
+function $isVoiceStartPointValid(point: VoiceStartPoint): boolean {
+  return $isVoicePointValid(point) && $readContentBefore(point) === point.before;
+}
+
+function $isVoicePointValid(point: VoicePoint): boolean {
+  const node = $getNodeByKey(point.key);
+  if (point.type === "text") return $isTextNode(node) && point.offset <= node.getTextContentSize();
+  return $isElementNode(node) && point.offset <= node.getChildrenSize();
+}
+
+/**
+ * 修复原因：用户在首个识别结果前就开始打字时，最终文本曾插在当前光标处并把光标移到其后，
+ * 打断用户正在输入的位置。这里插到录音开始时的位置（说话早于打字，顺序也正确），不移动光标。
+ * 录音开始点已失效（之前的内容被改过或节点已不存在）时追加到末尾。
+ */
+function $insertVoiceTextKeepingCaret(node: TextNode, startPoint: VoiceStartPoint | null) {
+  const selection = $getSelection();
+  const caret = $isRangeSelection(selection)
+    ? { anchor: $readVoicePoint(selection.anchor), focus: $readVoicePoint(selection.focus) }
+    : null;
+  const point = startPoint && $isVoiceStartPointValid(startPoint) ? startPoint : null;
+  if (point) {
+    const target = $createRangeSelection();
+    target.anchor.set(point.key, point.offset, point.type);
+    target.focus.set(point.key, point.offset, point.type);
+    // insertNodes 内部优先使用当前选区，必须先设为当前选区，否则会插到用户光标处。
+    $setSelection(target);
+    target.insertNodes([node]);
+  } else {
+    $getRoot().selectEnd().insertNodes([node]);
+  }
+  if (!caret) {
+    $setSelection(null);
+    return;
+  }
+  // 插入会在开始点拆开文本节点：落在拆分点之后的光标要移到拆出的后半节点。
+  const after = node.getNextSibling();
+  const remap = (value: VoicePoint): VoicePoint =>
+    point &&
+    point.type === "text" &&
+    value.type === "text" &&
+    value.key === point.key &&
+    value.offset > point.offset &&
+    $isTextNode(after)
+      ? { key: after.getKey(), offset: value.offset - point.offset, type: "text" }
+      : value;
+  const anchor = remap(caret.anchor);
+  const focus = remap(caret.focus);
+  const restored = $createRangeSelection();
+  restored.anchor.set(anchor.key, anchor.offset, anchor.type);
+  restored.focus.set(focus.key, focus.offset, focus.type);
+  $setSelection(restored);
+}
+
+/**
+ * 语音文字写入器。唯一数据源是这里记录的节点 key 和上次写入的文本。
+ *
+ * - 语音文字是不可合并的独立 TextNode：用户在它前面或别处输入的文字不会被并进来。
+ * - 光标在语音文字末尾时继续打字，Lexical 会把字符追加进同一个节点。所以写入时只认
+ *   「节点内容以上次写入的文本开头」：开头部分替换为新识别结果，用户追加的后缀原样保留。
+ *   开头部分被用户改过（例如在语音文字中间编辑）就拒绝写入，保留用户版本。
+ * - 普通写入把光标放到节点末尾；用户已接管输入（preserveSelection）时不移动光标，
+ *   只把落在节点内的光标按新旧长度差平移，避免最终结果写入时打断用户正在输入的位置。
+ * - 第一次写入单独成为一条撤销记录，之后的临时结果用 HISTORY_MERGE_TAG 并入这条记录；
+ *   用户接管后的最终结果单独成为一条记录，不与用户的输入合并。
+ */
+function createVoiceTextWriter(editor: LexicalEditor) {
+  let voice: { key: NodeKey; text: string } | null = null;
+  let startPoint: VoiceStartPoint | null = null;
+  /**
+   * 把语音文字（节点开头的 voice.text）替换为 text，用户追加在其后的后缀原样保留。
+   * 节点不存在或开头已被用户改过时返回 false，不改动编辑器。
+   * preserveSelection 时把落在节点内的光标按长度差平移；否则光标放到节点末尾。
+   */
+  const $replaceVoicePrefix = (text: string, preserveSelection: boolean): boolean => {
+    if (!voice) return false;
+    const node = $getNodeByKey(voice.key);
+    const current = $isTextNode(node) ? node.getTextContent() : null;
+    if (!$isTextNode(node) || current === null || !current.startsWith(voice.text)) return false;
+    const previousLength = voice.text.length;
+    const next = text + current.slice(previousLength);
+    if (!next) {
+      node.remove();
+      voice = null;
+      return true;
+    }
+    const selection = $getSelection();
+    const mapOffset = (offset: number) =>
+      offset >= previousLength
+        ? offset - previousLength + text.length
+        : Math.min(offset, text.length);
+    const anchor =
+      $isRangeSelection(selection) && selection.anchor.key === node.getKey()
+        ? mapOffset(selection.anchor.offset)
+        : null;
+    const focus =
+      $isRangeSelection(selection) && selection.focus.key === node.getKey()
+        ? mapOffset(selection.focus.offset)
+        : null;
+    node.setTextContent(next);
+    if (!preserveSelection) node.select();
+    else if ($isRangeSelection(selection)) {
+      if (anchor !== null) selection.anchor.set(node.getKey(), anchor, "text");
+      if (focus !== null) selection.focus.set(node.getKey(), focus, "text");
+    }
+    voice = { key: node.getKey(), text };
+    return true;
+  };
+  return {
+    beginVoiceText() {
+      startPoint = editor.getEditorState().read(() => {
+        const selection = $getSelection();
+        return $isRangeSelection(selection) ? $readVoiceStartPoint(selection.anchor) : null;
+      });
+    },
+    setVoiceText(text: string, options?: { preserveSelection?: boolean }): boolean {
+      const preserveSelection = options?.preserveSelection === true;
+      const tag =
+        voice && !preserveSelection
+          ? [PROGRAMMATIC_UPDATE_TAG, HISTORY_MERGE_TAG]
+          : [PROGRAMMATIC_UPDATE_TAG];
+      let accepted = true;
+      editor.update(
+        () => {
+          if (!voice) {
+            if (!text) return;
+            const created = $createTextNode(text).toggleUnmergeable();
+            if (preserveSelection) {
+              $insertVoiceTextKeepingCaret(created, startPoint);
+            } else {
+              let selection = $getSelection();
+              if (!$isRangeSelection(selection)) selection = $getRoot().selectEnd();
+              selection.insertNodes([created]);
+              created.select();
+            }
+            voice = { key: created.getKey(), text };
+            return;
+          }
+          accepted = $replaceVoicePrefix(text, preserveSelection);
+        },
+        { tag, discrete: true },
+      );
+      return accepted;
+    },
+    endVoiceText({ remove }: { remove: boolean }) {
+      if (!voice) return;
+      const key = voice.key;
+      editor.update(
+        () => {
+          // 修复原因：删除曾要求节点全文等于语音文字，用户在语音文字后追加输入（同一节点）再按
+          // Escape 时整段都没删（E2E：「前缀模拟临时abc」原样保留）。现在与写入一样按前缀判断：
+          // 只删语音文字、保留用户后缀和光标；前缀被用户改写时保留用户版本。
+          if (remove) $replaceVoicePrefix("", true);
+          // 无论是否删除，留下的节点都恢复为可合并的普通文本节点。
+          const node = $getNodeByKey(key);
+          if ($isTextNode(node) && node.isUnmergeable()) node.toggleUnmergeable();
+          voice = null;
+        },
+        { tag: [PROGRAMMATIC_UPDATE_TAG, HISTORY_MERGE_TAG], discrete: true },
+      );
+    },
+  };
+}
+
 function getPromptMentionIdAfterDomSelection(rootElement: HTMLElement): string | null {
   const selection = window.getSelection();
   if (!selection?.isCollapsed || !selection.anchorNode) {
@@ -502,10 +727,10 @@ function selectAfterPromptMentionById(mentionId: string): boolean {
 }
 
 /**
- * Keyboard behavior plugin: Enter sends, Shift+Enter breaks the line.
+ * 键盘行为插件：Enter 发送，Shift+Enter 换行
  *
- * Intercepts Enter at COMMAND_PRIORITY_HIGH,
- * suppressing Lexical's default paragraph insertion.
+ * 用 COMMAND_PRIORITY_HIGH 截获 Enter 按键，
+ * 阻止 Lexical 默认的段落插入行为。
  */
 function KeyboardPlugin({
   onSubmit,
@@ -523,7 +748,7 @@ function KeyboardPlugin({
   enterSubmits: boolean;
 }) {
   const [editor] = useLexicalComposerContext();
-  // Scope-rebind layer: the composer command slice of the effective table; ref-passed so listeners never remount.
+  // 作用域改绑层：读生效表的 composer 命令切片；ref 透传避免按键监听重挂。
   const effectiveShortcutBindings = useEffectiveShortcutBindings();
   const composerEffectiveRef = useRef({
     composerSend: effectiveShortcutBindings.composerSend ?? [],
@@ -545,16 +770,16 @@ function KeyboardPlugin({
           return true;
         }
 
-        // IME composing (e.g. CJK input): let it through
+        // IME 正在组合中（如中文输入法），不拦截
         if (event.isComposing) {
           return false;
         }
 
         const text = getEditorMarkdown(editor.getEditorState());
 
-        // Scope-rebind layer: user bindings beat built-ins.
-        // newline hit, let Lexical insert the paragraph; send hit, run the same gates as the main chain;
-        // no hit, fall through to the main chain below (reverse delivery, modifier newline, viewport gates).
+        // 作用域改绑层：用户键位表优先于内置默认。
+        // 命中换行 → 放行 Lexical 插段落；命中发送 → 走与主链等价的门禁分支；
+        // 未命中 → 落到下方主链（含反转投递 / 修饰组合换行 / 视口门禁）。
         const composerEffective = composerEffectiveRef.current;
         const scopedAction = resolveComposerKeyAction(event, composerEffective);
         if (scopedAction === "newline") {
@@ -562,10 +787,10 @@ function KeyboardPlugin({
         }
         if (scopedAction === "send") {
           const modifiedScopedEnter = event.shiftKey || event.ctrlKey || event.metaKey;
-          // With reverse delivery on, modified combos defer to the main chain (Ctrl+Enter means reverse delivery; delivery semantics beat keybindings)
+          // 反转投递开启时带修饰组合让位主链（Ctrl+Enter = 反向 delivery，交付语义比键位更具体）
           if (!(modifiedScopedEnter && onModifiedSubmit)) {
-            // Same gates as the main chain's plain Enter: unmodified combos honor submitDisabled and the
-            // mobile enterSubmits viewport gate; modified combos skip the viewport gate (as onModifiedSubmit does).
+            // 与主链裸 Enter 等价的门禁：无修饰组合受 submitDisabled / 手机视口 enterSubmits；
+            // 带修饰组合不受视口门禁（与主链 onModifiedSubmit 路径一致）。
             if (submitDisabled || (!modifiedScopedEnter && !enterSubmits)) {
               return false;
             }
@@ -586,8 +811,8 @@ function KeyboardPlugin({
           }
         }
 
-        // Main-chain precheck: once composerSend is rebound away (no plain Enter in the effective table),
-        // plain Enter no longer sends, so Lexical newlines (the expected post-rebind behavior).
+        // 主链前置检查：composerSend 已改绑走（生效绑定不含裸 Enter）时，
+        // 裸 Enter 不再代表发送，放行 Lexical 换行（"Ctrl+Enter 党"改绑后的预期行为）。
         if (
           !event.shiftKey &&
           !event.ctrlKey &&
@@ -617,14 +842,14 @@ function KeyboardPlugin({
           return true;
         }
 
-        // Shift+Enter, and Ctrl/Meta+Enter while reverse delivery is off, keep newline behavior.
+        // Shift+Enter，以及未启用反转投递时的 Ctrl/Meta+Enter 继续换行。
         if (event.shiftKey || event.ctrlKey || event.metaKey) {
           return false;
         }
 
-        // While a request is in flight the draft stays editable, but must not submit again. Mapping the
-        // state to disabled killed typing and the mention panel together; dropping disabled alone let Enter
-        // submit and wipe the draft. With submitDisabled, hand Enter back to Lexical as a newline.
+        // 当前请求进行中时，输入框仍允许继续编辑草稿，但此时不能再次提交。
+        // 之前把状态直接映射成 disabled，导致输入和联想面板一起失效；如果只去掉 disabled，
+        // Enter 又会误触发 submit 并清空草稿。这里在 submitDisabled 时把 Enter 退回给 Lexical 处理换行。
         if (submitDisabled || !enterSubmits) {
           return false;
         }
@@ -639,8 +864,8 @@ function KeyboardPlugin({
           })
         ) {
           const submitResult = onSubmit(text);
-          // The business layer may reject the submit and keep the draft. The key handler must not reset
-          // unconditionally, or rejected submits would still swallow typed input.
+          // 业务层可能拒绝本次提交并要求草稿留在输入框。
+          // Enter 键盘层不能无条件 reset，否则即使业务层未发送，用户输入也会被吃掉。
           if (shouldResetLexicalEditorAfterSubmit(submitResult)) {
             resetEditor(editor);
           }
@@ -678,9 +903,9 @@ function KeyboardPlugin({
           return false;
         }
 
-        // Mention insert pads a trailing space for continued typing; Backspace used to eat the space
-        // first and the token next, reading as press-twice-to-delete. With the caret right after the pad,
-        // remove space and token in one stroke.
+        // mention 插入时会自动补一个空格用于继续输入，
+        // 之前 Backspace 会先删这个空格，再删 token，用户体感是“要按两次才删掉标签”。
+        // 这里在“光标正好位于补位空格后”时，直接一次性删除空格 + mention token。
         event?.preventDefault();
         previousSibling.remove();
         node.remove();
@@ -713,9 +938,9 @@ function KeyboardPlugin({
         return;
       }
 
-      // macOS Option+ArrowRight word-jumps over DOM text and used to park the caret inside the mention's
-      // filename; the next keystroke made Lexical treat the token as replaced text. At the token's left
-      // bound, move selection explicitly past it, keeping mention edits atomic.
+      // macOS Option+ArrowRight 会按 DOM 文本做词级跳转，之前会把光标落进
+      // mention token 内部的文件名文本；下一次输入时 Lexical 会把 token 当作被替换内容删除。
+      // 在 token 左边界显式把 selection 移到 token 后侧，保持 mention 的原子编辑语义。
       event.preventDefault();
       event.stopImmediatePropagation();
       editor.update(
@@ -726,11 +951,11 @@ function KeyboardPlugin({
       );
     };
 
-    // Scope-rebind layer, non-Enter dispatch (one open policy): KEY_ENTER_COMMAND fires for Enter only.
-    // Send/newline rebound to a non-Enter key (F9, say) dispatches from the root keydown capture, else the
-    // rebind is dead and plain-Enter-falls-back-to-newline would lose keyboard send entirely. A non-Enter
-    // physical key has no mobile soft-keyboard misfire, so send skips the enterSubmits viewport gate; no
-    // overlap with reverse delivery (Ctrl/Meta+Enter only), no deferral needed.
+    // 作用域改绑层·非 Enter 分发（统一开放策略）：KEY_ENTER_COMMAND 只对 Enter
+    // 派发，用户把发送/换行绑成非 Enter 键（如 F9）时由 root keydown capture 分发，
+    // 否则改绑是死绑定，且裸 Enter 回退换行会让键盘发送能力整体丢失。
+    // 非 Enter 物理键不存在手机软键盘误发问题，send 不受 enterSubmits 视口门禁；
+    // 与反转投递（仅响应 Ctrl/Meta+Enter）无交集，无需让位。
     const handleNonEnterScopedKeydown = (event: KeyboardEvent) => {
       if (disabled || event.repeat || event.isComposing || event.key === "Enter") {
         return;
@@ -803,88 +1028,209 @@ function KeyboardPlugin({
   return null;
 }
 
+export function shouldRecordUserInputStart(tags: ReadonlySet<string>): boolean {
+  return !tags.has(PROGRAMMATIC_UPDATE_TAG) && !tags.has(HISTORY_NAVIGATION_UPDATE_TAG);
+}
+
+interface TextContentPublicationState {
+  lastPublishedText: string;
+  pendingComposition: boolean;
+}
+
+export function resolveTextContentPublication(params: {
+  composing: boolean;
+  nextText: string;
+  state: TextContentPublicationState;
+}): { publish: string | null; state: TextContentPublicationState } {
+  if (params.composing) {
+    return {
+      publish: null,
+      state: { ...params.state, pendingComposition: true },
+    };
+  }
+  if (params.nextText === params.state.lastPublishedText) {
+    return {
+      publish: null,
+      state: params.state.pendingComposition
+        ? { ...params.state, pendingComposition: false }
+        : params.state,
+    };
+  }
+  return {
+    publish: params.nextText,
+    state: { lastPublishedText: params.nextText, pendingComposition: false },
+  };
+}
+
 /**
- * Text-change plugin.
+ * 文本变化插件
  *
- * Lexical's own OnChangePlugin skips the first character typed into an empty editor via its internal
- * \`prevEditorState.isEmpty()\`, so the parent's input state misses it and the send button desyncs. Listen
- * to update directly and sync only when the serialized markdown really changes; first characters land too.
+ * 直接用 Lexical 自带的 OnChangePlugin 时，第一次从空编辑器输入字符会被内部的
+ * `prevEditorState.isEmpty()` 直接跳过，父组件的 input 状态拿不到首字符，发送按钮和输入内容会错位。
+ * 这里改成自己监听 update，只在序列化后的 markdown 真正变化时同步，首字符输入也能稳定回传。
  */
 function TextContentPlugin({
   onChange,
+  onUserInputClear,
+  onUserInputPresenceChange,
+  onUserInputStart,
   taskId,
 }: {
   onChange?: (text: string) => void;
+  onUserInputClear?: () => void;
+  onUserInputPresenceChange?: (presence: UserInputPresence) => void;
+  onUserInputStart?: () => void;
   taskId?: string | null;
 }) {
   const [editor] = useLexicalComposerContext();
-  // IME composing flag: do not trust editor.isComposing() inside the update listener; whether it already
-  // reflects the composition is timing-dependent, and a false there misreads long CJK compositions as input
-  // lag. Maintain it from compositionstart/compositionend instead, robust and explicit.
+  // IME 组合态标记:不直接依赖 editor.isComposing(),因为它在 update listener 同步执行时
+  // 是否已反映组合态存在时序不确定性,读不到 true 会把中文/日文长文本组合的高耗时误报成打字卡顿。
+  // 改由 compositionstart/compositionend 事件自行维护,稳健可控。
   const composingRef = useRef(false);
+  const compositionEndFrameRef = useRef<number | null>(null);
+  const publicationRef = useRef<TextContentPublicationState | null>(null);
+  if (!publicationRef.current) {
+    publicationRef.current = {
+      lastPublishedText: getEditorMarkdown(editor.getEditorState()),
+      pendingComposition: false,
+    };
+  }
+
+  const publishEditorState = useCallback(() => {
+    if (!onChange || composingRef.current) return false;
+    const nextText = getEditorMarkdown(editor.getEditorState());
+    onUserInputPresenceChange?.({
+      raw: nextText.length > 0,
+      trimmed: nextText.trim().length > 0,
+    });
+    const publication = resolveTextContentPublication({
+      composing: false,
+      nextText,
+      state: publicationRef.current!,
+    });
+    publicationRef.current = publication.state;
+    if (publication.publish === null) return false;
+    onChange(publication.publish);
+    return true;
+  }, [editor, onChange, onUserInputPresenceChange]);
 
   useEffect(() => {
-    const handleCompositionStart = () => {
+    const startComposition = () => {
       composingRef.current = true;
+      publicationRef.current = {
+        ...publicationRef.current!,
+        pendingComposition: true,
+      };
+      if (compositionEndFrameRef.current !== null) {
+        cancelAnimationFrame(compositionEndFrameRef.current);
+        compositionEndFrameRef.current = null;
+      }
     };
-    const handleCompositionEnd = () => {
-      // compositionend fires as the composition closes, but the committing update listener usually runs
-      // in the same synchronous task; clearing the flag at once would misread that heavy pass as input lag.
-      // queueMicrotask the clear until after the current task, so the commit pass still short-circuits as
-      // composing and timing resumes normally after.
-      queueMicrotask(() => {
-        composingRef.current = false;
+    const finishComposition = () => {
+      composingRef.current = false;
+      if (compositionEndFrameRef.current !== null) {
+        cancelAnimationFrame(compositionEndFrameRef.current);
+      }
+      // Chrome 在 compositionend 前已处理 input；Firefox/Safari 可能在随后处理。
+      // 下一帧只作跨浏览器兜底；真实 update listener 先发布时这里会因正文相同 no-op。
+      compositionEndFrameRef.current = requestAnimationFrame(() => {
+        compositionEndFrameRef.current = null;
+        publishEditorState();
       });
     };
-
-    // The root remounts; registerRootListener rebinding across old and new roots is the correct hook.
-    return editor.registerRootListener((rootElement, previousRootElement) => {
-      previousRootElement?.removeEventListener("compositionstart", handleCompositionStart);
-      previousRootElement?.removeEventListener("compositionend", handleCompositionEnd);
-      rootElement?.addEventListener("compositionstart", handleCompositionStart);
-      rootElement?.addEventListener("compositionend", handleCompositionEnd);
+    const unregisterStart = editor.registerCommand(
+      COMPOSITION_START_COMMAND,
+      () => {
+        startComposition();
+        return false;
+      },
+      COMMAND_PRIORITY_LOW,
+    );
+    const unregisterEnd = editor.registerCommand(
+      COMPOSITION_END_COMMAND,
+      () => {
+        finishComposition();
+        return false;
+      },
+      COMMAND_PRIORITY_LOW,
+    );
+    const unregisterRoot = editor.registerRootListener((rootElement, previousRootElement) => {
+      previousRootElement?.removeEventListener("compositionstart", startComposition);
+      previousRootElement?.removeEventListener("compositionend", finishComposition);
+      rootElement?.addEventListener("compositionstart", startComposition);
+      rootElement?.addEventListener("compositionend", finishComposition);
     });
-  }, [editor]);
+    return () => {
+      unregisterStart();
+      unregisterEnd();
+      unregisterRoot();
+      if (compositionEndFrameRef.current !== null) {
+        cancelAnimationFrame(compositionEndFrameRef.current);
+        compositionEndFrameRef.current = null;
+      }
+    };
+  }, [editor, publishEditorState]);
 
   useEffect(() => {
     if (!onChange) {
       return;
     }
 
-    return editor.registerUpdateListener(
-      ({ dirtyElements, dirtyLeaves, editorState, prevEditorState, tags }) => {
-        if (dirtyElements.size === 0 && dirtyLeaves.size === 0) {
-          return;
-        }
+    return editor.registerUpdateListener(({ dirtyElements, dirtyLeaves, editorState, tags }) => {
+      if (dirtyElements.size === 0 && dirtyLeaves.size === 0) {
+        return;
+      }
 
-        // Input-lag timing: wraps the hot path, full serialization plus the synchronous onChange re-render.
-        const startedAt = performance.now();
-
-        const nextText = getEditorMarkdown(editorState);
-        const previousText = getEditorMarkdown(prevEditorState);
-        if (nextText === previousText) {
-          return;
-        }
-
-        onChange(nextText);
-
-        const lagMs = performance.now() - startedAt;
-        // Programmatic edits and IME compositions are not input lag; recordInputLag short-circuits both.
-        recordInputLag({
-          lagMs,
-          textLength: nextText.length,
-          isProgrammatic: tags.has(PROGRAMMATIC_UPDATE_TAG),
-          isComposing: composingRef.current,
-          taskId: taskId ?? undefined,
+      const userInputUpdate = shouldRecordUserInputStart(tags);
+      if (userInputUpdate) onUserInputStart?.();
+      // 候选正文仍留在 Lexical，但发送按钮沿用旧交互，只订阅有无正文的布尔量。
+      if (composingRef.current) {
+        editorState.read(() => {
+          const nextText = $getRoot().getTextContent();
+          onUserInputPresenceChange?.({
+            raw: nextText.length > 0,
+            trimmed: nextText.trim().length > 0,
+          });
         });
-      },
-    );
-  }, [editor, onChange, taskId]);
+        return;
+      }
+      // 输入卡顿计时：普通输入只序列化当前状态一次；IME 候选阶段完全留在 Lexical，
+      // compositionend 后的最终 update 才序列化并发布给 React 草稿 owner。
+      const startedAt = performance.now();
+      const nextText = getEditorMarkdown(editorState);
+      onUserInputPresenceChange?.({
+        raw: nextText.length > 0,
+        trimmed: nextText.trim().length > 0,
+      });
+      if (nextText.length === 0 && userInputUpdate) onUserInputClear?.();
+      const publicationState = publicationRef.current!;
+      const compositionCommit = publicationState.pendingComposition;
+      const publication = resolveTextContentPublication({
+        composing: composingRef.current,
+        nextText,
+        state: publicationState,
+      });
+      publicationRef.current = publication.state;
+      if (publication.publish === null) return;
+
+      onChange(publication.publish);
+
+      const lagMs = performance.now() - startedAt;
+      // 程序化改写与 IME 组合态不算打字卡顿(判定在 recordInputLag 内统一短路)。
+      recordInputLag({
+        lagMs,
+        textLength: nextText.length,
+        isProgrammatic: tags.has(PROGRAMMATIC_UPDATE_TAG),
+        isComposing: composingRef.current || compositionCommit,
+        taskId: taskId ?? undefined,
+      });
+    });
+  }, [editor, onChange, onUserInputClear, onUserInputPresenceChange, onUserInputStart, taskId]);
 
   return null;
 }
 
-/** Editor editable-state plugin */
+/** 编辑器可编辑状态控制插件 */
 function EditablePlugin({ editable }: { editable: boolean }) {
   const [editor] = useLexicalComposerContext();
 
@@ -933,8 +1279,8 @@ function E2ELexicalInputBridgePlugin({ inputTestId }: { inputTestId?: string }) 
         return;
       }
 
-      // E2E must drive real Lexical state; poking the contenteditable DOM bypasses editor updates and
-      // risks typing into the wrong composer, detaching test conclusions from product behavior.
+      // E2E 需要驱动真实 Lexical state；只改 DOM contenteditable 会绕过 editor update，
+      // 容易把文本误打到主输入框，导致测试结论和产品行为脱节。
       Object.defineProperty(input, "__zcodeLexicalInputE2E", {
         configurable: true,
         value: bridge,
@@ -962,14 +1308,14 @@ function E2ELexicalInputBridgePlugin({ inputTestId }: { inputTestId?: string }) 
       if (previousRootElement !== rootElement) {
         detachBridge(previousRootElement);
       }
-      // The E2E bridge queried the DOM once per effect. A root mounting after the plugin, or remounted by
-      // Lexical, left the bridge missing forever.
+      // E2E bridge 之前只在 effect 里查询一次 DOM。
+      // 编辑器 root 如果比插件晚挂载或被 Lexical 重挂载，bridge 会永久缺失。
       attachBridge(resolveInput(rootElement));
     });
 
     tryAttachBridge();
-    // In edit flows, initialValue restore, Lexical root registration and React commit order can span
-    // frames. The short poll only attaches the test bridge; product behavior never depends on it.
+    // edit 场景里 ChatPromptEditor 的 initialValue 回填、Lexical root 注册、
+    // React DOM 提交顺序可能跨多个帧。短轮询只负责补挂测试 bridge，不参与产品行为。
     retryTimer = window.setInterval(tryAttachBridge, 100);
 
     return () => {
@@ -1032,9 +1378,9 @@ function PromptHistoryPlugin({
     (nextIndex: number | null, nextValue: string) => {
       historyIndexRef.current = nextIndex;
       applyingHistoryRef.current = true;
-      // Use the dedicated HISTORY_NAVIGATION_UPDATE_TAG, not the generic PROGRAMMATIC_UPDATE_TAG, so
-      // SlashCommandPlugin can tell history restore from a live slash query; otherwise restoring an entry
-      // containing / reopens the panel and its COMMAND_PRIORITY_CRITICAL eats the following arrow keys.
+      // 使用专用 HISTORY_NAVIGATION_UPDATE_TAG 而非通用 PROGRAMMATIC_UPDATE_TAG，
+      // 使 SlashCommandPlugin 能区分"历史回填"与"用户正在输入 slash 查询"，
+      // 防止回填含 / 的历史条目时面板重新打开并以 COMMAND_PRIORITY_CRITICAL 吞掉后续方向键。
       editor.update(
         () => {
           const root = $getRoot();
@@ -1072,8 +1418,8 @@ function PromptHistoryPlugin({
       const text = getEditorMarkdown(editor.getEditorState());
       const currentIndex = historyIndexRef.current;
 
-      // History navigation takes the arrows only for an empty input or while already browsing history,
-      // never stealing the caret movement multi-line typing relies on.
+      // 历史导航只在“空输入”或“已经进入历史浏览态”时接管上下键，
+      // 避免抢走多行输入原本的光标移动行为。
       if (currentIndex === null && text.length > 0) {
         return false;
       }
@@ -1160,9 +1506,9 @@ function LeadingChineseSlashAliasPlugin({ disabled }: { disabled?: boolean }) {
         return;
       }
 
-      // Under a CJK IME, a leading slash meant to open the command palette can land as the enumeration
-      // comma. Intercept a hand-typed comma at the very start only, normalizing it to `/` immediately; the
-      // comma never becomes a second slash-match syntax.
+      // 中文输入法下用户在输入框第一位想打 `/` 唤起命令时，
+      // 可能会实际输入顿号 `、`。这里只拦截真实手输且位于全文开头的顿号，
+      // 立即归一成标准 `/`，避免把顿号扩散成 slash command 的另一套匹配语法。
       event.preventDefault();
       editor.update(
         () => {
@@ -1212,8 +1558,8 @@ function PasteCapturePlugin({
       const wasDefaultPrevented = event.defaultPrevented;
       onPaste(event);
       if (event.defaultPrevented && !wasDefaultPrevented) {
-        // Once the long text became an attachment, block Lexical's follow-up paste command, or the body
-        // inserts too and the content duplicates.
+        // 长文本已经被转成附件后，必须阻断 Lexical 后续 paste command，
+        // 否则会出现“附件有了，正文也被插入”的双份内容。
         event.stopImmediatePropagation();
       }
     };
@@ -1229,7 +1575,7 @@ function PasteCapturePlugin({
   return null;
 }
 
-/** Exposes focus / clear / getText to the host */
+/** 暴露 focus / clear / getText 给外部 */
 export function insertEditorMention(
   editor: LexicalEditor,
   mention: ComposerMentionPrefill,
@@ -1238,9 +1584,8 @@ export function insertEditorMention(
   const selection = selectionState?.read(() => $getSelection()?.clone() ?? null);
   editor.update(
     () => {
-      // The overlay takes focus and Lexical loses the selection; restore the pre-menu caret so typing does
-      // not overwrite the draft. The draft may have been replaced while open; with the old nodes gone,
-      // restoring would throw, so skip it.
+      // 浮层获取焦点后 Lexical 选区会丢失，恢复打开菜单前的光标，避免覆盖整份草稿。
+      // 草稿可能在菜单打开期间被替换；旧节点不存在时不能恢复选区，否则 Lexical 会抛错。
       if ($isRangeSelection(selection)) {
         if ($getNodeByKey(selection.anchor.key) && $getNodeByKey(selection.focus.key)) {
           $setSelection(selection);
@@ -1270,8 +1615,12 @@ function EditorApiPlugin({
       return;
     }
 
+    const voiceText = createVoiceTextWriter(editor);
     editorApiRef.current = {
       clear: () => resetEditor(editor),
+      clearHistory: () => {
+        editor.dispatchCommand(CLEAR_HISTORY_COMMAND, undefined);
+      },
       focus: () => editor.focus(),
       getEditorState: () => editor.getEditorState(),
       getMarkdown: () => getEditorMarkdown(editor.getEditorState()),
@@ -1284,6 +1633,9 @@ function EditorApiPlugin({
         data?: MentionItemData,
         trailingText = " ",
       ) => appendEditorFileMention(editor, label, value, markdown, data, trailingText),
+      beginVoiceText: voiceText.beginVoiceText,
+      setVoiceText: voiceText.setVoiceText,
+      endVoiceText: voiceText.endVoiceText,
       insertMention: (mention, selectionState) =>
         insertEditorMention(editor, mention, selectionState),
       prependMentionIfMissing: (mention) => prependEditorMentionIfMissing(editor, mention),
@@ -1320,12 +1672,15 @@ interface LexicalChatInputProps {
   onSubmit: (text: string) => LexicalSubmitResult;
   onModifiedSubmit?: (text: string) => LexicalSubmitResult;
   onChange?: (text: string) => void;
+  onUserInputClear?: () => void;
+  onUserInputPresenceChange?: (presence: UserInputPresence) => void;
+  onUserInputStart?: () => void;
   onFocus?: () => void;
   triggerPanelContainer?: HTMLElement | null;
   workspacePath: string;
   workspaceIdentity?: string;
   taskId: string | null;
-  /** Affects the skill reference catalog only; drafts may use the prewarmed session runtime. */
+  /** 仅影响 Skill 引用目录；草稿可使用 prewarm Session runtime。 */
   skillCatalogSessionId?: string | null;
   inputTestId?: string;
   editorApiRef?: React.MutableRefObject<LexicalChatInputHandle | null>;
@@ -1335,10 +1690,12 @@ interface LexicalChatInputProps {
   onWhiteboardMentionSelected?: (boardId: string) => void | Promise<void>;
   onPaste?: (event: ChatComposerPasteEvent) => void;
   excludedSlashCommandNames?: readonly string[];
-  /** App-local slash commands (e.g. /side): selecting runs a UI action, sends nothing. */
+  /** App 层本地斜杠命令（如 `/side`），选中即执行 UI 行为，不发送。 */
   appSlashCommands?: readonly AppSlashCommand[];
-  /** Mention (@/#) panel switch. Explicitly off until the v4 data plane is ready; the entry point stays. */
+  /** mention（@/#）面板开关。v4 数据面未就绪时显式关闭，入口保留。 */
   enableMentionPanel?: boolean;
+  /** 调用方额外挂在同一个 LexicalComposer 里的插件（如设计模式元素 token 同步） */
+  extraPlugins?: React.ReactNode;
 }
 
 const EDITOR_THEME = {
@@ -1354,6 +1711,9 @@ export function LexicalChatInput({
   onSubmit,
   onModifiedSubmit,
   onChange,
+  onUserInputClear,
+  onUserInputPresenceChange,
+  onUserInputStart,
   onFocus,
   triggerPanelContainer,
   workspacePath,
@@ -1369,6 +1729,7 @@ export function LexicalChatInput({
   onPaste,
   excludedSlashCommandNames,
   appSlashCommands,
+  extraPlugins,
   enableMentionPanel = true,
 }: LexicalChatInputProps) {
   const inputMountedAtRef = useRef(Date.now());
@@ -1392,7 +1753,7 @@ export function LexicalChatInput({
 
     let frameId: number | null = null;
     const logReady = () => {
-      logger.info("[LexicalChatInput] composer first frame complete", {
+      logger.info("[LexicalChatInput] 输入编辑器首帧完成", {
         durationMs: Date.now() - inputMountedAtRef.current,
         activeTaskProvider,
         disabled,
@@ -1405,8 +1766,8 @@ export function LexicalChatInput({
       });
     };
 
-    // Editor init, slash/mention plugins and the external portal live in different components; tick once
-    // next frame so the mark aligns with the composer shell's first frame and the toolbar portal ready.
+    // Lexical 编辑器初始化、slash/mention plugin 和外部 portal 分属不同组件。
+    // 这里等浏览器下一帧再打点，才能和 composer shell 首帧、toolbar portal ready 对齐。
     if (typeof requestAnimationFrame === "function") {
       frameId = requestAnimationFrame(logReady);
     } else {
@@ -1438,8 +1799,9 @@ export function LexicalChatInput({
     },
     [editorApiRef, onSubmit],
   );
-  // Lexical's ContentEditable props are an exclusive union: aria-placeholder requires placeholder along
-  // with it. A bare ternary JSX lost that pairing across branches and misreported the missing placeholder.
+  // Lexical 的 ContentEditable props 是一个互斥联合类型，
+  // aria-placeholder 一旦出现就要求 placeholder 同时存在。
+  // 之前直接写三元 JSX，TypeScript 在合并两条分支时没有正确保留这组联动约束，导致误报缺少 placeholder。
   const contentEditableProps: React.ComponentProps<typeof ContentEditable> = placeholder
     ? {
         "aria-placeholder": placeholder,
@@ -1461,9 +1823,8 @@ export function LexicalChatInput({
 
   const contentEditable = (
     <ContentEditable
-      // Bugfix: mention nodes are inline-flex chips at fixed leading; body text inheriting the browser's
-      // normal line-height computes baselines across differing line boxes as typing continues after a token.
-      // Pin the body leading here, and allow 16px on phone remote so iOS focus zoom stands down.
+      // Bugfix: mention node 使用固定行高的 inline-flex chip，普通正文如果继承浏览器 normal line-height，
+      // 在 token 后继续输入文字时会按不同 line box 计算基线；这里显式收口正文行高，并允许手机远控使用 16px 防止 iOS 聚焦放大。
       className={`min-h-10 max-h-40 overflow-y-auto ${resolveMobileInputTextSizeClassName({
         avoidIosInputFocusZoom,
       })} text-foreground outline-none`}
@@ -1478,8 +1839,8 @@ export function LexicalChatInput({
       namespace: "ChatInput",
       theme: EDITOR_THEME,
       nodes: [PromptMentionNode],
-      // A fresh initialConfig per render records composer subtree prop changes every time; the config is
-      // static, so one stable reference keeps unrelated updates from bubbling through the composer.
+      // LexicalComposer initialConfig 每次 render 新建会让输入区子树被记录为 props 变化；
+      // 配置内容本身是静态的，固定引用能避免无关状态更新触发 composer 子树冒泡。
       onError: (error: Error) => {
         logger.error("[LexicalChatInput] editor error:", error);
       },
@@ -1494,7 +1855,13 @@ export function LexicalChatInput({
           <PlainTextPlugin contentEditable={contentEditable} ErrorBoundary={LexicalErrorBoundary} />
           <HistoryPlugin />
           <PromptClipboardPlugin />
-          <TextContentPlugin onChange={onChange} taskId={taskId} />
+          <TextContentPlugin
+            onChange={onChange}
+            onUserInputClear={onUserInputClear}
+            onUserInputPresenceChange={onUserInputPresenceChange}
+            onUserInputStart={onUserInputStart}
+            taskId={taskId}
+          />
           <KeyboardPlugin
             onSubmit={handleSubmit}
             onModifiedSubmit={onModifiedSubmit}
@@ -1531,12 +1898,13 @@ export function LexicalChatInput({
             onWhiteboardMentionSelected={onWhiteboardMentionSelected}
           />
         ) : null}
+        {extraPlugins}
       </LexicalComposer>
     </div>
   );
 }
 
-/** A minimal error boundary */
+/** 简单的错误边界 */
 function LexicalErrorBoundary({ children }: { children: React.ReactNode }) {
   return <>{children}</>;
 }

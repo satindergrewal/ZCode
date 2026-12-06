@@ -1,4 +1,9 @@
-import { disposeServiceResourcesAndWait, getAppConfigDir } from "@zcode/services/node";
+import { migrateApplicationStorage, createSettingService } from "@zcode/services/node";
+import {
+  disposeServiceResourcesAndWait,
+  getAppConfigDir,
+  getCredentialsFilePath,
+} from "@zcode/services/node";
 import type { IChannel } from "@zcode/rpc";
 import {
   ZCODE_VERSION,
@@ -9,6 +14,7 @@ import {
   helloAckMessageSchema,
 } from "@zcode/shared";
 import type { HelloMessage, HelloAckMessage } from "@zcode/shared";
+import { prepareServerCredentialStorage } from "@zcode/shared/credential-security";
 import { createStdioServer } from "./stdio.js";
 import { registerStdioProcessLifecycle } from "./stdio-lifecycle.js";
 import { createStdioServices } from "./stdioServices.js";
@@ -60,6 +66,9 @@ async function main() {
   // identity lifecycle, so deviceMid must exist before services are created
   // (see stdioDeviceMid.ts).
   await ensureRemoteServerDeviceMid({ log });
+  if (process.argv.includes("--prepare-credentials")) {
+    await prepareServerCredentialStorage({ filePath: getCredentialsFilePath() });
+  }
 
   // Phase 3: Initialize services and start stdio RPC server
   let topicResourceChannel: IChannel | undefined;
@@ -67,7 +76,8 @@ async function main() {
     environmentConfigRoot: getAppConfigDir(),
     content: readBundledZCodeBuiltinProviderConfig(),
   });
-  const { authorityModeParseResult, services } = createStdioServices({
+  await migrateApplicationStorage(await createSettingService().get());
+  const { authorityModeParseResult, services } = await createStdioServices({
     env: process.env,
     zcodeBuiltinProviderConfigFilePath,
     topicResourceRelayChannel: () => {

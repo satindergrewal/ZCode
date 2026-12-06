@@ -1,19 +1,18 @@
+import { TaskGroupRepository } from "#src/task-groups/index.js";
+import { pauseAutomationsForArchivedTask } from "#src/session/automationRepo.js";
 import {
   isTasksStorageMigrated,
   isTasksStoragePrepared,
 } from "#src/session/tasksDatabase/prepared.js";
-/* eslint-disable max-lines -- the task index owns sqlite schema, queries, and state writes; split by read/write once migrations settle. */
+/* eslint-disable max-lines -- task 索引仓库集中维护 sqlite schema、查询和状态写入，迁移稳定后再按读写职责拆分。 */
 import { mkdir } from "node:fs/promises";
-import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import {
   isRemoteWorkspaceIdentity,
   normalizeAgentProviderToZCodeAgent,
   zcodeTaskMetaSchema,
   resolveWorkspaceKey,
-  CRON_DEFAULT_GROUP_ID,
-  OFF_PEAK_DEFAULT_GROUP_ID,
   type ZCodeProvider,
   type ZCodeTaskMeta,
 } from "@zcode/shared";
@@ -22,21 +21,14 @@ import type {
   ZCodeTaskListResult,
   ZCodeTaskListItem,
 } from "#src/session/zcodeTaskListTypes.js";
-import type {
-  ZCodeGroupedTaskRef,
-  ZCodeGroupedTaskView,
-  ZCodeGroupedTaskViewNode,
-  ZCodeGroupedTaskViewOrderInput,
-  ZCodeGroupedTaskViewQuery,
-  ZCodeGroupedTaskViewStructure,
-  ZCodeGroupedTaskViewStructureMember,
-  ZCodeGroupedTaskViewStructureTopOrder,
-  ZCodeGroupedTaskViewTopLevelNodeRef,
-  ZCodeTaskGroup,
-  ZCodeTaskGroupColor,
-} from "#src/session/zcodeTaskListTypes.js";
+
 import { createServiceLogger } from "#src/logger/serviceLogger.js";
-import { getTasksIndexDatabasePath } from "#src/paths.js";
+import { getTasksIndexDatabasePath, getZCodeDataRootDir } from "#src/paths.js";
+import {
+  createProjectDataRepository,
+  projectStorage,
+  type ProjectMigrationContext,
+} from "#src/project-storage/index.js";
 import { runTasksDatabaseMigrations } from "#src/session/tasksDatabase/migrations.js";
 
 const require = createRequire(import.meta.url);
@@ -47,7 +39,8 @@ function appendZCodeAgentIndexedProviderFilter(
   args: Array<string | number>,
   provider: ZCodeProvider,
 ): void {
-  // Lists filter by the current runtime provider; import provenance never widens it.
+  // Bugfix: ZCode Agent 列表入口只展示当前 glm runtime 产生的 task。
+  // 旧 Claude Code 导入也不再例外，否则非 glm 历史数据仍会混入项目树与任务区。
   where.push("provider = ?");
   args.push(provider);
 }
@@ -55,6 +48,14 @@ type DatabaseSyncInstance = InstanceType<typeof DatabaseSync>;
 type SQLInputValue = import("node:sqlite").SQLInputValue;
 
 interface TaskIndexRow {
+  cli_title?: string | null;
+  cli_title_source?: string | null;
+  cli_created_at?: number | null;
+  cli_updated_at?: number | null;
+  cli_last_outcome?: "completed" | "interrupted" | "error" | null;
+  cli_deleted?: number | null;
+  handoff_pending?: number;
+
   workspace_key: string;
   workspace_path: string;
   workspace_identity: string | null;
@@ -78,49 +79,14 @@ interface TaskIndexRow {
   title_overridden: number;
   searchable_text: string;
   meta_json: string;
+  /** 任务 cwd；本地普通任务与 workspace_path 相同，worktree 任务指向 worktree 内。 */
+  root_path?: string | null;
+  /** 受管 worktree 根目录（docs/git/worktree.md §6.6.1）；不是 worktree 任务时为 NULL。 */
+  worktree_root?: string | null;
 }
 
 interface LegacyAcpTaskIndexRow extends TaskIndexRow {
   acp_session_id: string | null;
-}
-
-interface TaskGroupRow {
-  group_id: string;
-  title: string;
-  color: string;
-  created_at: number;
-  updated_at: number;
-}
-
-interface TaskGroupMemberRow {
-  group_id: string;
-  workspace_key: string;
-  workspace_path: string;
-  workspace_identity: string | null;
-  task_id: string;
-  sort_order: number | null;
-  added_at: number;
-  created_at: number;
-  updated_at: number;
-}
-
-interface TaskGroupViewNodeOrderRow {
-  node_type: "group" | "task";
-  node_key: string;
-  sort_order: number;
-  created_at: number;
-  updated_at: number;
-}
-
-interface TaskGroupWorkspaceBootstrapRow {
-  workspace_key: string;
-  group_id: string | null;
-}
-
-interface WorkspaceBootstrapScope {
-  workspaceKey: string;
-  workspacePath: string;
-  workspaceIdentity?: string;
 }
 
 interface TaskIndexWriteRecord {
@@ -129,67 +95,24 @@ interface TaskIndexWriteRecord {
   archived: boolean;
   deleted: boolean;
   titleOverridden: boolean;
-  // Only the unread-specific write path may touch existing rows; metadata/snapshot writes keep the CAS marker.
-  writeUnreadAt?: boolean;
-  // searchableText is optional: undefined preserves the existing row's value.
-  // so context-free writes (applyAgentPatch/updateTaskState) never wipe indexed bodies.
-  searchableText?: string;
 }
 
 interface TaskIndexStatePatch {
   pinned?: boolean;
   archived?: boolean;
-  deleted?: boolean;
-  title?: string;
-  titleOverridden?: boolean;
   unreadAt?: number;
-  model?: string;
-  status?: ZCodeTaskMeta["status"];
-  lastError?: ZCodeTaskMeta["lastError"];
-  target?: ZCodeTaskMeta["target"];
-  updatedAt?: number;
 }
 
-// Core: body search needs matchable text, not unbounded transcripts in sqlite.
-// Truncate to a cap so long tasks cannot bloat tasks-index.sqlite into startup/query lag.
-const TASK_SEARCH_TEXT_MAX_CHARS = 200_000;
+// 关键业务逻辑：聊天内容搜索只需要可匹配文本，不需要把完整超长会话无限塞进 sqlite 索引。
+// 这里做上限截断，避免长任务把 tasks-index.sqlite 放大到影响启动和列表查询。
 const TASK_SEARCH_SNIPPET_PREFIX_RADIUS = 20;
 const TASK_SEARCH_SNIPPET_SUFFIX_RADIUS = 72;
 const TASK_SEARCH_SNIPPET_MAX_CHARS = 140;
 const TASK_SEARCH_SNIPPET_LIMIT = 4;
-const GROUPED_TASK_ORDER_STEP = 1000;
-const GROUPED_WORKSPACE_BOOTSTRAP_ONCE_KEY = "__zcode_internal_grouped_workspace_bootstrap_once__";
-const DEFAULT_TASK_GROUP_COLOR: ZCodeTaskGroupColor = "gray";
-const WORKSPACE_BOOTSTRAP_TASK_GROUP_COLORS = [
-  "red",
-  "orange",
-  "yellow",
-  "green",
-  "blue",
-  "purple",
-] satisfies ZCodeTaskGroupColor[];
-
 const logger = createServiceLogger("task-index-repo");
 
 function workspaceKey(params: { workspacePath: string; workspaceIdentity?: string }): string {
   return resolveWorkspaceKey(params);
-}
-
-function isTerminalTaskStatus(status: ZCodeTaskMeta["status"]): boolean {
-  return status === "completed" || status === "error";
-}
-
-function shouldPreserveNewerTerminalStatus(
-  existingMeta: ZCodeTaskMeta | null,
-  incomingMeta: ZCodeTaskMeta,
-): boolean {
-  if (!existingMeta || !isTerminalTaskStatus(existingMeta.status)) {
-    return false;
-  }
-  if (incomingMeta.status && incomingMeta.status !== "running") {
-    return false;
-  }
-  return existingMeta.updatedAt > incomingMeta.updatedAt;
 }
 
 function resolveTaskIndexRowWorkspaceIdentity(row: TaskIndexRow): string | undefined {
@@ -197,60 +120,84 @@ function resolveTaskIndexRowWorkspaceIdentity(row: TaskIndexRow): string | undef
   if (columnIdentity === row.workspace_key) {
     return columnIdentity;
   }
-  // workspace_key is the real sqlite isolation key; when it holds the unified remote identity,
-  // projections must agree with it, never letting a stale workspace_identity column move entities across remotes.
+  // workspace_key 是 SQLite 查询与主键隔离的真实依据；只要它是统一格式的远端 identity，
+  // 返回值就必须与它一致，不能让残留的 workspace_identity 列把实体投影到另一个远端。
   if (isRemoteWorkspaceIdentity(row.workspace_key)) {
     return row.workspace_key;
   }
-  // A mismatched identity projection is unusable, and remote entities never fall back to workspacePath
-  // or same-path remotes cross-wire in sidebar activity joins.
+  // identity 投影与主键不一致时不能采用，也不能把远端实体退回 workspacePath，
+  // 否则相同路径的不同远端会在侧栏 activity join 时串行。
   return undefined;
 }
 
+/** worktree 任务的 cwd 与根目录只来自列（唯一数据源），不写进 meta_json。 */
+function readWorktreePlacement(row: TaskIndexRow): Pick<ZCodeTaskMeta, "worktreeRoot" | "cwd"> {
+  const worktreeRoot = row.worktree_root ?? undefined;
+  const cwd = row.root_path && row.root_path !== row.workspace_path ? row.root_path : undefined;
+  return {
+    ...(worktreeRoot ? { worktreeRoot } : {}),
+    ...(cwd ? { cwd } : {}),
+  };
+}
+
 function rowToMeta(row: TaskIndexRow): ZCodeTaskMeta {
+  const meta = readPresentation(row);
+  return {
+    ...meta,
+    ...readWorktreePlacement(row),
+    title: row.title_overridden === 1 ? row.title : (row.cli_title ?? ""),
+    titleOverridden: row.title_overridden === 1 || row.cli_title_source === "custom",
+    createdAt: row.cli_created_at ?? 0,
+    updatedAt: row.cli_updated_at ?? 0,
+    status:
+      row.cli_last_outcome === "interrupted" ? "completed" : (row.cli_last_outcome ?? undefined),
+  };
+}
+
+function readPresentation(row: TaskIndexRow): ZCodeTaskMeta {
   const workspaceIdentity = resolveTaskIndexRowWorkspaceIdentity(row);
   try {
     const parsed = zcodeTaskMetaSchema.safeParse(JSON.parse(row.meta_json));
     if (parsed.success) {
       return {
         ...(parsed.data as ZCodeTaskMeta),
-        // SQLite queries/isolates on these fields; a legacy meta_json identity
-        // may be absent or stale. Reads must match the row key so sessions-index
-        // can attach running activity by workspaceKey + taskId.
+        // SQLite 使用这些字段查询并隔离实体，旧 meta_json 里的 identity
+        // 可能缺失或属于旧远端。读取时必须与行主键投影一致，sessions-index 才能
+        // 按 workspaceKey + taskId 附加 running activity。
         taskId: row.task_id,
         workspacePath: row.workspace_path,
         workspaceIdentity,
-        // unread is product-shell state; scalar columns outrank legacy meta_json from other hosts.
+        // unread 是 tasks-index 产品壳状态；标量列必须覆盖可能来自其他 Host 的旧 meta_json。
         unreadAt: row.unread_at ?? undefined,
-        // cron identity lives in meta_json; the cron_automation_id column is a projection fallback:
-        // legacy rows may lack it, so read the column; the next write backfills meta_json.
+        // cron 身份以 meta_json 为准；cron_automation_id 列是索引投影，仅作兜底：
+        // 历史行 meta_json 里可能还没有该字段，回退读列，下次写入会自动回填进 meta_json。
         cronAutomationId: parsed.data.cronAutomationId ?? row.cron_automation_id ?? undefined,
-        // off-peak identity likewise: meta_json truth, column fallback; migrating the column suffices.
+        // off-peak 身份同款策略：meta_json 为准、列兜底——存量迁移只写列即可生效。
         offPeakTaskId: parsed.data.offPeakTaskId ?? row.off_peak_task_id ?? undefined,
         titleOverridden: row.title_overridden === 1,
       };
     }
     logger.warn(
       undefined,
-      `Invalid task index meta_json taskId=${row.task_id}`,
+      `读取 task index meta_json 非法 taskId=${row.task_id}`,
       parsed.error.flatten(),
     );
   } catch (error) {
-    logger.warn(undefined, `Failed to read task index meta_json taskId=${row.task_id}`, error);
+    logger.warn(undefined, `读取 task index meta_json 失败 taskId=${row.task_id}`, error);
   }
 
   return {
     taskId: row.task_id,
     traceId: `zcode-${row.task_id}`,
-    title: row.title,
+    title: "",
     titleOverridden: row.title_overridden === 1,
     workspacePath: row.workspace_path,
     workspaceIdentity,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
+    createdAt: 0,
+    updatedAt: 0,
     mode: row.mode as ZCodeTaskMeta["mode"],
     model: row.model ?? undefined,
-    // Legacy provider columns may hold third-party CLI values; normalize fallback projections to glm.
+    // 旧行 provider 列可能残留三方 CLI 值；meta 回退投影时统一归一为 glm。
     provider: row.provider
       ? normalizeAgentProviderToZCodeAgent(row.provider as ZCodeTaskMeta["provider"])
       : undefined,
@@ -259,13 +206,14 @@ function rowToMeta(row: TaskIndexRow): ZCodeTaskMeta {
     cronAutomationId: row.cron_automation_id ?? undefined,
     offPeakTaskId: row.off_peak_task_id ?? undefined,
     unreadAt: row.unread_at ?? undefined,
-    status: (row.task_status as ZCodeTaskMeta["status"]) ?? undefined,
   };
 }
 
-/** Serializes meta into meta_json. Cron identity ships inside meta (single source) and projects onto cron_automation_id in writeRecord. */
+/** 序列化 meta 到 meta_json。cron 身份随 meta 一起写入（单一来源），另在 writeRecord 投影到 cron_automation_id 索引列。 */
 function serializeMetaJson(meta: ZCodeTaskMeta): string {
-  return JSON.stringify(meta);
+  // worktreeRoot / cwd 是列投影，写回 meta_json 会形成第二份数据源。
+  const { worktreeRoot: _worktreeRoot, cwd: _cwd, ...persisted } = meta;
+  return JSON.stringify(persisted);
 }
 
 function normalizeLimit(limit: number | undefined): number | null {
@@ -282,41 +230,13 @@ function normalizeWorkspaceKeys(
   ].sort((left, right) => left.localeCompare(right));
 }
 
-function normalizeWorkspaceBootstrapScopes(
-  scopes: Array<{
-    workspacePath: string;
-    workspaceIdentity?: string;
-    workspacePurpose?: import("@zcode/shared").WorkspacePurpose;
-  }>,
-): WorkspaceBootstrapScope[] {
-  const seen = new Set<string>();
-  const result: WorkspaceBootstrapScope[] = [];
-  for (const scope of scopes) {
-    if (scope.workspacePurpose === "conversation") {
-      // The conversation backing workspace is a cwd, not a project; never mint a same-named group.
-      continue;
-    }
-    const key = workspaceKey(scope);
-    if (!key.trim() || seen.has(key)) {
-      continue;
-    }
-    seen.add(key);
-    result.push({
-      workspaceKey: key,
-      workspacePath: scope.workspacePath,
-      workspaceIdentity: scope.workspaceIdentity,
-    });
-  }
-  return result;
-}
-
 function normalizeSearchSnippetText(text: string): string {
   return text.replace(/\s+/g, " ").trim().slice(0, TASK_SEARCH_SNIPPET_MAX_CHARS);
 }
 
-// Global search (TaskSearchDialog) expects body-hit snippets.
-// Center windows on matches, dedupe near-overlaps, at most four;
-// with no body hits, fall back to one head summary so nothing sits blank.
+// 全局会话搜索 (TaskSearchDialog) 期望命中正文时返回若干片段做摘要展示。
+// 以匹配点为中心截窗，去重相近窗口，最多 4 条；
+// 全部未命中（title 命中）时回退一条整段摘要，避免下方空白。
 function buildSearchSnippets(searchableText: string, search: string | null): string[] {
   if (!search || !searchableText.trim()) {
     return [];
@@ -347,7 +267,7 @@ function buildSearchSnippets(searchableText: string, search: string | null): str
     const overlapsExistingSnippet = snippetRanges.some(
       (range) => Math.min(range.end, end) - Math.max(range.start, start) > 0,
     );
-    // Repeated nearby keywords overlap heavily; merge near-duplicate snippets first.
+    // 同一个关键词在很近的位置多次出现时，摘要窗口会高度重叠；服务端先合并近重复摘要。
     if (snippet && !overlapsExistingSnippet) {
       snippets.push(snippet);
       snippetRanges.push({ start, end });
@@ -356,7 +276,7 @@ function buildSearchSnippets(searchableText: string, search: string | null): str
   }
 
   if (snippets.length === 0) {
-    // Title-only hits still get one head summary so nothing sits blank.
+    // title 命中但正文没命中时，仍给一条整段摘要兜底，避免标题下方空白。
     const fallbackSnippet = normalizeSearchSnippetText(searchableText);
     return fallbackSnippet ? [fallbackSnippet] : [];
   }
@@ -418,128 +338,45 @@ function migrateLegacyTaskMetaJson(
   return zcodeTaskMetaSchema.parse(meta) as ZCodeTaskMeta;
 }
 
-function isTaskGroupColor(value: string): value is ZCodeTaskGroupColor {
-  return (
-    value === "gray" ||
-    value === "red" ||
-    value === "orange" ||
-    value === "yellow" ||
-    value === "green" ||
-    value === "blue" ||
-    value === "purple"
-  );
-}
-
-function rowToTaskGroup(row: TaskGroupRow): ZCodeTaskGroup {
-  return {
-    id: row.group_id,
-    title: row.title,
-    color: isTaskGroupColor(row.color) ? row.color : DEFAULT_TASK_GROUP_COLOR,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
-}
-
-function workspaceGroupId(targetWorkspaceKey: string): string {
-  const hash = createHash("sha256").update(targetWorkspaceKey).digest("hex");
-  return `workspace-group-${hash.slice(0, 24)}`;
-}
-
-function workspaceGroupTitle(workspacePath: string): string {
-  const normalized = workspacePath.replace(/[\\/]+$/u, "");
-  const leaf = normalized.split(/[\\/]/u).filter(Boolean).at(-1);
-  return leaf?.trim() || normalized.trim() || "Workspace";
-}
-
-function workspaceGroupColor(targetWorkspaceKey: string): ZCodeTaskGroupColor {
-  const hash = createHash("sha256").update(targetWorkspaceKey).digest();
-  const colorIndex = hash.readUInt8(0) % WORKSPACE_BOOTSTRAP_TASK_GROUP_COLORS.length;
-  return WORKSPACE_BOOTSTRAP_TASK_GROUP_COLORS[colorIndex] ?? DEFAULT_TASK_GROUP_COLOR;
-}
-
-function taskNodeKey(params: {
-  workspacePath: string;
-  workspaceIdentity?: string;
-  taskId: string;
-}): string {
-  return `${workspaceKey(params)}\u0000${params.taskId}`;
-}
-
-function taskOrderNodeKey(params: {
-  workspacePath: string;
-  workspaceIdentity?: string;
-  taskId: string;
-}): string {
-  // task_group_view_node_orders.node_key cannot use NUL separators:
-  // node:sqlite truncates TEXT at NUL, breaking grouped-order lookups.
-  return JSON.stringify([workspaceKey(params), params.taskId]);
-}
-
-function groupedTopNodeOrderRef(node: ZCodeGroupedTaskViewNode): {
-  nodeType: "group" | "task";
-  nodeKey: string;
-  mapKey: string;
-} {
-  if (node.type === "group") {
-    return {
-      nodeType: "group",
-      nodeKey: node.group.id,
-      mapKey: `group:${node.group.id}`,
-    };
-  }
-  const nodeKey = taskOrderNodeKey(node.task);
-  return {
-    nodeType: "task",
-    nodeKey,
-    mapKey: `task:${nodeKey}`,
-  };
-}
-
-function compareGroupedNodes(
-  left: ZCodeGroupedTaskViewNode,
-  right: ZCodeGroupedTaskViewNode,
-): number {
-  const leftOrder = left.sortOrder ?? 0;
-  const rightOrder = right.sortOrder ?? 0;
-  if (leftOrder !== rightOrder) {
-    return leftOrder - rightOrder;
-  }
-  return groupedTopNodeOrderRef(left).mapKey.localeCompare(groupedTopNodeOrderRef(right).mapKey);
-}
-
-function compareCronGroupTasks(left: ZCodeTaskListItem, right: ZCodeTaskListItem): number {
-  // The cron system group always sorts newest-first:
-  // no manual sort_order; new sessions land on top naturally.
-  if (right.createdAt !== left.createdAt) {
-    return right.createdAt - left.createdAt;
-  }
-  return taskNodeKey(right).localeCompare(taskNodeKey(left));
-}
-
-function compareGroupTasks(
-  left: ZCodeTaskListItem,
-  right: ZCodeTaskListItem,
-  memberByTaskKey: Map<string, TaskGroupMemberRow>,
-): number {
-  const leftMember = memberByTaskKey.get(taskNodeKey(left));
-  const rightMember = memberByTaskKey.get(taskNodeKey(right));
-  const leftOrder = leftMember?.sort_order ?? 0;
-  const rightOrder = rightMember?.sort_order ?? 0;
-  if (leftOrder !== rightOrder) {
-    return leftOrder - rightOrder;
-  }
-  return taskNodeKey(left).localeCompare(taskNodeKey(right));
-}
-
 export class TaskIndexRepo {
-  constructor(
-    private readonly startupDbPath?: string,
-    private readonly startupBusyTimeoutMs = 5000,
-  ) {}
+  /** 启动迁移结果，供 main 提示；不参与任务事实或组织状态。 */
+  migrationBackupSkipped = false;
   private db: DatabaseSyncInstance | null = null;
   private dbPath: string | null = null;
   private initializePromise: Promise<void> | null = null;
   private readonly writeChains = new Map<string, Promise<void>>();
+
+  constructor(
+    private readonly migrationSettings?: ProjectMigrationContext["settings"],
+    private readonly storageHostId?: string,
+    private readonly startupDbPath?: string,
+    private readonly startupBusyTimeoutMs = 5000,
+  ) {}
+
+  /** Host 装配层共用迁移后的组织库；UI 只能通过 project/remote-projects 服务访问。 */
+  private admitTaskGroup(meta: ZCodeTaskMeta, archived: boolean, deleted: boolean) {
+    if (this.storageHostId && this.storageHostId !== "local") return;
+    // 本机只登记本机事实；远程成员由控制端服务验证远端投影后写入。
+    if (meta.workspaceIdentity?.trim()) return;
+    new TaskGroupRepository(this.getDatabase()).admit([
+      { ...meta, hostId: "local", archived, deleted },
+    ]);
+  }
+
+  async getOrganizationDatabase() {
+    await this.ensureReady();
+    return this.getDatabase();
+  }
+
+  async getProjectRepository() {
+    await this.ensureReady();
+    return projectStorage.repository(this.getDatabase(), this.storageHostId);
+  }
+
+  async getProjectDataRepository() {
+    await this.ensureReady();
+    return createProjectDataRepository(this.getDatabase(), this.storageHostId);
+  }
 
   async ensureReady(): Promise<void> {
     const path = this.startupDbPath ?? getTasksIndexDatabasePath();
@@ -548,7 +385,7 @@ export class TaskIndexRepo {
     }
     if (!this.initializePromise) {
       this.initializePromise = this.initialize(path).catch((error) => {
-        // Release the failed handle; partial migrations re-enter the idempotent init.
+        // 释放失败连接；迁移后修复可能已部分提交，重试仍走原幂等初始化。
         this.close();
         throw error;
       });
@@ -576,22 +413,25 @@ export class TaskIndexRepo {
     if (!this.db) {
       this.db = new DatabaseSync(path);
       this.dbPath = path;
-      // Window hosts share tasks-index; wait briefly on writes/first migration instead of instant SQLITE_BUSY.
+      // 多窗口 Host 共用 tasks-index；写事务和首次 schema 升级应短暂等待，而不是立即 SQLITE_BUSY。
       this.db.exec(`PRAGMA busy_timeout = ${this.startupBusyTimeoutMs}`);
       this.db.exec("PRAGMA foreign_keys = ON");
       this.db.exec("PRAGMA journal_mode = WAL");
       this.db.exec("PRAGMA synchronous = NORMAL");
     }
-    // The worker already prepared this database; skip the full-table repair here.
-    if (isTasksStoragePrepared(path, this.db)) return;
-    if (!isTasksStorageMigrated(path, this.db)) runTasksDatabaseMigrations(this.db);
+    const taskMigration = await runTasksDatabaseMigrations(this.db, path);
+    const migration = await projectStorage.migrate(this.getDatabase(), {
+      settings: this.migrationSettings,
+      hostId: this.storageHostId,
+      backupDirectories: [join(getZCodeDataRootDir(), "backup")],
+      warn: (message, details) => createServiceLogger("project-migration").warn(message, details),
+    });
+    this.migrationBackupSkipped = taskMigration.backupSkipped || migration.backupSkipped;
     this.backfillOffPeakTaskMarkers();
-    this.backfillOffPeakGroupMemberships();
-    // Bugfix: early z-code-2 rows keyed task_id by wrapper id; the real session id sat in acp_session_id.
-    // Runtime mapping would sprinkle dual-id fallbacks over read/send/subscribe;
-    // migrate index rows to the real id at init and stay on the normal path.
+    // Bugfix: z-code-2 早期列表 task_id 是 wrapper id，真实 ZCode session id 在旧列
+    // acp_session_id。直接运行时映射会让 read/send/subscribe 到处变成双 ID 兜底；
+    // 初始化时把索引行迁到真实 session id，后续统一走新协议正常路径。
     this.migrateLegacyAcpTaskIds();
-    this.cleanupDeletedTaskGroupingReferences();
   }
 
   private hasColumn(table: string, column: string): boolean {
@@ -602,10 +442,10 @@ export class TaskIndexRepo {
   }
 
   /**
-   * Idempotent bootstrap backfill: off-peak rows created before instrumentation
-   * lack offPeakTaskId. off_peak_tasks shares tasks-index.sqlite, so the session join
-   * fills the projection column; rowToMeta's fallback engages and syncTaskMeta backfills meta_json.
-   * Fresh installs may not have off_peak_tasks yet; guard it.
+   * 存量回填（幂等，每次 bootstrap 自愈）：打点上线前产生的 off-peak 会话行没有
+   * offPeakTaskId。off_peak_tasks 与 tasks 同库（tasks-index.sqlite），按 session 绑定
+   * join 只补投影列——rowToMeta 以列兜底即可生效，下次展示更新会回填 meta_json。
+   * 全新安装时 off_peak_tasks 可能尚未由 OffPeakTaskRepo 建表，需 guard。
    */
   private backfillOffPeakTaskMarkers(): void {
     const database = this.getDatabase();
@@ -628,40 +468,6 @@ export class TaskIndexRepo {
           )`,
       )
       .run();
-  }
-
-  /**
-   * Membership backfill (idempotent): the historical pass filled only the off_peak_task_id
-   * column, so syncTaskMeta's first-seen hook never fires for them (existing rows already
-   * carry it). Bootstrap must add system-group membership once. OR IGNORE preserves manual organizing
-   * and makes reruns no-ops; rows without the marker create no empty groups.
-   */
-  private backfillOffPeakGroupMemberships(): void {
-    const database = this.getDatabase();
-    const rows = database
-      .prepare(
-        `SELECT workspace_key, workspace_path, workspace_identity, task_id FROM tasks
-         WHERE off_peak_task_id IS NOT NULL AND deleted = 0`,
-      )
-      .all() as Array<{
-      workspace_key: string;
-      workspace_path: string;
-      workspace_identity: string | null;
-      task_id: string;
-    }>;
-    for (const row of rows) {
-      // Off-peak has no remote support yet: remote rows never join groups. Legacy workspace_identity
-      // columns may be missing, so remote checks read the workspace_key primary or ensureSystemGroupMembership
-      // recomputes a local key from workspacePath and misfiles membership onto the local same-path workspace.
-      if (isRemoteWorkspaceIdentity(row.workspace_key)) {
-        continue;
-      }
-      this.ensureOffPeakGroupMembership({
-        workspacePath: row.workspace_path,
-        workspaceIdentity: row.workspace_identity ?? undefined,
-        taskId: row.task_id,
-      });
-    }
   }
 
   private migrateLegacyAcpTaskIds(): void {
@@ -696,7 +502,7 @@ export class TaskIndexRepo {
           deleted,
           title_overridden,
           searchable_text,
-          meta_json
+          meta_json, cli_title, cli_title_source, cli_created_at, cli_updated_at, cli_last_outcome, cli_deleted, handoff_pending
         FROM tasks
         WHERE acp_session_id IS NOT NULL
           AND trim(acp_session_id) <> ''
@@ -729,7 +535,7 @@ export class TaskIndexRepo {
         deleted,
         title_overridden,
         searchable_text,
-        meta_json
+        meta_json, cli_title, cli_title_source, cli_created_at, cli_updated_at, cli_last_outcome, cli_deleted, handoff_pending, root_path, worktree_root
       FROM tasks
       WHERE workspace_key = ? AND task_id = ?`,
     );
@@ -795,116 +601,14 @@ export class TaskIndexRepo {
         } else {
           updateRow.run({ ...merged, old_task_id: row.task_id });
         }
-        this.migrateLegacyAcpTaskGroupingReferences(row.workspace_key, row.task_id, nextTaskId);
         migrated += 1;
       }
       db.exec("COMMIT");
       if (migrated > 0) {
-        logger.info(
-          undefined,
-          `Migrated legacy ACP task_ids to ZCode session ids count=${migrated}`,
-        );
+        logger.info(undefined, `已迁移 legacy ACP task_id 到 ZCode session id 数量=${migrated}`);
       }
     } catch (error) {
       db.exec("ROLLBACK");
-      throw error;
-    }
-  }
-
-  private migrateLegacyAcpTaskGroupingReferences(
-    workspaceKeyValue: string,
-    oldTaskId: string,
-    taskId: string,
-  ): void {
-    const db = this.getDatabase();
-    const now = Date.now();
-    const oldTaskNodeKey = `${workspaceKeyValue}\u0000${oldTaskId}`;
-    const nextTaskNodeKey = `${workspaceKeyValue}\u0000${taskId}`;
-
-    // Bugfix: task_group_members and task_group_view_node_orders reference task_id.
-    // Migrating tasks alone leaves group rows on wrapper ids, hiding real sessions from group views.
-    const targetMember = db
-      .prepare(
-        `SELECT 1 AS found
-        FROM task_group_members
-        WHERE workspace_key = ? AND task_id = ?
-        LIMIT 1`,
-      )
-      .get(workspaceKeyValue, taskId) as { found: number } | undefined;
-    if (targetMember) {
-      db.prepare(
-        `DELETE FROM task_group_members
-        WHERE workspace_key = ? AND task_id = ?`,
-      ).run(workspaceKeyValue, oldTaskId);
-    } else {
-      db.prepare(
-        `UPDATE task_group_members
-        SET task_id = ?, updated_at = ?
-        WHERE workspace_key = ? AND task_id = ?`,
-      ).run(taskId, now, workspaceKeyValue, oldTaskId);
-    }
-
-    const targetOrder = db
-      .prepare(
-        `SELECT 1 AS found
-        FROM task_group_view_node_orders
-        WHERE node_type = 'task' AND node_key = ?
-        LIMIT 1`,
-      )
-      .get(nextTaskNodeKey) as { found: number } | undefined;
-    if (targetOrder) {
-      db.prepare(
-        `DELETE FROM task_group_view_node_orders
-        WHERE node_type = 'task' AND node_key = ?`,
-      ).run(oldTaskNodeKey);
-      return;
-    }
-    db.prepare(
-      `UPDATE task_group_view_node_orders
-      SET node_key = ?, updated_at = ?
-      WHERE node_type = 'task' AND node_key = ?`,
-    ).run(nextTaskNodeKey, now, oldTaskNodeKey);
-  }
-
-  private deleteTaskGroupingReferencesReady(workspaceKeyValue: string, taskId: string): void {
-    const database = this.getDatabase();
-    database
-      .prepare(
-        `DELETE FROM task_group_members
-        WHERE workspace_key = ? AND task_id = ?`,
-      )
-      .run(workspaceKeyValue, taskId);
-    database
-      .prepare(
-        `DELETE FROM task_group_view_node_orders
-        WHERE node_type = 'task' AND (node_key = ? OR node_key = ?)`,
-      )
-      .run(JSON.stringify([workspaceKeyValue, taskId]), workspaceKeyValue);
-  }
-
-  private cleanupDeletedTaskGroupingReferences(): void {
-    const database = this.getDatabase();
-    const rows = database
-      .prepare(
-        `SELECT workspace_key, task_id
-        FROM tasks
-        WHERE deleted = 1`,
-      )
-      .all() as Array<{ workspace_key: string; task_id: string }>;
-    if (rows.length === 0) {
-      return;
-    }
-
-    database.exec("BEGIN IMMEDIATE");
-    try {
-      // Legacy deletes only wrote tasks.deleted, so membership/top-level order kept
-      // resurfacing via sessions-index summaries; converge stale references idempotently at init.
-      for (const row of rows) {
-        this.deleteTaskGroupingReferencesReady(row.workspace_key, row.task_id);
-      }
-      database.exec("COMMIT");
-    } catch (error) {
-      database.exec("ROLLBACK");
       throw error;
     }
   }
@@ -1004,7 +708,7 @@ export class TaskIndexRepo {
 
   private getDatabase(): DatabaseSyncInstance {
     if (!this.db) {
-      throw new Error("Task index sqlite is not initialized");
+      throw new Error("task index sqlite 尚未初始化");
     }
     return this.db;
   }
@@ -1067,7 +771,7 @@ export class TaskIndexRepo {
           deleted,
           title_overridden,
           searchable_text,
-          meta_json
+          meta_json, cli_title, cli_title_source, cli_created_at, cli_updated_at, cli_last_outcome, cli_deleted, handoff_pending, root_path, worktree_root
         FROM tasks
         WHERE workspace_key = ? AND task_id = ?`,
       )
@@ -1075,446 +779,22 @@ export class TaskIndexRepo {
     return row ?? null;
   }
 
-  private getNextGroupedTopSortOrder(): number {
-    const row = this.getDatabase()
-      .prepare(
-        `SELECT MIN(sort_order) AS min_sort_order
-        FROM task_group_view_node_orders`,
-      )
-      .get() as { min_sort_order: number | null } | undefined;
-    return (row?.min_sort_order ?? GROUPED_TASK_ORDER_STEP * 2) - GROUPED_TASK_ORDER_STEP;
-  }
-
-  private upsertGroupedTopOrder(params: {
-    nodeType: "group" | "task";
-    nodeKey: string;
-    sortOrder: number;
-    now: number;
-  }): void {
-    this.getDatabase()
-      .prepare(
-        `INSERT INTO task_group_view_node_orders (
-          node_type,
-          node_key,
-          sort_order,
-          created_at,
-          updated_at
-        ) VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(node_type, node_key) DO UPDATE SET
-          sort_order = excluded.sort_order,
-          updated_at = excluded.updated_at`,
-      )
-      .run(params.nodeType, params.nodeKey, params.sortOrder, params.now, params.now);
-  }
-
-  private normalizeGroupedTopNodeOrders(
-    nodes: ZCodeGroupedTaskViewNode[],
-    orderByNodeKey: Map<string, TaskGroupViewNodeOrderRow>,
-  ): void {
-    const missingNodes = nodes
-      .filter((node) => !orderByNodeKey.has(groupedTopNodeOrderRef(node).mapKey))
-      .sort((left, right) => {
-        const leftCreated = left.type === "group" ? left.group.createdAt : left.task.createdAt;
-        const rightCreated = right.type === "group" ? right.group.createdAt : right.task.createdAt;
-        if (rightCreated !== leftCreated) {
-          return rightCreated - leftCreated;
-        }
-        return groupedTopNodeOrderRef(left).mapKey.localeCompare(
-          groupedTopNodeOrderRef(right).mapKey,
-        );
-      });
-    if (missingNodes.length === 0) {
-      return;
-    }
-    const row = this.getDatabase()
-      .prepare(
-        `SELECT MAX(sort_order) AS max_sort_order
-        FROM task_group_view_node_orders`,
-      )
-      .get() as { max_sort_order: number | null } | undefined;
-    let nextSortOrder = row?.max_sort_order ?? 0;
-    const now = Date.now();
-    const insertOrder = this.getDatabase().prepare(
-      `INSERT INTO task_group_view_node_orders (
-        node_type,
-        node_key,
-        sort_order,
-        created_at,
-        updated_at
-      ) VALUES (?, ?, ?, ?, ?)`,
-    );
-    this.getDatabase().exec("BEGIN IMMEDIATE");
-    try {
-      for (const node of missingNodes) {
-        nextSortOrder += GROUPED_TASK_ORDER_STEP;
-        const ref = groupedTopNodeOrderRef(node);
-        insertOrder.run(ref.nodeType, ref.nodeKey, nextSortOrder, now, now);
-        const rowValue: TaskGroupViewNodeOrderRow = {
-          node_type: ref.nodeType,
-          node_key: ref.nodeKey,
-          sort_order: nextSortOrder,
-          created_at: now,
-          updated_at: now,
-        };
-        orderByNodeKey.set(ref.mapKey, rowValue);
-        node.sortOrder = nextSortOrder;
-      }
-      this.getDatabase().exec("COMMIT");
-    } catch (error) {
-      this.getDatabase().exec("ROLLBACK");
-      throw error;
-    }
-  }
-
-  private normalizeGroupMemberOrders(
-    groupId: string,
-    tasks: ZCodeTaskListItem[],
-    memberByTaskKey: Map<string, TaskGroupMemberRow>,
-  ): void {
-    const missingTasks = tasks
-      .filter((task) => {
-        const member = memberByTaskKey.get(taskNodeKey(task));
-        return Boolean(member) && member?.sort_order === null;
-      })
-      .sort((left, right) => {
-        const leftMember = memberByTaskKey.get(taskNodeKey(left));
-        const rightMember = memberByTaskKey.get(taskNodeKey(right));
-        const leftAdded = leftMember?.added_at ?? left.createdAt;
-        const rightAdded = rightMember?.added_at ?? right.createdAt;
-        if (rightAdded !== leftAdded) {
-          return rightAdded - leftAdded;
-        }
-        return taskNodeKey(left).localeCompare(taskNodeKey(right));
-      });
-    if (missingTasks.length === 0) {
-      return;
-    }
-    const row = this.getDatabase()
-      .prepare(
-        `SELECT MAX(sort_order) AS max_sort_order
-        FROM task_group_members
-        WHERE group_id = ?`,
-      )
-      .get(groupId) as { max_sort_order: number | null } | undefined;
-    let nextSortOrder = row?.max_sort_order ?? 0;
-    const now = Date.now();
-    const updateMemberOrder = this.getDatabase().prepare(
-      `UPDATE task_group_members
-      SET sort_order = ?, updated_at = ?
-      WHERE workspace_key = ? AND task_id = ?`,
-    );
-    this.getDatabase().exec("BEGIN IMMEDIATE");
-    try {
-      for (const task of missingTasks) {
-        const memberKey = taskNodeKey(task);
-        const member = memberByTaskKey.get(memberKey);
-        if (!member) {
-          continue;
-        }
-        nextSortOrder += GROUPED_TASK_ORDER_STEP;
-        updateMemberOrder.run(nextSortOrder, now, member.workspace_key, member.task_id);
-        member.sort_order = nextSortOrder;
-        member.updated_at = now;
-      }
-      this.getDatabase().exec("COMMIT");
-    } catch (error) {
-      this.getDatabase().exec("ROLLBACK");
-      throw error;
-    }
-  }
-
-  async hasGroupedWorkspaceBootstrapRun(): Promise<boolean> {
-    await this.ensureReady();
-    return this.hasGroupedWorkspaceBootstrapRunSync();
-  }
-
-  async archiveStaleTasks(params: {
-    workspacePath: string;
-    workspaceIdentity?: string;
-    olderThanDays: number;
-    provider?: ZCodeProvider;
-  }): Promise<ZCodeTaskMeta[]> {
-    await this.ensureReady();
-    const normalizedDays = Math.max(1, Math.floor(params.olderThanDays));
-    const cutoff = Date.now() - normalizedDays * 24 * 60 * 60 * 1000;
-    const where = [
-      "workspace_key = ?",
-      "deleted = 0",
-      "archived = 0",
-      "pinned = 0",
-      "unread_at IS NULL",
-      "updated_at < ?",
-      "task_status = 'completed'",
-    ];
-    const args: Array<string | number> = [workspaceKey(params), cutoff];
-    if (params.provider) {
-      appendZCodeAgentIndexedProviderFilter(where, args, params.provider);
-    }
-    const rows = this.getDatabase()
-      .prepare(
-        `SELECT
-          workspace_key,
-          workspace_path,
-          workspace_identity,
-          task_id,
-          title,
-          task_status,
-          provider,
-          mode,
-          model,
-          migration_source,
-          forked_from_task_id,
-          cron_automation_id,
-          off_peak_task_id,
-          created_at,
-          updated_at,
-          unread_at,
-          last_unread_at,
-          pinned,
-          archived,
-          deleted,
-          title_overridden,
-          searchable_text,
-          meta_json
-        FROM tasks
-        WHERE ${where.join(" AND ")}
-        ORDER BY updated_at DESC, created_at DESC, task_id DESC`,
-      )
-      .all(...args) as unknown as TaskIndexRow[];
-    if (rows.length === 0) {
-      return [];
-    }
-
-    const archiveTask = this.getDatabase().prepare(
-      `UPDATE tasks
-      SET archived = 1
-      WHERE workspace_key = ? AND task_id = ?`,
-    );
-    this.getDatabase().exec("BEGIN IMMEDIATE");
-    try {
-      for (const row of rows) {
-        archiveTask.run(row.workspace_key, row.task_id);
-      }
-      this.getDatabase().exec("COMMIT");
-    } catch (error) {
-      this.getDatabase().exec("ROLLBACK");
-      throw error;
-    }
-    return rows.map(rowToMeta);
-  }
-
-  private hasGroupedWorkspaceBootstrapRunSync(): boolean {
-    const row = this.getDatabase()
-      .prepare(
-        `SELECT 1 AS found
-        FROM task_group_workspace_bootstraps
-        LIMIT 1`,
-      )
-      .get() as { found: number } | undefined;
-    return Boolean(row);
-  }
-
-  private bootstrapWorkspaceGroupsForActiveTasks(params: {
-    scopes: WorkspaceBootstrapScope[];
-    activeTasks: TaskIndexRow[];
-  }): void {
-    if (params.scopes.length === 0 || this.hasGroupedWorkspaceBootstrapRunSync()) {
-      return;
-    }
-    const database = this.getDatabase();
-    const candidateRowsByWorkspaceKey = new Map<string, TaskIndexRow[]>();
-    for (const row of params.activeTasks) {
-      const rows = candidateRowsByWorkspaceKey.get(row.workspace_key) ?? [];
-      rows.push(row);
-      candidateRowsByWorkspaceKey.set(row.workspace_key, rows);
-    }
-    const now = Date.now();
-    const markBootstrapRun = database.prepare(
-      `INSERT INTO task_group_workspace_bootstraps (
-        workspace_key,
-        group_id,
-        created_at,
-        updated_at
-      ) VALUES (?, NULL, ?, ?)
-      ON CONFLICT(workspace_key) DO UPDATE SET
-        updated_at = excluded.updated_at`,
-    );
-    if (candidateRowsByWorkspaceKey.size === 0) {
-      markBootstrapRun.run(GROUPED_WORKSPACE_BOOTSTRAP_ONCE_KEY, now, now);
-      return;
-    }
-    const existingGroupOrderKeys = new Set(
-      (
-        database
-          .prepare(
-            `SELECT node_key
-            FROM task_group_view_node_orders
-            WHERE node_type = 'group'`,
-          )
-          .all() as Array<{ node_key: string }>
-      ).map((row) => row.node_key),
-    );
-    const maxOrderRow = database
-      .prepare(
-        `SELECT MAX(sort_order) AS max_sort_order
-        FROM task_group_view_node_orders`,
-      )
-      .get() as { max_sort_order: number | null } | undefined;
-    let nextGroupSortOrder = maxOrderRow?.max_sort_order ?? 0;
-    const insertGroup = database.prepare(
-      `INSERT OR IGNORE INTO task_groups (
-        group_id,
-        title,
-        color,
-        created_at,
-        updated_at
-      ) VALUES (?, ?, ?, ?, ?)`,
-    );
-    const insertGroupOrder = database.prepare(
-      `INSERT OR IGNORE INTO task_group_view_node_orders (
-        node_type,
-        node_key,
-        sort_order,
-        created_at,
-        updated_at
-      ) VALUES ('group', ?, ?, ?, ?)`,
-    );
-    const deleteExistingMember = database.prepare(
-      `DELETE FROM task_group_members
-      WHERE workspace_key = ? AND task_id = ?`,
-    );
-    const insertMember = database.prepare(
-      `INSERT INTO task_group_members (
-        group_id,
-        workspace_key,
-        workspace_path,
-        workspace_identity,
-        task_id,
-        sort_order,
-        added_at,
-        created_at,
-        updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(workspace_key, task_id) DO UPDATE SET
-        group_id = excluded.group_id,
-        workspace_path = excluded.workspace_path,
-        workspace_identity = excluded.workspace_identity,
-        sort_order = excluded.sort_order,
-        updated_at = excluded.updated_at`,
-    );
-    const deleteTopTaskOrder = database.prepare(
-      `DELETE FROM task_group_view_node_orders
-      WHERE node_type = 'task' AND node_key = ?`,
-    );
-    const insertBootstrap = database.prepare(
-      `INSERT INTO task_group_workspace_bootstraps (
-        workspace_key,
-        group_id,
-        created_at,
-        updated_at
-      ) VALUES (?, ?, ?, ?)
-      ON CONFLICT(workspace_key) DO UPDATE SET
-        group_id = excluded.group_id,
-        updated_at = excluded.updated_at`,
-    );
-    const deleteEmptyGroups = database.prepare(
-      `DELETE FROM task_groups
-      WHERE group_id NOT IN (
-        SELECT DISTINCT group_id
-        FROM task_group_members
-      )`,
-    );
-    const deleteDanglingGroupOrders = database.prepare(
-      `DELETE FROM task_group_view_node_orders
-      WHERE node_type = 'group'
-        AND node_key NOT IN (
-          SELECT group_id
-          FROM task_groups
-        )`,
-    );
-
-    database.exec("BEGIN IMMEDIATE");
-    try {
-      // The grouped workspace bootstrap is a one-time migration; record a global marker
-      // so later workspaces never auto-generate the group again.
-      markBootstrapRun.run(GROUPED_WORKSPACE_BOOTSTRAP_ONCE_KEY, now, now);
-      for (const scope of params.scopes) {
-        const rows = candidateRowsByWorkspaceKey.get(scope.workspaceKey);
-        if (!rows) {
-          continue;
-        }
-        // Rebuild membership from the pre-groups workspace view:
-        // ignore legacy groups so tasks do not stick in non-workspace groups.
-        const groupedRows = rows.sort((left, right) => {
-          if (right.updated_at !== left.updated_at) {
-            return right.updated_at - left.updated_at;
-          }
-          if (right.created_at !== left.created_at) {
-            return right.created_at - left.created_at;
-          }
-          return left.task_id.localeCompare(right.task_id);
-        });
-        if (groupedRows.length === 0) {
-          continue;
-        }
-        const groupId = workspaceGroupId(scope.workspaceKey);
-        const title = workspaceGroupTitle(scope.workspacePath);
-        insertGroup.run(groupId, title, workspaceGroupColor(scope.workspaceKey), now, now);
-        if (!existingGroupOrderKeys.has(groupId)) {
-          nextGroupSortOrder += GROUPED_TASK_ORDER_STEP;
-          insertGroupOrder.run(groupId, nextGroupSortOrder, now, now);
-          existingGroupOrderKeys.add(groupId);
-        }
-        groupedRows.forEach((row, index) => {
-          deleteExistingMember.run(row.workspace_key, row.task_id);
-          insertMember.run(
-            groupId,
-            row.workspace_key,
-            row.workspace_path,
-            row.workspace_identity,
-            row.task_id,
-            (index + 1) * GROUPED_TASK_ORDER_STEP,
-            now,
-            now,
-            now,
-          );
-          deleteTopTaskOrder.run(
-            taskOrderNodeKey({
-              workspacePath: row.workspace_path,
-              workspaceIdentity: row.workspace_identity ?? undefined,
-              taskId: row.task_id,
-            }),
-          );
-        });
-        insertBootstrap.run(scope.workspaceKey, groupId, now, now);
-      }
-      deleteEmptyGroups.run();
-      deleteDanglingGroupOrders.run();
-      database.exec("COMMIT");
-    } catch (error) {
-      database.exec("ROLLBACK");
-      throw error;
-    }
-  }
-
   private writeRecord(record: TaskIndexWriteRecord): ZCodeTaskMeta {
-    // searchableText undefined means keep-current: read the row once,
-    // or ON CONFLICT assigns excluded.searchable_text an empty string and wipes the index.
-    const existing =
-      record.searchableText === undefined
-        ? this.getTaskRow({
-            workspacePath: record.meta.workspacePath,
-            workspaceIdentity: record.meta.workspaceIdentity,
-            taskId: record.meta.taskId,
-          })
-        : null;
-    const searchableText =
-      record.searchableText !== undefined
-        ? record.searchableText.slice(0, TASK_SEARCH_TEXT_MAX_CHARS)
-        : (existing?.searchable_text ?? "");
-    this.getDatabase()
-      .prepare(
-        `INSERT INTO tasks (
+    const database = this.getDatabase();
+    const ownTransaction = !database.isTransaction;
+    if (ownTransaction) database.exec("BEGIN IMMEDIATE");
+    try {
+      // 本方法只在预留行首次落 CLI 事实时调用，正文索引与未读 CAS marker 都不归它写：
+      // 读一次现有行，ON CONFLICT 时原样保留 searchable_text / unread_at。
+      const existing = this.getTaskRow({
+        workspacePath: record.meta.workspacePath,
+        workspaceIdentity: record.meta.workspaceIdentity,
+        taskId: record.meta.taskId,
+      });
+      const searchableText = existing?.searchable_text ?? "";
+      this.getDatabase()
+        .prepare(
+          `INSERT INTO tasks (
           workspace_key,
           workspace_path,
           workspace_identity,
@@ -1577,270 +857,200 @@ export class TaskIndexRepo {
           off_peak_task_id = excluded.off_peak_task_id,
           created_at = excluded.created_at,
           updated_at = excluded.updated_at,
-          unread_at = CASE
-            WHEN @write_unread_at = 1 THEN excluded.unread_at
-            ELSE tasks.unread_at
-          END,
-          last_unread_at = MAX(
-            tasks.last_unread_at,
-            COALESCE(tasks.unread_at, 0),
-            CASE WHEN @write_unread_at = 1 THEN excluded.last_unread_at ELSE 0 END
-          ),
+          unread_at = tasks.unread_at,
+          last_unread_at = MAX(tasks.last_unread_at, COALESCE(tasks.unread_at, 0)),
           pinned = excluded.pinned,
           archived = excluded.archived,
           deleted = excluded.deleted,
           title_overridden = excluded.title_overridden,
           searchable_text = excluded.searchable_text,
           meta_json = excluded.meta_json`,
-      )
-      .run({
-        workspace_key: workspaceKey(record.meta),
-        workspace_path: record.meta.workspacePath,
-        workspace_identity: record.meta.workspaceIdentity ?? null,
-        task_id: record.meta.taskId,
-        title: record.meta.title,
-        task_status: record.meta.status ?? null,
-        provider: record.meta.provider ?? null,
-        mode: record.meta.mode,
-        model: record.meta.model ?? null,
-        migration_source: record.meta.migrationSource ?? null,
-        forked_from_task_id: record.meta.forkedFromTaskId ?? null,
-        // Project cron identity into the index column (also kept in meta_json; see serializeMetaJson).
-        cron_automation_id: record.meta.cronAutomationId ?? null,
-        // off-peak identity projects the same way.
-        off_peak_task_id: record.meta.offPeakTaskId ?? null,
-        created_at: record.meta.createdAt,
-        updated_at: record.meta.updatedAt,
-        unread_at: record.meta.unreadAt ?? null,
-        last_unread_at: record.meta.unreadAt ?? 0,
-        write_unread_at: record.writeUnreadAt ? 1 : 0,
-        pinned: record.pinned ? 1 : 0,
-        archived: record.archived ? 1 : 0,
-        deleted: record.deleted ? 1 : 0,
-        title_overridden: record.titleOverridden ? 1 : 0,
-        searchable_text: searchableText,
-        meta_json: serializeMetaJson(record.meta),
-      });
-    const persisted = this.getTaskRow(record.meta);
-    if (!persisted) {
-      throw new Error(`Task missing after index write: ${record.meta.taskId}`);
-    }
-    return rowToMeta(persisted);
-  }
-
-  async syncTaskMeta(params: {
-    meta: ZCodeTaskMeta;
-    pinned?: boolean;
-    archived?: boolean;
-    deleted?: boolean;
-    titleOverridden?: boolean;
-    // Callers may pass body text from snapshot.messages to refresh searchable_text.
-    // Omit it to keep the stored value (writeRecord guards this).
-    searchableText?: string;
-  }): Promise<ZCodeTaskMeta> {
-    const result = await this.syncTaskMetaWithGroupedAdmission(params, false);
-    return result.meta;
-  }
-
-  //* Commits the task row and grouped top-level order atomically on first publicity. */
-  async syncTaskMetaAtGroupedTop(params: {
-    meta: ZCodeTaskMeta;
-    pinned?: boolean;
-    archived?: boolean;
-    deleted?: boolean;
-    titleOverridden?: boolean;
-    searchableText?: string;
-  }): Promise<{ meta: ZCodeTaskMeta; initializedGroupedOrder: boolean }> {
-    return this.syncTaskMetaWithGroupedAdmission(params, true);
-  }
-
-  private async syncTaskMetaWithGroupedAdmission(
-    params: {
-      meta: ZCodeTaskMeta;
-      pinned?: boolean;
-      archived?: boolean;
-      deleted?: boolean;
-      titleOverridden?: boolean;
-      searchableText?: string;
-    },
-    initializeGroupedAtTop: boolean,
-  ): Promise<{ meta: ZCodeTaskMeta; initializedGroupedOrder: boolean }> {
-    await this.ensureReady();
-    return this.enqueueWrite(params.meta, () => {
-      const database = this.getDatabase();
-      if (initializeGroupedAtTop) database.exec("BEGIN IMMEDIATE");
-      try {
-        const existing = this.getTaskRow(params.meta);
-        const existingMeta = existing ? rowToMeta(existing) : null;
-        const titleOverridden = params.titleOverridden ?? existing?.title_overridden === 1;
-        // snapshot updatedAt is the runtime store's last-structural-change time and misses
-        // Date.now() bumps from session.titleUpdated/turn.completed.
-        // Overwriting with params.meta.updatedAt regresses the timestamp applyAgentPatch just wrote,
-        // sinking fresh prompts to the list bottom. Take the max with sqlite so ordering never regresses.
-        const updatedAt = Math.max(params.meta.updatedAt, existingMeta?.updatedAt ?? 0);
-        const preserveExistingTerminalStatus = shouldPreserveNewerTerminalStatus(
-          existingMeta,
-          params.meta,
-        );
-        const meta: ZCodeTaskMeta = {
-          ...params.meta,
-          // Agents own the core title; user renames are app-side task state.
-          // Keep overrides when syncing snapshots so refreshes never wash out user titles.
-          title: titleOverridden && existingMeta ? existingMeta.title : params.meta.title,
-          titleOverridden,
-          // turn.completed lands completed/error via applyAgentPatch first;
-          // a later protocol snapshot may still say running. Downgrading status here
-          // makes phone replayable resurrect finished tasks as working.
-          status: preserveExistingTerminalStatus ? existingMeta?.status : params.meta.status,
-          lastError: preserveExistingTerminalStatus
-            ? existingMeta?.lastError
-            : params.meta.lastError,
-          target: Object.prototype.hasOwnProperty.call(params.meta, "target")
-            ? params.meta.target
-            : existingMeta?.target,
-          // Once a Claude Code import becomes a real session, protocol snapshots
-          // carry no provenance; keep the stored migrationSource or filters
-          // and model switches reclassify the import as a plain task.
-          migrationSource: params.meta.migrationSource ?? existingMeta?.migrationSource,
-          // Preserve stored cron identity on runtime sync: protocol meta lacks cron marks,
-          // and dropping it breaks icons/groups/lookups on the next sync.
-          cronAutomationId: params.meta.cronAutomationId ?? existingMeta?.cronAutomationId,
-          // off-peak identity: same fallback when the snapshot lacks marks.
-          offPeakTaskId: params.meta.offPeakTaskId ?? existingMeta?.offPeakTaskId,
-          updatedAt,
-          unreadAt: params.meta.unreadAt ?? existingMeta?.unreadAt,
-        };
-        const persistedMeta = this.writeRecord({
-          meta,
-          pinned: params.pinned ?? existing?.pinned === 1,
-          archived: params.archived ?? existing?.archived === 1,
-          deleted: params.deleted ?? existing?.deleted === 1,
-          titleOverridden,
-          searchableText: params.searchableText,
+        )
+        .run({
+          workspace_key: workspaceKey(record.meta),
+          workspace_path: record.meta.workspacePath,
+          workspace_identity: record.meta.workspaceIdentity ?? null,
+          task_id: record.meta.taskId,
+          title: record.meta.title,
+          task_status: record.meta.status ?? null,
+          provider: record.meta.provider ?? null,
+          mode: record.meta.mode,
+          model: record.meta.model ?? null,
+          migration_source: record.meta.migrationSource ?? null,
+          forked_from_task_id: record.meta.forkedFromTaskId ?? null,
+          // cron automation 身份从 meta 投影到索引列（meta_json 里也保留一份，见 serializeMetaJson）。
+          cron_automation_id: record.meta.cronAutomationId ?? null,
+          // off-peak 身份（D48）同款投影。
+          off_peak_task_id: record.meta.offPeakTaskId ?? null,
+          created_at: record.meta.createdAt,
+          updated_at: record.meta.updatedAt,
+          unread_at: record.meta.unreadAt ?? null,
+          last_unread_at: record.meta.unreadAt ?? 0,
+          pinned: record.pinned ? 1 : 0,
+          archived: record.archived ? 1 : 0,
+          deleted: record.deleted ? 1 : 0,
+          title_overridden: record.titleOverridden ? 1 : 0,
+          searchable_text: searchableText,
+          meta_json: serializeMetaJson(record.meta),
         });
-        // File cron sessions into the fixed cron group on first cronAutomationId.
-        // In-session CronCreate marks existing tasks; gating on !existing alone leaves the sidebar ungrouped.
-        // INSERT OR IGNORE keeps membership: dragging a task out of the cron group sticks.
-        if (meta.cronAutomationId && !existingMeta?.cronAutomationId) {
-          this.ensureCronGroupMembership(meta);
-        }
-        // Off-peak sessions join the fixed off-peak group on first offPeakTaskId (same as cron).
-        if (meta.offPeakTaskId && !existingMeta?.offPeakTaskId) {
-          this.ensureOffPeakGroupMembership(meta);
-        }
-        // Root-draft first sends committed the task row, then sort_order separately;
-        // a session published in between let renderers append missing nodes at the end.
-        const initializedGroupedOrder = initializeGroupedAtTop
-          ? this.initializeGroupedTaskAtTopReady(meta)
-          : false;
-        if (initializeGroupedAtTop) database.exec("COMMIT");
-        return { meta: persistedMeta, initializedGroupedOrder };
+      projectStorage.admitTaskIdentity(database, record.meta, this.storageHostId);
+      if (record.titleOverridden)
+        database
+          .prepare(
+            "UPDATE tasks SET handoff_pending=handoff_pending | 2 WHERE workspace_key=? AND task_id=? AND cli_title_source IS NULL",
+          )
+          .run(workspaceKey(record.meta), record.meta.taskId);
+
+      const persisted = this.getTaskRow(record.meta);
+      if (!persisted) {
+        throw new Error(`task index 写入后缺少 task: ${record.meta.taskId}`);
+      }
+      this.admitTaskGroup(rowToMeta(persisted), persisted.archived === 1, persisted.deleted === 1);
+      if (ownTransaction) database.exec("COMMIT");
+      return rowToMeta(persisted);
+    } catch (error) {
+      if (ownTransaction && database.isTransaction) database.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  async listReconciliationRows(target: {
+    workspacePath: string;
+    workspaceIdentity?: string;
+  }): Promise<Array<{ meta: ZCodeTaskMeta; handoffPending: number }>> {
+    await this.ensureReady();
+    const rows = this.getDatabase()
+      .prepare("SELECT * FROM tasks WHERE workspace_key=?")
+      .all(workspaceKey(target)) as unknown as TaskIndexRow[];
+    return rows.map((row) => ({ meta: rowToMeta(row), handoffPending: row.handoff_pending ?? 0 }));
+  }
+
+  /** CLI 确认 child 后移除旧版本误建的派生行，不修改会话正文或 CLI deleted。 */
+  async removeSubagentIndexRow(target: {
+    workspacePath: string;
+    workspaceIdentity?: string;
+    taskId: string;
+  }): Promise<void> {
+    await this.ensureReady();
+    return this.enqueueWrite(target, () => {
+      this.getDatabase()
+        .prepare("DELETE FROM tasks WHERE workspace_key=? AND task_id=?")
+        .run(workspaceKey(target), target.taskId);
+    });
+  }
+
+  async markCliOrphan(target: {
+    workspacePath: string;
+    workspaceIdentity?: string;
+    taskId: string;
+  }): Promise<void> {
+    await this.ensureReady();
+    return this.enqueueWrite(target, () => {
+      this.getDatabase()
+        .prepare(
+          "UPDATE tasks SET handoff_pending=handoff_pending | 4 WHERE workspace_key=? AND task_id=?",
+        )
+        .run(workspaceKey(target), target.taskId);
+    });
+  }
+
+  /** 仅 syncer 消费 CLI 明确删除，不以列表缺席推断删除。 */
+  async applyCliDeletion(target: {
+    workspacePath: string;
+    workspaceIdentity?: string;
+    taskId: string;
+  }): Promise<void> {
+    await this.ensureReady();
+    return this.enqueueWrite(target, () => {
+      const db = this.getDatabase();
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        db.prepare(
+          "UPDATE tasks SET cli_deleted=1,deleted=1,handoff_pending=handoff_pending & ~1 WHERE workspace_key=? AND task_id=?",
+        ).run(workspaceKey(target), target.taskId);
+        const row = this.getTaskRow(target);
+        if (row) this.admitTaskGroup(rowToMeta(row), row.archived === 1, true);
+        db.exec("COMMIT");
       } catch (error) {
-        if (initializeGroupedAtTop) database.exec("ROLLBACK");
+        if (db.isTransaction) db.exec("ROLLBACK");
         throw error;
       }
     });
   }
 
-  /**
-   * Files a cron session into the fixed cron group (CRON_DEFAULT_GROUP_ID).
-   * Idempotent: group/order/membership inserts OR IGNORE, never overwriting manual order.
-   * syncTaskMeta calls once, on first cronAutomationId.
-   */
-  private ensureCronGroupMembership(meta: ZCodeTaskMeta): void {
-    this.ensureSystemGroupMembership(meta, {
-      groupId: CRON_DEFAULT_GROUP_ID,
-      title: "cron",
-      color: "blue",
-    });
-  }
-
-  /**
-   * Files an off-peak session into the fixed group (OFF_PEAK_DEFAULT_GROUP_ID).
-   * Mirrors cron; runs on first offPeakTaskId via syncTaskMeta
-   * or from the bootstrap backfill.
-   */
-  private ensureOffPeakGroupMembership(
-    meta: Pick<ZCodeTaskMeta, "workspacePath" | "workspaceIdentity" | "taskId">,
-  ): void {
-    // Off-peak has no remote support: marked remote sessions never join the group.
-    if (meta.workspaceIdentity && isRemoteWorkspaceIdentity(meta.workspaceIdentity)) {
-      return;
-    }
-    this.ensureSystemGroupMembership(meta, {
-      groupId: OFF_PEAK_DEFAULT_GROUP_ID,
-      title: "off-peak",
-      color: "purple",
-    });
-  }
-
-  private ensureSystemGroupMembership(
-    meta: Pick<ZCodeTaskMeta, "workspacePath" | "workspaceIdentity" | "taskId">,
-    params: { groupId: string; title: string; color: string },
-  ): void {
-    const database = this.getDatabase();
-    const now = Date.now();
-    database
-      .prepare(
-        `INSERT OR IGNORE INTO task_groups (group_id, title, color, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?)`,
-      )
-      .run(params.groupId, params.title, params.color, now, now);
-    // Group ordering inserts OR IGNORE so new sessions never reshuffle it.
-    database
-      .prepare(
-        `INSERT OR IGNORE INTO task_group_view_node_orders (node_type, node_key, sort_order, created_at, updated_at)
-        VALUES ('group', ?, ?, ?, ?)`,
-      )
-      .run(params.groupId, this.getNextGroupedTopSortOrder(), now, now);
-    // OR IGNORE keeps membership the user arranged.
-    database
-      .prepare(
-        `INSERT OR IGNORE INTO task_group_members (
-          group_id,
-          workspace_key,
-          workspace_path,
-          workspace_identity,
-          task_id,
-          sort_order,
-          added_at,
-          created_at,
-          updated_at
-        ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
-      )
-      .run(
-        params.groupId,
-        workspaceKey(meta),
-        meta.workspacePath,
-        meta.workspaceIdentity ?? null,
-        meta.taskId,
-        now,
-        now,
-        now,
-      );
-  }
-
-  /**
-   * Writes baseline metadata only when absent; existing shell state (even deleted) survives.
-   *
-   * Remote V4 paths can build sessions-index subscriptions long after creation. The first snapshot
-   * must fill a fresh tasks-index.sqlite without letting summary defaults
-   * override pin/archive/unread/titles or race the full snapshot that follows.
-   */
-  async seedTaskMetaIfMissing(meta: ZCodeTaskMeta): Promise<ZCodeTaskMeta> {
+  /** 仅 syncer 调用：CLI 事实是唯一来源，组织态写者不得合成这些值。 */
+  async applyCliFacts(params: {
+    meta: ZCodeTaskMeta;
+    titleSource?: string;
+    lastOutcome?: "completed" | "interrupted" | "error";
+    deleted?: boolean;
+  }): Promise<ZCodeTaskMeta> {
     await this.ensureReady();
-    return this.enqueueWrite(meta, () => {
-      const existing = this.getTaskRow(meta);
-      if (existing) {
-        return rowToMeta(existing);
+    return this.enqueueWrite(params.meta, () => {
+      const db = this.getDatabase();
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const existing = this.getTaskRow(params.meta);
+        // 预留行尚无 CLI 事实。首条事实补齐 provider/展示基线，保留预留后发生的组织操作。
+        if (!existing || (existing.cli_created_at == null && existing.created_at === 0))
+          this.writeRecord({
+            meta: {
+              ...params.meta,
+              ...(existing?.title_overridden === 1 ? { title: existing.title } : {}),
+            },
+            pinned: existing?.pinned === 1,
+            archived: existing?.archived === 1,
+            deleted: existing?.deleted === 1,
+            titleOverridden: existing?.title_overridden === 1,
+          });
+        const source = params.titleSource ?? "default";
+        db.prepare(`UPDATE tasks SET
+          cli_title=CASE WHEN cli_title_source='custom' AND ?<>'custom' THEN cli_title ELSE ? END,
+          cli_title_source=CASE WHEN cli_title_source='custom' AND ?<>'custom' THEN cli_title_source ELSE ? END,
+          cli_created_at=?,cli_updated_at=max(coalesce(cli_updated_at,0),?),
+          cli_last_outcome=coalesce(?,cli_last_outcome),cli_deleted=max(coalesce(cli_deleted,0),?),
+          title=CASE WHEN (handoff_pending & 2)<>0 THEN title WHEN cli_title_source='custom' AND ?<>'custom' THEN cli_title ELSE ? END,
+          title_overridden=CASE WHEN (handoff_pending & 2)<>0 THEN title_overridden WHEN ?='custom' OR cli_title_source='custom' THEN 1 ELSE 0 END,
+          updated_at=?,created_at=?,task_status=coalesce(?,task_status),deleted=max(deleted,?),
+          handoff_pending=(handoff_pending & ~4) & CASE WHEN ?=1 THEN ~1 ELSE -1 END & CASE WHEN ?=title AND ?='custom' THEN ~2 ELSE -1 END
+          WHERE workspace_key=? AND task_id=?`).run(
+          source,
+          params.meta.title,
+          source,
+          source,
+          params.meta.createdAt,
+          params.meta.updatedAt,
+          params.lastOutcome ?? null,
+          params.deleted ? 1 : 0,
+          source,
+          params.meta.title,
+          source,
+          params.meta.updatedAt,
+          params.meta.createdAt,
+          params.lastOutcome ?? null,
+          params.deleted ? 1 : 0,
+          params.deleted ? 1 : 0,
+          params.meta.title,
+          source,
+          workspaceKey(params.meta),
+          params.meta.taskId,
+        );
+        db.prepare(
+          "UPDATE tasks SET forked_from_task_id=coalesce(forked_from_task_id,?) WHERE workspace_key=? AND task_id=?",
+        ).run(params.meta.forkedFromTaskId ?? null, workspaceKey(params.meta), params.meta.taskId);
+        projectStorage.admitTaskIdentity(db, params.meta, this.storageHostId);
+        const persisted = this.getTaskRow(params.meta)!;
+        this.admitTaskGroup(
+          rowToMeta(persisted),
+          persisted.archived === 1,
+          persisted.deleted === 1,
+        );
+        db.exec("COMMIT");
+        return rowToMeta(persisted);
+      } catch (error) {
+        if (db.isTransaction) db.exec("ROLLBACK");
+        throw error;
       }
-      return this.writeRecord({
-        meta,
-        pinned: false,
-        archived: false,
-        deleted: false,
-        titleOverridden: meta.titleOverridden ?? false,
-      });
     });
   }
 
@@ -1852,37 +1062,22 @@ export class TaskIndexRepo {
   }): Promise<{ meta: ZCodeTaskMeta; cleared: boolean }> {
     await this.ensureReady();
     return this.enqueueWrite(params, () => {
-      const database = this.getDatabase();
-      database.exec("BEGIN IMMEDIATE");
+      const db = this.getDatabase();
+      db.exec("BEGIN IMMEDIATE");
       try {
+        // 旧库补列时 watermark 默认为 0；清除前必须吸收现存 marker，避免重启后时钟回拨复用旧值。
+        const updated = db
+          .prepare(
+            "UPDATE tasks SET last_unread_at=max(last_unread_at,unread_at),unread_at=NULL WHERE workspace_key=? AND task_id=? AND deleted=0 AND unread_at=?",
+          )
+          .run(workspaceKey(params), params.taskId, params.expectedUnreadAt);
         const row = this.getTaskRow(params);
-        if (!row || row.deleted === 1) {
-          throw new Error(`Task missing from the index: ${params.taskId}`);
-        }
-        const current = rowToMeta(row);
-        if (current.unreadAt !== params.expectedUnreadAt) {
-          database.exec("COMMIT");
-          return { meta: current, cleared: false };
-        }
-
-        const nextMeta: ZCodeTaskMeta = {
-          ...current,
-          unreadAt: undefined,
-        };
-        // Phone read receipts can land after newer terminal unreads. Compare and write under one
-        // sqlite write transaction, or a stale tap clears a newer unreadAt.
-        const persistedMeta = this.writeRecord({
-          meta: nextMeta,
-          pinned: row.pinned === 1,
-          archived: row.archived === 1,
-          deleted: false,
-          titleOverridden: row.title_overridden === 1,
-          writeUnreadAt: true,
-        });
-        database.exec("COMMIT");
-        return { meta: persistedMeta, cleared: true };
+        if (!row || row.deleted === 1)
+          throw new Error(`task index 中不存在 task: ${params.taskId}`);
+        db.exec("COMMIT");
+        return { meta: rowToMeta(row), cleared: Number(updated.changes) > 0 };
       } catch (error) {
-        database.exec("ROLLBACK");
+        if (db.isTransaction) db.exec("ROLLBACK");
         throw error;
       }
     });
@@ -1899,8 +1094,8 @@ export class TaskIndexRepo {
       database.exec("BEGIN IMMEDIATE");
       try {
         const row = this.getTaskRow(params);
-        // A confirm dialog can outlive a restore elsewhere: check archived state in the same transaction
-        // as the tombstone write, never read-then-delete; skip missing/deleted so CLI-seed retries stay dormant.
+        // 确认框可能停留期间被另一端恢复；归档检查必须与 tombstone 写入同事务，
+        // 不能先读后删。已删除/不存在也跳过，避免重试从 CLI seed 后复活。
         if (!row || row.deleted === 1 || row.archived !== 1) {
           database.exec("COMMIT");
           return null;
@@ -1912,7 +1107,12 @@ export class TaskIndexRepo {
           deleted: true,
           titleOverridden: row.title_overridden === 1,
         });
-        this.deleteTaskGroupingReferencesReady(row.workspace_key, row.task_id);
+        // 删除事实交给 CLI；持久化意图使中途断线后仍可按既有 handoff 对账完成。
+        database
+          .prepare(
+            "UPDATE tasks SET handoff_pending=handoff_pending | 1 WHERE workspace_key=? AND task_id=?",
+          )
+          .run(row.workspace_key, row.task_id);
         database.exec("COMMIT");
         return meta;
       } catch (error) {
@@ -1930,97 +1130,97 @@ export class TaskIndexRepo {
   }): Promise<ZCodeTaskMeta> {
     await this.ensureReady();
     return this.enqueueWrite(params, () => {
-      const database = this.getDatabase();
-      const deleting = params.patch.deleted === true;
-      const requestedUnreadAt = params.patch.unreadAt;
-      const allocatingUnreadAt = typeof requestedUnreadAt === "number";
-      const mutatingUnreadAt = "unreadAt" in params.patch;
-      const transactional = deleting || mutatingUnreadAt;
-      if (transactional) {
-        database.exec("BEGIN IMMEDIATE");
-      }
+      const db = this.getDatabase();
+      db.exec("BEGIN IMMEDIATE");
       try {
         const row = this.getTaskRow(params);
-        if (!row || row.deleted === 1) {
-          throw new Error(`Task missing from the index: ${params.taskId}`);
-        }
-        const current = rowToMeta(row);
-        // Millisecond stamps can give two logical unreads the same version,
-        // and post-clear reads reuse it. Allocate strictly increasing markers inside the sqlite
-        // write lock from a persistent watermark that clearing never resets.
-        const lastUnreadAt = Math.max(
-          row.last_unread_at,
-          row.unread_at ?? 0,
-          current.unreadAt ?? 0,
+        if (!row || row.deleted === 1)
+          throw new Error(`task index 中不存在 task: ${params.taskId}`);
+        const hasUnread = "unreadAt" in params.patch;
+        // marker 的 watermark 在清除后仍保留；旧手机 CAS 不能清除同毫秒内的新未读。
+        const unread =
+          typeof params.patch.unreadAt === "number"
+            ? Math.max(params.patch.unreadAt, row.last_unread_at + 1, (row.unread_at ?? 0) + 1)
+            : null;
+        db.prepare(`UPDATE tasks SET pinned=coalesce(?,pinned),archived=coalesce(?,archived),
+          unread_at=CASE WHEN ? THEN ? ELSE unread_at END,
+          last_unread_at=max(last_unread_at,coalesce(?,0)) WHERE workspace_key=? AND task_id=?`).run(
+          params.patch.pinned === undefined ? null : Number(params.patch.pinned),
+          params.patch.archived === undefined ? null : Number(params.patch.archived),
+          Number(hasUnread),
+          unread,
+          hasUnread ? unread : null,
+          workspaceKey(params),
+          params.taskId,
         );
-        const unreadAt = allocatingUnreadAt
-          ? Math.max(requestedUnreadAt, lastUnreadAt + 1)
-          : "unreadAt" in params.patch
-            ? undefined
-            : current.unreadAt;
-        const nextMeta: ZCodeTaskMeta = {
-          ...current,
-          title: params.patch.title ?? current.title,
-          titleOverridden: params.patch.titleOverridden ?? current.titleOverridden,
-          model: params.patch.model ?? current.model,
-          updatedAt: params.patch.updatedAt ?? current.updatedAt,
-          unreadAt,
-          status: params.patch.status ?? current.status,
-          lastError: "lastError" in params.patch ? params.patch.lastError : current.lastError,
-          target: "target" in params.patch ? params.patch.target : current.target,
-        };
-        const persistedMeta = this.writeRecord({
-          meta: nextMeta,
-          pinned: params.patch.pinned ?? row.pinned === 1,
-          archived: params.patch.archived ?? row.archived === 1,
-          deleted: params.patch.deleted ?? row.deleted === 1,
-          titleOverridden: params.patch.titleOverridden ?? row.title_overridden === 1,
-          writeUnreadAt: mutatingUnreadAt,
-        });
-        if (deleting) {
-          // Tombstone and grouped-reference writes commit atomically, or any failure leaves
-          // index content, visibility, and membership contradicting each other.
-          this.deleteTaskGroupingReferencesReady(row.workspace_key, row.task_id);
-        }
-        if (transactional) database.exec("COMMIT");
-        return persistedMeta;
+        const result = rowToMeta(this.getTaskRow(params)!);
+        // 归档是一次性暂停事件；重复请求不能覆盖用户在归档后手动开启的选择。
+        if (params.patch.archived === true && row.archived !== 1)
+          pauseAutomationsForArchivedTask(db, row.workspace_key, row.task_id);
+        this.admitTaskGroup(result, row.archived === 1, row.deleted === 1);
+        db.exec("COMMIT");
+        return result;
       } catch (error) {
-        if (transactional) database.exec("ROLLBACK");
+        if (db.isTransaction) db.exec("ROLLBACK");
         throw error;
       }
     });
   }
 
-  async applyAgentPatch(params: {
+  /** 展示缓存不接受 title/time/status/deleted；CLI 事实由独立端口写入。 */
+  async updateTaskPresentation(params: {
     workspacePath: string;
     workspaceIdentity?: string;
     taskId: string;
-    patch: Pick<TaskIndexStatePatch, "title" | "status" | "lastError" | "target" | "updatedAt">;
+    presentation: Partial<
+      Pick<
+        ZCodeTaskMeta,
+        | "mode"
+        | "model"
+        | "thoughtLevel"
+        | "lastError"
+        | "target"
+        | "migrationSource"
+        | "cronAutomationId"
+        | "offPeakTaskId"
+      >
+    >;
+    searchableText?: string;
   }): Promise<ZCodeTaskMeta | null> {
     await this.ensureReady();
     return this.enqueueWrite(params, () => {
-      const row = this.getTaskRow(params);
-      if (!row || row.deleted === 1) {
-        return null;
+      const db = this.getDatabase();
+      db.exec("BEGIN IMMEDIATE");
+      try {
+        const row = this.getTaskRow(params);
+        if (!row) {
+          db.exec("COMMIT");
+          return null;
+        }
+        const meta = { ...rowToMeta(row), ...params.presentation };
+        this.getDatabase()
+          .prepare(
+            `UPDATE tasks SET mode=?,model=?,migration_source=?,cron_automation_id=?,off_peak_task_id=?,meta_json=?,searchable_text=coalesce(?,searchable_text) WHERE workspace_key=? AND task_id=?`,
+          )
+          .run(
+            meta.mode,
+            meta.model ?? null,
+            meta.migrationSource ?? null,
+            meta.cronAutomationId ?? null,
+            meta.offPeakTaskId ?? null,
+            serializeMetaJson(meta),
+            params.searchableText ?? null,
+            workspaceKey(params),
+            params.taskId,
+          );
+        const result = rowToMeta(this.getTaskRow(params)!);
+        this.admitTaskGroup(result, row.archived === 1, row.deleted === 1);
+        db.exec("COMMIT");
+        return result;
+      } catch (error) {
+        if (db.isTransaction) db.exec("ROLLBACK");
+        throw error;
       }
-      const current = rowToMeta(row);
-      const canAcceptAgentTitle = row.title_overridden !== 1;
-      const nextMeta: ZCodeTaskMeta = {
-        ...current,
-        title: canAcceptAgentTitle && params.patch.title ? params.patch.title : current.title,
-        titleOverridden: row.title_overridden === 1,
-        updatedAt: params.patch.updatedAt ?? current.updatedAt,
-        status: params.patch.status ?? current.status,
-        lastError: "lastError" in params.patch ? params.patch.lastError : current.lastError,
-        target: "target" in params.patch ? params.patch.target : current.target,
-      };
-      return this.writeRecord({
-        meta: nextMeta,
-        pinned: row.pinned === 1,
-        archived: row.archived === 1,
-        deleted: row.deleted === 1,
-        titleOverridden: row.title_overridden === 1,
-      });
     });
   }
 
@@ -2033,8 +1233,8 @@ export class TaskIndexRepo {
     includeDeleted?: boolean;
   }): Promise<ZCodeTaskMeta[]> {
     await this.ensureReady();
-    // listTaskMetas queries all tasks without workspacePath, but workspaceKey demands a path.
-    // Narrow the optional input to one explicit target so types keep the two queries apart.
+    // listTaskMetas 支持不传 workspacePath 查询全部任务，但 workspaceKey 只接受必填路径。
+    // 先把可选入参收窄成明确的 workspace target，避免类型层把全量查询和 workspace 查询混在一起。
     const targetWorkspaceKey = params.workspacePath
       ? workspaceKey({
           workspacePath: params.workspacePath,
@@ -2065,15 +1265,16 @@ export class TaskIndexRepo {
           deleted,
           title_overridden,
           searchable_text,
-          meta_json
+          meta_json, cli_title, cli_title_source, cli_created_at, cli_updated_at, cli_last_outcome, cli_deleted, handoff_pending, root_path, worktree_root
         FROM tasks
         WHERE (@workspace_key IS NULL OR workspace_key = @workspace_key)
-          AND (@include_deleted = 1 OR deleted = 0)
-          -- Bugfix: ZCode Agent lists accept the current glm provider only; Claude Code imports are non-glm history.
+          AND cli_created_at IS NOT NULL
+          AND (@include_deleted = 1 OR (deleted = 0 AND coalesce(cli_deleted,0) = 0))
+          -- Bugfix: ZCode Agent 列表只接受当前 glm provider；Claude Code 导入也属于非 glm 历史数据。
           AND (@provider IS NULL OR provider = @provider)
           AND (@pinned IS NULL OR pinned = @pinned)
           AND (@archived IS NULL OR archived = @archived)
-        ORDER BY updated_at DESC, created_at DESC, task_id DESC`,
+        ORDER BY cli_updated_at DESC, cli_created_at DESC, task_id DESC`,
       )
       .all({
         workspace_key: targetWorkspaceKey,
@@ -2086,10 +1287,10 @@ export class TaskIndexRepo {
   }
 
   /**
-   * Reads delete tombstones for a workspace.
+   * 读取 workspace 下的删除 tombstone。
    *
-   * CLI stores keep session bodies; a join reading only active/pinned/archived
-   * misreads deleted tasks as normal (not in archived) and resurrects them cold.
+   * CLI session store 会继续保留会话内容；如果列表 join 只读取 active/pinned/archived，
+   * deleted task 会因“不在 archived 集合”被误判成普通 task，并在冷启动后重新出现。
    */
   async listDeletedTaskIds(params: {
     workspacePath: string;
@@ -2108,6 +1309,7 @@ export class TaskIndexRepo {
         WHERE workspace_key = @workspace_key
           AND deleted = 1
           AND (@provider IS NULL OR provider = @provider)
+        UNION SELECT task_id FROM task_purge WHERE workspace_key=@workspace_key AND state='deleted'
         ORDER BY task_id`,
       )
       .all({
@@ -2117,74 +1319,51 @@ export class TaskIndexRepo {
     return rows.map((row) => row.task_id);
   }
 
-  /**
-   * Lists every cron session of one automation (detail views, lookups).
-   * Via the cron_automation_id index; undeleted only, newest first.
-   */
-  async listSessionsByAutomation(automationId: string): Promise<ZCodeTaskMeta[]> {
-    await this.ensureReady();
-    const rows = this.getDatabase()
-      .prepare(
-        `SELECT
-          workspace_key,
-          workspace_path,
-          workspace_identity,
-          task_id,
-          title,
-          task_status,
-          provider,
-          mode,
-          model,
-          migration_source,
-          forked_from_task_id,
-          cron_automation_id,
-          off_peak_task_id,
-          created_at,
-          updated_at,
-          unread_at,
-          pinned,
-          archived,
-          deleted,
-          title_overridden,
-          searchable_text,
-          meta_json
-        FROM tasks
-        WHERE cron_automation_id = @automation_id
-          AND deleted = 0
-        ORDER BY created_at DESC, task_id DESC`,
-      )
-      .all({ automation_id: automationId }) as unknown as TaskIndexRow[];
-    return rows.map(rowToMeta);
-  }
-
   async queryTaskList(
     params: ZCodeTaskListQuery & { provider?: ZCodeProvider },
   ): Promise<ZCodeTaskListResult> {
     await this.ensureReady();
-    const workspaceKeys = normalizeWorkspaceKeys(params.workspaceScopes);
-    if (workspaceKeys.length === 0) {
+    const scopes = params.workspaceScopes === "host" ? [] : params.workspaceScopes;
+    const workspaceKeys = normalizeWorkspaceKeys(scopes);
+    if (params.workspaceScopes !== "host" && workspaceKeys.length === 0) {
       return { items: [], total: 0, hasMore: false };
     }
 
     const search = params.search?.trim();
     const normalizedSearchLike =
       search && search.length > 0 ? `%${search.toLocaleLowerCase()}%` : null;
-    const where = ["deleted = 0", `workspace_key IN (${workspaceKeys.map(() => "?").join(", ")})`];
-    const args: Array<string | number> = [...workspaceKeys];
+    const where = ["deleted = 0", "coalesce(cli_deleted,0) = 0", "cli_created_at IS NOT NULL"];
+    const args: Array<string | number> = [];
+    if (params.workspaceScopes === "host") {
+      // 旧搜索由 tabStore 裁剪 workspace，未重开的历史永远不可见。
+      // 在索引 owner 查询全部任务，同时排除本地数据库里的其他 Host 缓存。
+      where.push("host_id = ?");
+      args.push(this.storageHostId ?? "local");
+    } else {
+      where.push(`workspace_key IN (${workspaceKeys.map(() => "?").join(", ")})`);
+      args.push(...workspaceKeys);
+    }
     if (params.provider) {
       appendZCodeAgentIndexedProviderFilter(where, args, params.provider);
+    }
+    if (params.taskIds) {
+      if (params.taskIds.length === 0) return { items: [], total: 0, hasMore: false };
+      where.push(`task_id IN (${params.taskIds.map(() => "?").join(", ")})`);
+      args.push(...params.taskIds);
     }
     if (params.kind === "pinned") {
       where.push("pinned = 1", "archived = 0");
     } else if (params.kind === "archived") {
       where.push("archived = 1");
-    } else {
+    } else if (params.kind !== "all") {
       where.push("pinned = 0", "archived = 0");
     }
     if (normalizedSearchLike) {
-      // Title-only LIKE missed bodies; TaskSearchDialog never found content.
-      // Now title OR searchable_text matches; snippets build at result time.
-      where.push("(LOWER(title) LIKE ? OR LOWER(searchable_text) LIKE ?)");
+      // 之前只按 title 模糊匹配，没有命中聊天正文；TaskSearchDialog 长期搜不到内容。
+      // 现在 title 或 searchable_text 任一命中即视为匹配，正文摘要在结果阶段构建。
+      where.push(
+        "(LOWER(CASE WHEN title_overridden=1 THEN title ELSE cli_title END) LIKE ? OR LOWER(searchable_text) LIKE ?)",
+      );
     }
 
     if (normalizedSearchLike) {
@@ -2203,8 +1382,8 @@ export class TaskIndexRepo {
     }
     const orderBy =
       params.sortBy === "created"
-        ? "created_at DESC, updated_at DESC, task_id DESC"
-        : "updated_at DESC, created_at DESC, task_id DESC";
+        ? "cli_created_at DESC, cli_updated_at DESC, task_id DESC"
+        : "cli_updated_at DESC, cli_created_at DESC, task_id DESC";
     const rows = this.getDatabase()
       .prepare(
         `SELECT
@@ -2229,14 +1408,14 @@ export class TaskIndexRepo {
           deleted,
           title_overridden,
           searchable_text,
-          meta_json
+          meta_json, cli_title, cli_title_source, cli_created_at, cli_updated_at, cli_last_outcome, cli_deleted, handoff_pending, root_path, worktree_root
         FROM tasks
         WHERE ${whereClause}
         ORDER BY ${orderBy}${limit === null ? "" : " LIMIT ?"}`,
       )
       .all(...listArgs) as unknown as TaskIndexRow[];
     const workspacePurposeByKey = new Map(
-      params.workspaceScopes.flatMap((scope) =>
+      scopes.flatMap((scope) =>
         scope.workspacePurpose ? [[workspaceKey(scope), scope.workspacePurpose] as const] : [],
       ),
     );
@@ -2252,663 +1431,93 @@ export class TaskIndexRepo {
     };
   }
 
-  async createTaskGroup(params?: {
-    title?: string;
-    color?: ZCodeTaskGroupColor;
-  }): Promise<ZCodeTaskGroup> {
+  async isTaskArchived(target: {
+    workspacePath: string;
+    workspaceIdentity?: string;
+    taskId: string;
+  }): Promise<boolean> {
     await this.ensureReady();
-    const now = Date.now();
-    const id = `task-group-${randomUUID()}`;
-    const title = params?.title?.trim() || "New Group";
-    const color = params?.color ?? DEFAULT_TASK_GROUP_COLOR;
-    this.getDatabase()
-      .prepare(
-        `INSERT INTO task_groups (
-          group_id,
-          title,
-          color,
-          created_at,
-          updated_at
-        ) VALUES (?, ?, ?, ?, ?)`,
-      )
-      .run(id, title, color, now, now);
-    // New content must enter user ordering at once, pinned to the top of the mixed list;
-    // never co-sort created_at with sort_order: different scales drift on refresh.
-    this.upsertGroupedTopOrder({
-      nodeType: "group",
-      nodeKey: id,
-      sortOrder: this.getNextGroupedTopSortOrder(),
-      now,
-    });
-    return {
-      id,
-      title,
-      color,
-      createdAt: now,
-      updatedAt: now,
-    };
+    const row = this.getTaskRow(target);
+    return row?.archived === 1 && row.deleted === 0;
   }
 
-  async renameTaskGroup(params: { groupId: string; title: string }): Promise<ZCodeTaskGroup> {
+  async listPermanentlyDeletedTaskIds(target: {
+    workspacePath: string;
+    workspaceIdentity?: string;
+  }): Promise<string[]> {
     await this.ensureReady();
-    const title = params.title.trim() || "New Group";
-    const now = Date.now();
-    const database = this.getDatabase();
-    const result = database
-      .prepare(
-        `UPDATE task_groups
-        SET title = ?, updated_at = ?
-        WHERE group_id = ?`,
-      )
-      .run(title, now, params.groupId);
-    if (result.changes === 0) {
-      throw new Error("Task group not found; cannot rename");
-    }
-    const row = database
-      .prepare(
-        `SELECT
-          group_id,
-          title,
-          color,
-          created_at,
-          updated_at
-        FROM task_groups
-        WHERE group_id = ?`,
-      )
-      .get(params.groupId) as TaskGroupRow | undefined;
-    if (!row) {
-      throw new Error("Task group read failed after rename");
-    }
-    return rowToTaskGroup(row);
+    const rows = this.getDatabase()
+      .prepare("SELECT task_id FROM task_purge WHERE workspace_key=? AND state='deleted'")
+      .all(workspaceKey(target)) as Array<{ task_id: string }>;
+    return rows.map((row) => row.task_id);
   }
 
-  async updateTaskGroupColor(params: {
-    groupId: string;
-    color: ZCodeTaskGroupColor;
-  }): Promise<ZCodeTaskGroup> {
+  /** 组织态准入在同一事务内检查归档；跨窗口取消归档不能越过已确认的删除。 */
+  async reservePermanentDeletion(target: {
+    workspacePath: string;
+    workspaceIdentity?: string;
+    taskId: string;
+  }): Promise<boolean> {
     await this.ensureReady();
-    if (!isTaskGroupColor(params.color)) {
-      throw new Error("Invalid task group color");
-    }
-    const now = Date.now();
-    const database = this.getDatabase();
-    const result = database
-      .prepare(
-        `UPDATE task_groups
-        SET color = ?, updated_at = ?
-        WHERE group_id = ?`,
-      )
-      .run(params.color, now, params.groupId);
-    if (result.changes === 0) {
-      throw new Error("Task group not found; cannot update color");
-    }
-    const row = database
-      .prepare(
-        `SELECT
-          group_id,
-          title,
-          color,
-          created_at,
-          updated_at
-        FROM task_groups
-        WHERE group_id = ?`,
-      )
-      .get(params.groupId) as TaskGroupRow | undefined;
-    if (!row) {
-      throw new Error("Task group read failed after color update");
-    }
-    return rowToTaskGroup(row);
-  }
-
-  async deleteTaskGroup(params: { groupId: string }): Promise<void> {
-    await this.ensureReady();
-    const database = this.getDatabase();
-    database.exec("BEGIN IMMEDIATE");
-    try {
-      const result = database
-        .prepare("DELETE FROM task_groups WHERE group_id = ?")
-        .run(params.groupId);
-      if (result.changes === 0) {
-        throw new Error("Task group not found; cannot delete");
-      }
-      database
-        .prepare(
-          `DELETE FROM task_group_view_node_orders
-          WHERE node_type = 'group' AND node_key = ?`,
-        )
-        .run(params.groupId);
-      database.exec("COMMIT");
-    } catch (error) {
-      database.exec("ROLLBACK");
-      throw error;
-    }
-  }
-
-  async initializeGroupedTaskAtTop(params: ZCodeGroupedTaskRef): Promise<boolean> {
-    await this.ensureReady();
-    return this.initializeGroupedTaskAtTopReady(params);
-  }
-
-  private initializeGroupedTaskAtTopReady(params: ZCodeGroupedTaskRef): boolean {
-    const row = this.getTaskRow(params);
-    if (!row || row.deleted === 1 || row.archived === 1 || row.pinned === 1) {
-      return false;
-    }
-    const database = this.getDatabase();
-    const existingMember = database
-      .prepare(
-        `SELECT 1 AS found
-        FROM task_group_members
-        WHERE workspace_key = ? AND task_id = ?
-        LIMIT 1`,
-      )
-      .get(workspaceKey(params), params.taskId) as { found: number } | undefined;
-    const nodeKey = taskOrderNodeKey(params);
-    const existingTopOrder = database
-      .prepare(
-        `SELECT 1 AS found
-        FROM task_group_view_node_orders
-        WHERE node_type = 'task' AND node_key = ?
-        LIMIT 1`,
-      )
-      .get(nodeKey) as { found: number } | undefined;
-    if (existingMember || existingTopOrder) {
-      return false;
-    }
-    const now = Date.now();
-    // Visibility flips and missing-first-title rows can both trigger full snapshot refetches concurrently.
-    // Top-level order initializes on first appearance only; a duplicate refetch assigning min sort_order
-    // lets the slower older task leapfrog newer ones, making order a race.
-    this.upsertGroupedTopOrder({
-      nodeType: "task",
-      nodeKey,
-      sortOrder: this.getNextGroupedTopSortOrder(),
-      now,
-    });
-    return true;
-  }
-
-  // Transition: grouped lists now consume sessions-index + queryGroupedTaskViewStructure;
-  // only the applyGroupedTaskViewOrder reply remains (the UI no longer trusts it),
-  // to be retired with that return surface.
-  async queryGroupedTaskView(
-    params: ZCodeGroupedTaskViewQuery & { provider?: ZCodeProvider },
-  ): Promise<ZCodeGroupedTaskView> {
-    await this.ensureReady();
-    const includeAllWorkspaces = params.includeAllWorkspaces === true;
-    const requestedWorkspaceScopes = normalizeWorkspaceBootstrapScopes(params.workspaceScopes);
-    const workspaceKeys = normalizeWorkspaceKeys(params.workspaceScopes);
-    const activeTaskWhere = [
-      "deleted = 0",
-      "archived = 0",
-      "pinned = 0",
-      ...(includeAllWorkspaces
-        ? []
-        : [`workspace_key IN (${workspaceKeys.map(() => "?").join(", ")})`]),
-    ];
-    const activeTaskArgs: Array<string | number> = includeAllWorkspaces ? [] : [...workspaceKeys];
-    if (params.provider) {
-      // Grouped and workspace lists are both ZCode Agent entries and must share the legacy-provider
-      // filter, or legacy third-party rows appear only in grouped view.
-      appendZCodeAgentIndexedProviderFilter(activeTaskWhere, activeTaskArgs, params.provider);
-    }
-    const activeTasks =
-      !includeAllWorkspaces && workspaceKeys.length === 0
-        ? []
-        : (this.getDatabase()
-            .prepare(
-              `SELECT
-                workspace_key,
-                workspace_path,
-                workspace_identity,
-                task_id,
-                title,
-                task_status,
-                provider,
-                mode,
-                model,
-                migration_source,
-                forked_from_task_id,
-                cron_automation_id,
-                created_at,
-                updated_at,
-                unread_at,
-                pinned,
-                archived,
-                deleted,
-                title_overridden,
-                searchable_text,
-                meta_json
-              FROM tasks
-              WHERE ${activeTaskWhere.join(" AND ")}`,
-            )
-            .all(...activeTaskArgs) as unknown as TaskIndexRow[]);
-    const workspaceScopes = includeAllWorkspaces
-      ? normalizeWorkspaceBootstrapScopes(
-          activeTasks.map((row) => ({
-            workspacePath: row.workspace_path,
-            workspaceIdentity: row.workspace_identity ?? undefined,
-          })),
-        )
-      : requestedWorkspaceScopes;
-    this.bootstrapWorkspaceGroupsForActiveTasks({
-      scopes: workspaceScopes,
-      activeTasks,
-    });
-    const bootstrapRows = this.getDatabase()
-      .prepare(
-        `SELECT workspace_key, group_id
-        FROM task_group_workspace_bootstraps
-        WHERE group_id IS NOT NULL`,
-      )
-      .all() as unknown as TaskGroupWorkspaceBootstrapRow[];
-    const bootstrapWorkspaceKeyByGroupId = new Map(
-      bootstrapRows
-        .filter((row) => row.group_id)
-        .map((row) => [row.group_id as string, row.workspace_key]),
-    );
-    const visibleWorkspaceKeys = new Set(
-      includeAllWorkspaces ? activeTasks.map((task) => task.workspace_key) : workspaceKeys,
-    );
-    const groupRows = this.getDatabase()
-      .prepare(
-        `SELECT
-          group_id,
-          title,
-          color,
-          created_at,
-          updated_at
-        FROM task_groups`,
-      )
-      .all() as unknown as TaskGroupRow[];
-    const groups = groupRows
-      .filter((row) => {
-        const bootstrapWorkspaceKey = bootstrapWorkspaceKeyByGroupId.get(row.group_id);
-        return !bootstrapWorkspaceKey || visibleWorkspaceKeys.has(bootstrapWorkspaceKey);
-      })
-      .map(rowToTaskGroup);
-    const members = this.getDatabase()
-      .prepare(
-        `SELECT
-          group_id,
-          workspace_key,
-          workspace_path,
-          workspace_identity,
-          task_id,
-          sort_order,
-          added_at,
-          created_at,
-          updated_at
-        FROM task_group_members`,
-      )
-      .all() as unknown as TaskGroupMemberRow[];
-    const orderRows = this.getDatabase()
-      .prepare(
-        `SELECT
-          node_type,
-          node_key,
-          sort_order,
-          created_at,
-          updated_at
-        FROM task_group_view_node_orders`,
-      )
-      .all() as unknown as TaskGroupViewNodeOrderRow[];
-    const orderByNodeKey = new Map(
-      orderRows.map((row) => [`${row.node_type}:${row.node_key}`, row]),
-    );
-    const memberByTaskKey = new Map(
-      members.map((member) => [`${member.workspace_key}\u0000${member.task_id}`, member]),
-    );
-    const membersByGroupId = new Map<string, TaskGroupMemberRow[]>();
-    for (const member of members) {
-      const groupMembers = membersByGroupId.get(member.group_id) ?? [];
-      groupMembers.push(member);
-      membersByGroupId.set(member.group_id, groupMembers);
-    }
-
-    const activeTaskByKey = new Map(
-      activeTasks.map((row) => [
-        `${row.workspace_key}\u0000${row.task_id}`,
-        rowToTaskListItem(row, null),
-      ]),
-    );
-    const groupedVisibleTaskKeys = new Set<string>();
-    const nodes: ZCodeGroupedTaskViewNode[] = groups.map((group) => {
-      const groupTasks = (membersByGroupId.get(group.id) ?? [])
-        .map((member) => activeTaskByKey.get(`${member.workspace_key}\u0000${member.task_id}`))
-        .filter((task): task is ZCodeTaskListItem => Boolean(task));
-      if (group.id === CRON_DEFAULT_GROUP_ID) {
-        // The cron group ignores manual order: newest-first, always.
-        groupTasks.sort(compareCronGroupTasks);
-      } else {
-        this.normalizeGroupMemberOrders(group.id, groupTasks, memberByTaskKey);
-        groupTasks.sort((left, right) => compareGroupTasks(left, right, memberByTaskKey));
-      }
-      for (const task of groupTasks) {
-        groupedVisibleTaskKeys.add(taskNodeKey(task));
-      }
-      const order = orderByNodeKey.get(`group:${group.id}`);
-      return {
-        type: "group",
-        group,
-        tasks: groupTasks,
-        ...(order ? { sortOrder: order.sort_order } : {}),
-      };
-    });
-
-    for (const task of activeTaskByKey.values()) {
-      const key = taskNodeKey(task);
-      if (memberByTaskKey.has(key) || groupedVisibleTaskKeys.has(key)) {
-        continue;
-      }
-      const order = orderByNodeKey.get(`task:${taskOrderNodeKey(task)}`);
-      nodes.push({
-        type: "task",
-        task,
-        ...(order ? { sortOrder: order.sort_order } : {}),
-      });
-    }
-
-    // On first query, adopt every visible top-level node into user ordering; afterwards sort_order rules.
-    this.normalizeGroupedTopNodeOrders(nodes, orderByNodeKey);
-    nodes.sort(compareGroupedNodes);
-    return { nodes };
-  }
-
-  /**
-   * Raw grouped-structure read (no tasks join, no bootstrap/normalize writes).
-   * Task content comes from sessions-index (client joins); this returns group/member/top-order only.
-   * Visibility matches queryGroupedTaskView: the bootstrap workspace group shows only in its workspace.
-   */
-  async queryGroupedTaskViewStructure(params: {
-    workspaceScopes: Array<{ workspacePath: string; workspaceIdentity?: string }>;
-  }): Promise<ZCodeGroupedTaskViewStructure> {
-    await this.ensureReady();
-    const visibleWorkspaceKeys = new Set(normalizeWorkspaceKeys(params.workspaceScopes));
-    const bootstrapRows = this.getDatabase()
-      .prepare(
-        `SELECT workspace_key, group_id
-        FROM task_group_workspace_bootstraps
-        WHERE group_id IS NOT NULL`,
-      )
-      .all() as unknown as TaskGroupWorkspaceBootstrapRow[];
-    const bootstrapWorkspaceKeyByGroupId = new Map(
-      bootstrapRows
-        .filter((row) => row.group_id)
-        .map((row) => [row.group_id as string, row.workspace_key]),
-    );
-    const groupRows = this.getDatabase()
-      .prepare(
-        `SELECT
-          group_id,
-          title,
-          color,
-          created_at,
-          updated_at
-        FROM task_groups`,
-      )
-      .all() as unknown as TaskGroupRow[];
-    const groups = groupRows
-      .filter((row) => {
-        const bootstrapWorkspaceKey = bootstrapWorkspaceKeyByGroupId.get(row.group_id);
-        return !bootstrapWorkspaceKey || visibleWorkspaceKeys.has(bootstrapWorkspaceKey);
-      })
-      .map(rowToTaskGroup);
-    const memberRows = this.getDatabase()
-      .prepare(
-        `SELECT
-          group_id,
-          workspace_key,
-          workspace_path,
-          workspace_identity,
-          task_id,
-          sort_order,
-          added_at,
-          created_at,
-          updated_at
-        FROM task_group_members`,
-      )
-      .all() as unknown as TaskGroupMemberRow[];
-    const members: ZCodeGroupedTaskViewStructureMember[] = memberRows.map((row) => ({
-      groupId: row.group_id,
-      workspaceKey: row.workspace_key,
-      workspacePath: row.workspace_path,
-      ...(row.workspace_identity ? { workspaceIdentity: row.workspace_identity } : {}),
-      taskId: row.task_id,
-      sortOrder: row.sort_order,
-      addedAt: row.added_at,
-    }));
-    const orderRows = this.getDatabase()
-      .prepare(
-        `SELECT
-          node_type,
-          node_key,
-          sort_order,
-          created_at,
-          updated_at
-        FROM task_group_view_node_orders`,
-      )
-      .all() as unknown as TaskGroupViewNodeOrderRow[];
-    const topLevelOrders: ZCodeGroupedTaskViewStructureTopOrder[] = [];
-    for (const row of orderRows) {
-      if (row.node_type === "group") {
-        topLevelOrders.push({
-          type: "group",
-          groupId: row.node_key,
-          sortOrder: row.sort_order,
-        });
-        continue;
-      }
-      // node_key = JSON.stringify([workspaceKey, taskId]); NUL separators truncate in sqlite TEXT.
+    return this.enqueueWrite(target, () => {
+      const db = this.getDatabase();
+      db.exec("BEGIN IMMEDIATE");
       try {
-        const parsed = JSON.parse(row.node_key) as unknown;
-        if (
-          Array.isArray(parsed) &&
-          typeof parsed[0] === "string" &&
-          typeof parsed[1] === "string"
-        ) {
-          topLevelOrders.push({
-            type: "task",
-            workspaceKey: parsed[0],
-            taskId: parsed[1],
-            sortOrder: row.sort_order,
-          });
+        const key = workspaceKey(target);
+        const receipt = db
+          .prepare("SELECT state FROM task_purge WHERE workspace_key=? AND task_id=?")
+          .get(key, target.taskId);
+        const row = this.getTaskRow(target);
+        if (!receipt && (!row || row.archived !== 1 || row.deleted === 1)) {
+          db.exec("COMMIT");
+          return false;
         }
-      } catch {
-        // Skip legacy dirty node_keys; clients re-order by createdAt in memory.
+        db.prepare("INSERT OR IGNORE INTO task_purge VALUES(?,?,'pending')").run(
+          key,
+          target.taskId,
+        );
+        db.exec("COMMIT");
+        return true;
+      } catch (error) {
+        if (db.isTransaction) db.exec("ROLLBACK");
+        throw error;
       }
-    }
-    return { groups, members, topLevelOrders };
+    });
   }
 
-  async applyGroupedTaskViewOrder(
-    params: ZCodeGroupedTaskViewOrderInput & { provider?: ZCodeProvider },
-  ): Promise<ZCodeGroupedTaskView> {
+  async releasePermanentDeletion(target: {
+    workspacePath: string;
+    workspaceIdentity?: string;
+    taskId: string;
+  }): Promise<void> {
     await this.ensureReady();
-    const workspaceKeys = new Set(normalizeWorkspaceKeys(params.workspaceScopes));
-    const now = Date.now();
-    const database = this.getDatabase();
+    this.getDatabase()
+      .prepare("DELETE FROM task_purge WHERE workspace_key=? AND task_id=? AND state='pending'")
+      .run(workspaceKey(target), target.taskId);
+  }
 
-    const groupIds = new Set(
-      (
-        database.prepare("SELECT group_id FROM task_groups").all() as Array<{
-          group_id: string;
-        }>
-      ).map((row) => row.group_id),
-    );
-    const validateTaskRef = (task: ZCodeGroupedTaskRef): string | null => {
-      const key = workspaceKey(task);
-      if (!workspaceKeys.has(key)) {
-        throw new Error("Grouped task order contains a task outside this scope");
-      }
-      const row = this.getTaskRow(task);
-      if (!row || row.deleted === 1 || row.archived === 1 || row.pinned === 1) {
-        throw new Error("Grouped task order contains an invisible task");
-      }
-      if (params.provider && row.provider !== params.provider) {
-        // Save replies once lacked provider bounds, letting legacy ordering resurface.
-        // Provider-bound views take current glm tasks only; skip legacy refs as invisible.
-        return null;
-      }
-      return key;
-    };
-
-    const topLevelTaskKeys = new Set<string>();
-    const groupedTaskKeys = new Set<string>();
-    const visibleTopLevelNodes: ZCodeGroupedTaskViewTopLevelNodeRef[] = [];
-    const visibleGroups: Array<{ groupId: string; taskRefs: ZCodeGroupedTaskRef[] }> = [];
-    for (const node of params.topLevelNodes) {
-      if (node.type === "group") {
-        if (!groupIds.has(node.groupId)) {
-          throw new Error("Grouped task order references a missing group");
-        }
-        visibleTopLevelNodes.push(node);
-        continue;
-      }
-      const workspaceKey = validateTaskRef(node.task);
-      if (!workspaceKey) {
-        continue;
-      }
-      const key = `${workspaceKey}\u0000${node.task.taskId}`;
-      topLevelTaskKeys.add(key);
-      visibleTopLevelNodes.push(node);
-    }
-    for (const group of params.groups) {
-      if (!groupIds.has(group.groupId)) {
-        throw new Error("Grouped task order references a missing group");
-      }
-      const visibleTaskRefs: ZCodeGroupedTaskRef[] = [];
-      for (const taskRef of group.taskRefs) {
-        const workspaceKey = validateTaskRef(taskRef);
-        if (!workspaceKey) {
-          continue;
-        }
-        const key = `${workspaceKey}\u0000${taskRef.taskId}`;
-        if (groupedTaskKeys.has(key)) {
-          throw new Error("Grouped task order cannot place one task in multiple groups");
-        }
-        groupedTaskKeys.add(key);
-        visibleTaskRefs.push(taskRef);
-      }
-      visibleGroups.push({ groupId: group.groupId, taskRefs: visibleTaskRefs });
-    }
-
-    const scopedTaskOrderKeys =
-      workspaceKeys.size === 0
-        ? []
-        : (
-            database
-              .prepare(
-                `SELECT workspace_key, task_id
-              FROM tasks
-              WHERE workspace_key IN (${[...workspaceKeys].map(() => "?").join(", ")})`,
-              )
-              .all(...workspaceKeys) as Array<{
-              workspace_key: string;
-              task_id: string;
-            }>
-          ).map((row) => `${row.workspace_key}\u0000${row.task_id}`);
-
-    database.exec("BEGIN IMMEDIATE");
+  async completePermanentDeletion(
+    target: { workspacePath: string; workspaceIdentity?: string; taskId: string },
+    sessionIds: string[],
+  ): Promise<void> {
+    await this.ensureReady();
+    const db = this.getDatabase();
+    db.exec("BEGIN IMMEDIATE");
     try {
-      const markWorkspaceBootstrapDisabled = database.prepare(
-        `INSERT INTO task_group_workspace_bootstraps (
-          workspace_key,
-          group_id,
-          created_at,
-          updated_at
-        ) VALUES (?, NULL, ?, ?)
-        ON CONFLICT(workspace_key) DO UPDATE SET
-          updated_at = excluded.updated_at`,
-      );
-      // After an explicit grouped-order save, queries skip workspace auto-init.
-      // Record the global marker so new workspaces never re-trigger migration init.
-      markWorkspaceBootstrapDisabled.run(GROUPED_WORKSPACE_BOOTSTRAP_ONCE_KEY, now, now);
-      const deleteMembership = database.prepare(
-        `DELETE FROM task_group_members
-        WHERE workspace_key = ? AND task_id = ?`,
-      );
-      const upsertMembership = database.prepare(
-        `INSERT INTO task_group_members (
-          group_id,
-          workspace_key,
-          workspace_path,
-          workspace_identity,
-          task_id,
-          sort_order,
-          added_at,
-          created_at,
-          updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(workspace_key, task_id) DO UPDATE SET
-          group_id = excluded.group_id,
-          workspace_path = excluded.workspace_path,
-          workspace_identity = excluded.workspace_identity,
-          sort_order = excluded.sort_order,
-          updated_at = excluded.updated_at`,
-      );
-      for (const key of topLevelTaskKeys) {
-        const [targetWorkspaceKey, taskId] = key.split("\u0000");
-        if (!targetWorkspaceKey || !taskId) {
-          throw new Error("Grouped task order has an invalid top-level task key");
-        }
-        deleteMembership.run(targetWorkspaceKey, taskId);
+      for (const id of sessionIds) {
+        const key = workspaceKey(target);
+        // 只保留身份屏障；标题、正文搜索缓存与组织记录必须随会话物理移除。
+        db.prepare(
+          "INSERT INTO task_purge VALUES(?,?,'deleted') ON CONFLICT(workspace_key,task_id) DO UPDATE SET state='deleted'",
+        ).run(key, id);
+        for (const table of ["tasks", "task_group_members", "task_group_admissions"])
+          db.prepare(`DELETE FROM ${table} WHERE workspace_key=? AND task_id=?`).run(key, id);
       }
-      for (const group of visibleGroups) {
-        group.taskRefs.forEach((taskRef, index) => {
-          const targetWorkspaceKey = workspaceKey(taskRef);
-          upsertMembership.run(
-            group.groupId,
-            targetWorkspaceKey,
-            taskRef.workspacePath,
-            taskRef.workspaceIdentity ?? null,
-            taskRef.taskId,
-            (index + 1) * GROUPED_TASK_ORDER_STEP,
-            now,
-            now,
-            now,
-          );
-        });
-      }
-
-      // Commit final ordering once; partial writes from menu/draft/ungroup changes otherwise linger.
-      database.prepare("DELETE FROM task_group_view_node_orders WHERE node_type = 'group'").run();
-      const deleteTaskOrder = database.prepare(
-        `DELETE FROM task_group_view_node_orders
-        WHERE node_type = 'task' AND (node_key = ? OR node_key = ?)`,
-      );
-      // Prune ordering within this workspace scope only, or remote/unexpanded positions vanish.
-      for (const nodeKey of scopedTaskOrderKeys) {
-        const [targetWorkspaceKey, taskId] = nodeKey.split("\u0000");
-        if (!targetWorkspaceKey || !taskId) {
-          continue;
-        }
-        deleteTaskOrder.run(JSON.stringify([targetWorkspaceKey, taskId]), targetWorkspaceKey);
-      }
-      const insertOrder = database.prepare(
-        `INSERT INTO task_group_view_node_orders (
-          node_type,
-          node_key,
-          sort_order,
-          created_at,
-          updated_at
-        ) VALUES (?, ?, ?, ?, ?)`,
-      );
-      visibleTopLevelNodes.forEach((node, index) => {
-        const nodeType = node.type;
-        const nodeKey = node.type === "group" ? node.groupId : taskOrderNodeKey(node.task);
-        insertOrder.run(nodeType, nodeKey, (index + 1) * GROUPED_TASK_ORDER_STEP, now, now);
-      });
-      database.exec("COMMIT");
+      db.exec("COMMIT");
     } catch (error) {
-      database.exec("ROLLBACK");
+      if (db.isTransaction) db.exec("ROLLBACK");
       throw error;
     }
-
-    return this.queryGroupedTaskView({
-      workspaceScopes: params.workspaceScopes,
-      provider: params.provider,
-    });
   }
 
   async getTaskMeta(params: {

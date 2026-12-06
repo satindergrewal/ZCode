@@ -1,7 +1,7 @@
 {
   "$schema": "https://json.schemastore.org/package.json",
   "name": "@zcode/browser-use-plugin",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "private": true,
   "description": "Browser Use skill and client runtime shipped as a built-in ZCode plugin; the node_repl MCP server is provided by @zcode/node-repl-host.",
   "license": "MIT",

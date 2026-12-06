@@ -1,4 +1,4 @@
-/* eslint-disable max-lines -- The MCP store centralizes config loading, persistence, status refresh, and runtime state merging; splitting it would add cross-state sync complexity. */
+/* eslint-disable max-lines -- MCP store 集中维护配置加载、持久化、状态刷新与运行时状态合并，拆分会增加跨状态同步复杂度。 */
 /**
  * MCP (Model Context Protocol) UI State Store
  */
@@ -44,14 +44,9 @@ import { isRemoteWorkspaceDisconnectedError } from "@/lib/remoteWorkspaceService
 import { mergeMcpServerStatusSnapshots } from "@/store/mcpStoreStatusList.js";
 
 let mcpPlatformService: McpPlatformService | null = null;
-let mcpDirectoryService: McpDirectoryService | null = null;
 
 export function setMcpStorePlatform(platform: McpPlatformService | null): void {
   mcpPlatformService = platform;
-}
-
-export function setMcpStoreDirectoryService(service: McpDirectoryService | null): void {
-  mcpDirectoryService = service;
 }
 
 interface UpdateServerStatusOptions {
@@ -65,19 +60,24 @@ interface McpStoreState {
   statusSnapshots: Record<string, ZCodeMcpServerStatusSnapshot>;
   currentProjectPath: string;
   currentWorkspaceIdentity?: string;
+  currentAuthorityKey?: string;
+  /**
+   * 当前目标的目录服务，与 currentProjectPath / currentWorkspaceIdentity / currentAuthorityKey
+   * 是同一组绑定，只由 setCurrentProjectPath / ensureLoadedForWorkspace 一起写入。
+   */
+  currentDirectoryService: McpDirectoryService | null;
   enabledStates: Record<string, boolean>;
   deletedPreloadMcpServers: Set<string>;
   isConfigLoaded: boolean;
   currentSessionId: string | null;
   loadConfig: () => void;
-  loadMcpFromUserDirectory: (
-    directoryService?: McpDirectoryService | null,
-    workspaceIdentity?: string,
-  ) => Promise<boolean>;
+  /** 重新读取当前绑定目标的 MCP 配置；要换目标请用 ensureLoadedForWorkspace。 */
+  loadMcpFromUserDirectory: () => Promise<boolean>;
   ensureLoadedForWorkspace: (
     workspacePath?: string,
     directoryService?: McpDirectoryService | null,
     workspaceIdentity?: string,
+    authorityKey?: string,
   ) => Promise<boolean>;
   saveConfig: () => void;
   addMcpServer: (name: string, config: McpServerConfig) => void;
@@ -134,6 +134,7 @@ interface McpStoreState {
     path: string,
     workspaceIdentity?: string,
     directoryService?: McpDirectoryService | null,
+    authorityKey?: string,
   ) => void;
   getEnabledMcpServersForZCode: (provider: string) => ZCodeAgentMcpServer[];
   checkAllServerStatus: (
@@ -158,17 +159,30 @@ export const useMcpStore = create<McpStoreState>((set, get) => {
     statusListEpochs.status += 1;
   }
 
-  function resolveMcpDirectoryService(
-    directoryService?: McpDirectoryService | null,
-    workspaceIdentity?: string | null,
-  ): McpDirectoryService | null {
-    const effectiveWorkspaceIdentity = workspaceIdentity ?? get().currentWorkspaceIdentity;
-    if (!effectiveWorkspaceIdentity?.trim()) {
-      // Local workspaces still go through the desktop platform path so legacy common MCP
-      // migrates to user-level ZCode Agent MCP; the directory service only routes remote overrides.
+  function currentTargetKey(): string {
+    const { currentAuthorityKey, currentWorkspaceIdentity, currentProjectPath } = get();
+    return `${currentAuthorityKey?.trim() || "workspace"}\0${currentWorkspaceIdentity?.trim() || currentProjectPath}`;
+  }
+
+  /**
+   * 读写通道只看当前绑定的目标。
+   *
+   * Bug 原因：远端「用户」目标只有 home 路径与 authority、没有 workspace identity。旧逻辑无 identity
+   * 就丢弃传入的服务走本机 platform；写入又用当前 tab 设置的全局目录服务。结果是在本机 tab 选
+   * 「B · 用户」读写本机，在远端 A tab 选「B · 用户」读 B 写 A、选「本机 · 用户」写 A。
+   * 修法：服务与路径 / identity / authority 作为一组绑定，读写都只用这一组。本机目标（无 identity、
+   * 无 authority：本机项目、本机「用户」）走 desktop platform，保留旧 common MCP 迁移；
+   * 远端目标没有绑定服务时 fail-closed，不回退本机。
+   */
+  function resolveTargetDirectoryService(): McpDirectoryService | null {
+    const { currentAuthorityKey, currentDirectoryService, currentWorkspaceIdentity } = get();
+    if (!currentWorkspaceIdentity && !currentAuthorityKey) {
       return null;
     }
-    return directoryService ?? mcpDirectoryService;
+    if (!currentDirectoryService) {
+      throw new Error("MCP directory service is not bound to the remote target");
+    }
+    return currentDirectoryService;
   }
 
   function commitState(partial: {
@@ -212,7 +226,7 @@ export const useMcpStore = create<McpStoreState>((set, get) => {
         config,
       };
     } else {
-      // Add a new server record.
+      // 添加新的服务器记录
       const scope: McpScope = projectPath ? "workspace" : "user";
       nativeServers.push({
         source,
@@ -240,13 +254,15 @@ export const useMcpStore = create<McpStoreState>((set, get) => {
       return;
     }
 
-    await persistCliMcpToUserDirectory(
-      mcpPlatformService,
-      payload,
-      resolveMcpDirectoryService(),
-    ).catch((error) => {
+    try {
+      await persistCliMcpToUserDirectory(
+        mcpPlatformService,
+        payload,
+        resolveTargetDirectoryService(),
+      );
+    } catch (error) {
       logger.warn(`[mcpStore] persist ${source} MCP failed`, String(error));
-    });
+    }
   }
 
   return {
@@ -256,6 +272,8 @@ export const useMcpStore = create<McpStoreState>((set, get) => {
     statusSnapshots: {},
     currentProjectPath: "",
     currentWorkspaceIdentity: undefined,
+    currentAuthorityKey: undefined,
+    currentDirectoryService: null,
     enabledStates: {},
     deletedPreloadMcpServers: new Set(),
     isConfigLoaded: false,
@@ -263,8 +281,8 @@ export const useMcpStore = create<McpStoreState>((set, get) => {
 
     loadConfig: () => {
       const config = loadPersistedConfig();
-      // MCP enable state has moved to ~/.zcode/cli/config.json; do not read legacy
-      // localStorage or stale local toggles would override the new ZCode Agent config source.
+      // MCP 启停状态已经迁移到 ~/.zcode/cli/config.json，不能再读取旧 localStorage，
+      // 否则旧的本地开关会覆盖新的 ZCode Agent 配置来源。
       const enabledStates: Record<string, boolean> = {};
       const deletedPreload = new Set<string>(safeReadJson<string[]>(MCP_DELETED_PRELOAD_KEY, []));
       const servers = buildServerList(config, [], enabledStates, deletedPreload, []);
@@ -279,14 +297,12 @@ export const useMcpStore = create<McpStoreState>((set, get) => {
       });
     },
 
-    loadMcpFromUserDirectory: async (directoryService, workspaceIdentity) => {
+    loadMcpFromUserDirectory: async () => {
       if (typeof window === "undefined") {
         return false;
       }
 
-      const requestWorkspacePath = get().currentProjectPath || undefined;
-      const requestWorkspaceIdentity = workspaceIdentity ?? get().currentWorkspaceIdentity;
-      const requestWorkspaceKey = requestWorkspaceIdentity?.trim() || requestWorkspacePath || "";
+      const requestWorkspaceKey = currentTargetKey();
       if (loadMcpPromise && loadMcpWorkspaceKey === requestWorkspaceKey) {
         return await loadMcpPromise;
       }
@@ -294,29 +310,24 @@ export const useMcpStore = create<McpStoreState>((set, get) => {
         await loadMcpPromise;
       }
 
-      const latestWorkspacePath = get().currentProjectPath || undefined;
-      const latestWorkspaceIdentity = get().currentWorkspaceIdentity;
-      const latestWorkspaceKey = latestWorkspaceIdentity?.trim() || latestWorkspacePath || "";
-      if (latestWorkspaceKey !== requestWorkspaceKey) {
-        // While this call awaited the previous load, the workspace switched from B to C;
-        // B's remote directoryService must not read C — leave that to C's own ensure/load call.
+      if (currentTargetKey() !== requestWorkspaceKey) {
+        // 该调用等待上一轮 load 时已从 B 切到 C；交给 C 自己发起的 ensure/load 调用处理。
         return false;
       }
-      // The workspace may switch again while the previous load is awaited; re-resolve the
-      // directory service from the latest identity, never reuse B's remote service for C.
-      const activeDirectoryService = resolveMcpDirectoryService(
-        directoryService,
-        latestWorkspaceIdentity,
-      );
-      if (loadMcpPromise && loadMcpWorkspaceKey === latestWorkspaceKey) {
+      if (loadMcpPromise && loadMcpWorkspaceKey === requestWorkspaceKey) {
         return await loadMcpPromise;
       }
 
-      loadMcpWorkspaceKey = latestWorkspaceKey;
+      const { currentProjectPath, currentWorkspaceIdentity } = get();
+      const latestWorkspacePath = currentProjectPath || undefined;
+      loadMcpWorkspaceKey = requestWorkspaceKey;
       loadMcpPromise = (async () => {
         try {
+          // 等待上一目标 load 期间可能再次切换；目录服务取等待后的最新绑定，
+          // 与 requestWorkspaceKey 属于同一组目标，不能拿 B 的服务读取 C 的路径。
+          const activeDirectoryService = resolveTargetDirectoryService();
           logger.info(
-            `[mcpStore] loadMcpFromUserDirectory workspace=${latestWorkspacePath ?? "<none>"} identity=${latestWorkspaceIdentity ?? "<none>"}`,
+            `[mcpStore] loadMcpFromUserDirectory workspace=${latestWorkspacePath ?? "<none>"} identity=${currentWorkspaceIdentity ?? "<none>"}`,
           );
           let servers = await fetchNativeMcpServers(
             mcpPlatformService,
@@ -330,22 +341,18 @@ export const useMcpStore = create<McpStoreState>((set, get) => {
               latestWorkspacePath,
             );
           }
-          const currentState = get();
-          const currentWorkspaceKey =
-            currentState.currentWorkspaceIdentity?.trim() || currentState.currentProjectPath;
-          if (currentWorkspaceKey !== latestWorkspaceKey) {
-            // Workspace A's async directory read may resolve after the switch to B;
-            // its env/header/OAuth secrets must not land in the shared store for B's agent.
+          if (currentTargetKey() !== requestWorkspaceKey) {
+            // workspace A 的异步目录读取可能晚于切换到 B 才返回；
+            // 旧结果包含 env/header/OAuth secret，不能写回共享 store 后被 B 的 Agent 消费。
             return false;
           }
           set(commitState({ nativeServers: servers }));
           return true;
         } catch (e) {
-          // A read failure is not "empty config"; callers must keep the workspace not-ready,
-          // or an explicit empty mcpServers replace disconnects still-running MCP servers.
-          // Pre-attachment remote sessions only expose the disconnect proxy: that is init
-          // timing, not a config-read failure. Filter only this exact code so real
-          // directory/RPC failures are not swallowed.
+          // 读取失败不是“配置为空”；调用方必须保持 workspace not-ready，
+          // 否则会显式下发空 mcpServers 并触发 replace，断开仍在运行的 MCP。
+          // remote session attachment 绑定前只能拿到断连代理；这是初始化时序，不是
+          // MCP 配置读取失败。只过滤该精确错误码，避免吞掉真实的目录或 RPC 故障。
           if (!isRemoteWorkspaceDisconnectedError(e)) {
             logger.warn("[mcpStore] loadMcpFromUserDirectory failed", String(e));
           }
@@ -359,25 +366,36 @@ export const useMcpStore = create<McpStoreState>((set, get) => {
       return await loadMcpPromise;
     },
 
-    ensureLoadedForWorkspace: async (workspacePath, directoryService, workspaceIdentity) => {
+    ensureLoadedForWorkspace: async (
+      workspacePath,
+      directoryService,
+      workspaceIdentity,
+      authorityKey,
+    ) => {
       if (!get().isConfigLoaded) {
         get().loadConfig();
       }
 
       const normalizedWorkspacePath = workspacePath ?? "";
       const normalizedWorkspaceIdentity = workspaceIdentity?.trim() || undefined;
+      const normalizedAuthorityKey = authorityKey?.trim() || undefined;
       if (
         normalizedWorkspacePath !== get().currentProjectPath ||
-        normalizedWorkspaceIdentity !== get().currentWorkspaceIdentity
+        normalizedWorkspaceIdentity !== get().currentWorkspaceIdentity ||
+        normalizedAuthorityKey !== get().currentAuthorityKey
       ) {
         get().setCurrentProjectPath(
           normalizedWorkspacePath,
           normalizedWorkspaceIdentity,
           directoryService,
+          normalizedAuthorityKey,
         );
+      } else if ((directoryService ?? null) !== get().currentDirectoryService) {
+        // 同一目标换了服务对象（例如 attachment 换代）：只换绑服务，不清空列表。
+        set({ currentDirectoryService: directoryService ?? null });
       }
 
-      return await get().loadMcpFromUserDirectory(directoryService, normalizedWorkspaceIdentity);
+      return await get().loadMcpFromUserDirectory();
     },
 
     saveConfig: () => {
@@ -391,8 +409,8 @@ export const useMcpStore = create<McpStoreState>((set, get) => {
     addScopedMcpServer: async (source, name, config, projectPath) => {
       invalidateStatusListRequests();
       const targetSource: CliMcpSource = source === "mcp" ? "zcodeagentmcp" : source;
-      // Saving from settings immediately triggers an agent-side mcp/list reconnect.
-      // Persist to disk before updating the local store so the agent never shows a stale timeout.
+      // 设置页保存后会马上触发 agent 侧 mcp/list 重连。
+      // 先等配置落盘，再更新本地 store，避免 agent 读到旧 timeoutMs 后展示旧健康状态。
       await persistScopedChange(targetSource, {
         action: "upsert",
         source: targetSource,
@@ -405,7 +423,7 @@ export const useMcpStore = create<McpStoreState>((set, get) => {
     updateScopedMcpServer: async (source, name, config, projectPath) => {
       invalidateStatusListRequests();
       const targetSource: CliMcpSource = source === "mcp" ? "zcodeagentmcp" : source;
-      // Same fix as add: local state changes drive the health refresh, so they must follow the disk write.
+      // 修复原因同新增：本地状态变化会驱动健康状态刷新，必须在磁盘配置更新后发生。
       await persistScopedChange(targetSource, {
         action: "upsert",
         source: targetSource,
@@ -472,22 +490,24 @@ export const useMcpStore = create<McpStoreState>((set, get) => {
       invalidateStatusListRequests();
       const targetServer = get().servers.find((server) => server.id === id);
       if (targetServer && targetServer.source !== "mcp") {
-        // Toggle changes make the agent read disk config via mcp/list for a real connection.
-        // Persist the enabled state before updating the local list, or the agent reads a stale toggle.
-        await persistCliMcpToUserDirectory(
-          mcpPlatformService,
-          {
-            action: "set-enabled",
-            source: targetServer.source,
-            name: targetServer.name,
-            enabled,
-            projectPath: targetServer.projectPath,
-            location: targetServer.location,
-          },
-          resolveMcpDirectoryService(),
-        ).catch((error) => {
+        // 开关变化会触发 agent 侧 mcp/list 读取磁盘配置做真实连接。
+        // 必须先等 enable 状态落盘，再更新本地列表驱动刷新，否则 agent 会读到旧开关。
+        try {
+          await persistCliMcpToUserDirectory(
+            mcpPlatformService,
+            {
+              action: "set-enabled",
+              source: targetServer.source,
+              name: targetServer.name,
+              enabled,
+              projectPath: targetServer.projectPath,
+              location: targetServer.location,
+            },
+            resolveTargetDirectoryService(),
+          );
+        } catch (error) {
           logger.warn("[mcpStore] persist MCP enabled override failed", String(error));
-        });
+        }
       }
 
       set((state) => {
@@ -526,12 +546,12 @@ export const useMcpStore = create<McpStoreState>((set, get) => {
       statusListEpochs[mode] += 1;
       const requestEpoch = statusListEpochs[mode];
       if (mode === "status") {
-        // The 1s OAuth status-only poll reads the runtime snapshot only; do not repeatedly
-        // clear authorization/toolCount or project other MCPs being edited as connecting.
+        // OAuth 1s status-only 轮询只读取 runtime snapshot；不能反复清空
+        // authorization/toolCount 或把用户同时编辑的其他 MCP 投影成 connecting。
         return requestEpoch;
       }
-      // Agent-side mcp/list waits for every MCP connection before returning; while a plugin
-      // MCP sits inside its 30s timeout the list stays unknown after a timeoutMs edit.
+      // agent 侧 mcp/list 会等待所有 MCP 连接完成才返回；如果插件 MCP 还在 30s 超时中，
+      // 修改 timeoutMs 后本地列表会长时间停在 unknown，看起来像没有立即重新检查。
       set((state) => ({
         servers: state.servers.map((server) => {
           const enabled = state.enabledStates[server.id] ?? server.enabled;
@@ -558,8 +578,8 @@ export const useMcpStore = create<McpStoreState>((set, get) => {
 
     markServerStatusListRefreshFailed: (error, requestEpoch, mode = "connect") => {
       if (requestEpoch !== statusListEpochs[mode] || mode === "status") {
-        // The OAuth poll is a read-only best-effort status request; a transient failure must
-        // not clear existing authorization snapshots or flag in-flight MCPs as errors.
+        // OAuth 轮询是只读的 best-effort status 请求；临时失败不能清空已有
+        // authorization snapshot，也不能把同一列表中仍在连接的 MCP 批量标红。
         return;
       }
       set((state) => ({
@@ -592,8 +612,8 @@ export const useMcpStore = create<McpStoreState>((set, get) => {
         return {
           statusSnapshots: nextStatusSnapshots,
           servers: mergeMcpServerStatusSnapshots(state.servers, nextStatusSnapshots, {
-            // Bugfix: an OAuth status-only response may contain only a pending subset.
-            // Missing entries must not be treated as a full mcp/list or live MCPs get misflagged.
+            // Bugfix：OAuth 轮询的 status-only 响应可能只包含 pending 子集。
+            // 缺失项不能按全量 mcp/list 处理，否则会把其他 MCP 误标为 agent 未返回。
             markMissingConnectingAsError: mode !== "status",
           }),
         };
@@ -602,12 +622,13 @@ export const useMcpStore = create<McpStoreState>((set, get) => {
 
     getServer: (id) => get().servers.find((s) => s.id === id),
 
-    setCurrentProjectPath: (path, workspaceIdentity, directoryService) => {
+    setCurrentProjectPath: (path, workspaceIdentity, directoryService, authorityKey) => {
       invalidateStatusListRequests();
       const {
         config,
         currentProjectPath,
         currentWorkspaceIdentity,
+        currentAuthorityKey,
         deletedPreloadMcpServers,
         enabledStates,
         isConfigLoaded,
@@ -615,12 +636,17 @@ export const useMcpStore = create<McpStoreState>((set, get) => {
         servers,
       } = get();
       const normalizedWorkspaceIdentity = workspaceIdentity?.trim() || undefined;
+      const normalizedAuthorityKey = authorityKey?.trim() || undefined;
       const workspaceChanged =
-        path !== currentProjectPath || normalizedWorkspaceIdentity !== currentWorkspaceIdentity;
+        path !== currentProjectPath ||
+        normalizedWorkspaceIdentity !== currentWorkspaceIdentity ||
+        normalizedAuthorityKey !== currentAuthorityKey;
       const nextNativeServers = workspaceChanged ? [] : nativeServers;
       set({
         currentProjectPath: path,
         currentWorkspaceIdentity: normalizedWorkspaceIdentity,
+        currentAuthorityKey: normalizedAuthorityKey,
+        currentDirectoryService: directoryService ?? null,
         nativeServers: nextNativeServers,
         statusSnapshots: {},
         servers: buildServerList(
@@ -632,9 +658,9 @@ export const useMcpStore = create<McpStoreState>((set, get) => {
         ),
       });
       if (isConfigLoaded && workspaceChanged) {
-        // After switching workspaces the config load is async; clear A's user-level MCP
-        // while waiting, never stage its env/header/OAuth secrets as B's sendable config.
-        void get().loadMcpFromUserDirectory(directoryService, normalizedWorkspaceIdentity);
+        // 切换到远程 workspace 后配置加载是异步的；等待期间必须先清空 A 的
+        // user-level MCP，不能把其 env/header/OAuth clientSecret 暂存为 B 的可发送配置。
+        void get().loadMcpFromUserDirectory();
       }
     },
 
@@ -656,7 +682,11 @@ export const useMcpStore = create<McpStoreState>((set, get) => {
 
       const result: ZCodeAgentMcpServer[] = [];
       for (const server of candidates.values()) {
-        const zcodeAgentServer = convertToZCodeAgentMcpServer(server.name, server.config);
+        const zcodeAgentServer = convertToZCodeAgentMcpServer(
+          server.name,
+          server.config,
+          server.scope === "workspace" ? "workspace" : "user",
+        );
         if (zcodeAgentServer) result.push(zcodeAgentServer);
       }
       return result;

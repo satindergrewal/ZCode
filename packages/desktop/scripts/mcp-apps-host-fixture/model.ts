@@ -1,12 +1,22 @@
 import { createServer } from "node:http";
-import { copyFile, writeFile } from "node:fs/promises";
+import { copyFile, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { Events } from "./agent.js";
 // The deterministic local model replays preset tool calls only; authorize/claim/execute/cancel
 // still run through the real agent.
 export async function startModel(root: string, cli: string) {
+  const readiness = JSON.parse(await readFile(join(root, "session-ready-provider.json"), "utf8"))
+    .fixtures[0];
   const requests = new Events<any>();
-  const plans: { key: string; delayed: boolean; status?: number; finishReason?: string }[] = [];
+  const plans: {
+    key: string;
+    delayed: boolean;
+    holdStream?: boolean;
+    toolName?: string;
+    arguments?: Record<string, unknown>;
+    status?: number;
+    finishReason?: string;
+  }[] = [];
   const aborted = new Events<string>();
   const releases = new Map<string, () => void>();
   const server = createServer(async (req, res) => {
@@ -14,7 +24,9 @@ export async function startModel(root: string, cli: string) {
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString());
     const plan = plans.shift();
-    const tool = body.tools?.find((t: any) => t.function?.name.endsWith("__page_edit"));
+    const tool = body.tools?.find((t: any) =>
+      t.function?.name.endsWith(`__${plan?.toolName ?? "page_edit"}`),
+    );
     if (!body.stream) {
       const reply = () => {
         releases.delete(plan?.key ?? "");
@@ -60,6 +72,13 @@ export async function startModel(root: string, cli: string) {
       return;
     }
     requests.emit({ body, plan, tool, url: req.url });
+    if (plan?.holdStream) {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write(": fixture running\n\n");
+      releases.set(plan.key, () => res.end("data: [DONE]\n\n"));
+      res.on("close", () => releases.delete(plan.key));
+      return;
+    }
     const delta =
       plan && tool
         ? {
@@ -69,11 +88,21 @@ export async function startModel(root: string, cli: string) {
                 index: 0,
                 id: `call_${plan.key}`,
                 type: "function",
-                function: { name: tool.function.name, arguments: JSON.stringify(plan) },
+                function: {
+                  name: tool.function.name,
+                  arguments: JSON.stringify(plan.arguments ?? plan),
+                },
               },
             ],
           }
-        : { role: "assistant", content: "fixture complete" };
+        : {
+            role: "assistant",
+            content: readiness.match.bodyIncludes.every((marker: string) =>
+              JSON.stringify(body).includes(marker),
+            )
+              ? readiness.response.text.text
+              : "fixture complete",
+          };
     const base = {
       id: "fixture-completion",
       object: "chat.completion.chunk",

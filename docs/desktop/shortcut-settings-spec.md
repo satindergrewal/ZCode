@@ -103,6 +103,7 @@ key       := [a-z] | [0-9] | "[" | "]" | "=" | "-" | "," | "." | "/" | "\\"
 | zoomIn               | menu   | `CmdOrCtrl+=`（菜单保留 Plus 可见项 + `=` 隐藏项的双条目模式） |
 | zoomOut              | menu   | `CmdOrCtrl+-`                                                  |
 | resetZoom            | menu   | `CmdOrCtrl+0`                                                  |
+| toggleVoiceInput     | window | `CmdOrCtrl+Shift+D`（仅桌面，见 §12.7）                        |
 
 - `window` 通道：renderer 内 `useAppKeyboard` 分发，三端一致生效。
 - `menu` 通道：桌面应用菜单 accelerator（main 进程）；menu 通道命令在 Web/手机端设置页置灰并标注「仅桌面端生效」，window 通道命令三端全部可配置。
@@ -114,7 +115,11 @@ key       := [a-z] | [0-9] | "[" | "]" | "=" | "-" | "," | "." | "/" | "\\"
 - `AppSettings.shortcutBindings?: Record<string, string[]>`——**只存用户覆盖**；未覆盖的命令不落盘，读取时与命令表默认合并。覆盖语义：整组替换（openCommandCenter 被覆盖时两条默认绑定同时失效，换成用户录的那组）。
 - schema 三处同步：`protocol.ts` 的 `AppSettings` interface、`validationAppSettings.ts` 的 `appSettingsObjectSchema`（`z.record(z.string(), z.array(z.string())).optional()`）与 `appSettingsPatchSchema`（同形 optional）。zod 默认剥除未知字段，漏改 patch schema 会导致更新静默丢失。
 - schema 只校验形状；语义校验（命令 ID 是否存在、binding 是否合法）在生效表 resolve 阶段做容错：未知命令 ID 或非法 binding 条目忽略并打 warn 日志，其余条目正常生效——保证手改 setting.json 写入非法条目不会让快捷键整体失效。
-- **发版状态与新增命令默认键的兼容约束**：快捷键自定义功能尚未发版，当前无存量用户配置，新增命令直接给默认键即可（如 openSettings 的 `CmdOrCtrl+,`）。**首发之后**再新增命令时，若默认键可能与用户已保存的显式绑定（同作用域、物理等价，如 win 的 `Ctrl+,` ≡ `CmdOrCtrl+,`）冲突，必须做「新默认键让位显式覆盖」的升级兼容，保证用户已有绑定不被静默抢占且设置页展示与实际执行一致。
+- **默认键让位显式覆盖（已发版，存量用户配置存在）**：新增命令的默认键可能已被用户显式绑给别的命令。规则在生效表 resolve 中实现，不写盘、不迁移、不提示：
+  - 命令没有覆盖时取默认键，但去掉与「同作用域其他命令的显式覆盖」物理等价（canonical 键相等，如 win 的 `Ctrl+,` ≡ `CmdOrCtrl+,`）的默认键。全部默认键被去掉时，该命令在设置页显示「未分配」，tooltip 不显示键位，按键只触发用户绑定的命令。
+  - 只作用于 window 通道命令的默认键。menu 通道的默认键由 main 侧 `resolveMenuAccelerator` 单独解析，不做让位，两侧保持一致。
+  - 结果由 `shortcutBindings` 纯推导：用户之后清掉或改掉那条覆盖，默认键自动回到原命令。
+  - 冲突检测、抢绑、恢复默认的预检都读同一张生效表，不需要额外处理。录制态 `Backspace` 恢复默认时，默认键被占用会按 SG-03 提示占用者且不落盘。
 
 ## 6. 生效链路（时序）
 
@@ -178,7 +183,7 @@ useSettings.update({ shortcutBindings: {...} })
 
 - 沿用已注册的 shortcuts 分区（settingsPageConfig / settingsNavigation / SettingsPage 挂载已完成），重写 `ShortcutSettingsSection`：
   - **单行多绑定**：一个命令一行——左列命令名跨全部绑定垂直居中，键位列纵向列出每条绑定，操作列为「清空全部」垃圾桶。命令无绑定时显示「未分配」键帽（点击即录第一条）。
-  - **逐键键帽（shadcn Kbd 同款）**：绑定串经 `formatShortcutBindingLabelParts` 拆成逐键 token（macOS `["⇧","⌘","P"]`、Win/Linux `["Ctrl","Shift","P"]`，与展示 label 同一 token 序列），每个 token 独立渲染 `Kbd` 组件（`components/ui/kbd.tsx`：固定 `h-5 min-w-5` + flex 居中 + `font-sans`，符号键与字母键尺寸一致，避免 mono 字体符号回落造成的宽度参差），一次组合用 `KbdGroup`（gap-1）横排。自定义覆盖的命令键帽用品牌色。
+  - **逐键键帽**：绑定串经 `formatShortcutBindingLabelParts` 拆成逐键 token（macOS `["⇧","⌘","P"]`、Win/Linux `["Ctrl","Shift","P"]`，与展示 label 同一 token 序列），每个 token 独立渲染 `Kbd` 组件（`components/ui/kbd.tsx`：复用 `ControlShortcutBadge` 的 `h-4`、`rounded-md`、`bg-tooltip-tag` / `text-tooltip-tag-foreground` 与平台字体，增加 `min-w-4` 并居中，符号键与字母键尺寸一致），一次组合用 `KbdGroup`（gap-1）横排。自定义覆盖的命令键帽用品牌色。
   - 行内操作（当前阶段仅替换，暂不支持新增/删除绑定）：点击某条键帽或铅笔 = **替换该条**（录制态内嵌在该条目位置，成功后按生效列表下标整组写回 `buildShortcutOverridesWithBindingAt`；未分配命令录第一条走 `buildShortcutOverridesAfterAppend`）；垃圾桶 = **清空全部绑定**（覆盖写显式 `[]` = 未分配，不回退默认）。录制态 `Escape` 取消；`Backspace` 恢复默认（删除 overrides 条目，SG-03 默认键冲突预检保留）。`buildShortcutOverridesWithoutBindingAt`（删除单条）内核已就绪并具单测，UI 入口待后续开放。
   - **同命令重复拒绝**：录制的组合与本命令其他生效条目物理等价（`isSamePhysicalBinding`）时标红拒绝（add 比全部条目，replace 跳过正在替换的目标条）——一个命令挂同一组键没有意义。跨命令冲突/保留键策略不变（§7）。
   - 冲突标红：`text-destructive` + 占用者文案（语义色按 DESIGN.md 只用于真实校验问题）；hint 文案明示「冲突后直接重按新组合」。
@@ -189,6 +194,16 @@ useSettings.update({ shortcutBindings: {...} })
   - 文案全部走 i18n（zh-CN/en-US 同步补 key），替换原型中的硬编码中文。
 - 展示 label：`useShortcutCommandLabel(commandId)` 从生效表取首个绑定格式化为平台 label（macOS `⌘K` 风格、Win/Linux `Ctrl+K` 风格，沿用 keyboardShortcuts.ts 现有格式化习惯）；命令未分配（生效绑定为空）时返回空串，tooltip 不展示键位段、**不回退默认展示**——提示必须与实际生效一致。替换以下调用点：App.tsx:143-149（7 处）、NewTaskButtonGroup.tsx:16、WindowsCaptionMenuButton.tsx:238/243/260、WorkspaceSidebar.tsx:414、WorkspaceSidebarFooter.tsx:294/302。GitActionMenu 的 ⏎ 与 TaskSearchDialog 的 G/数字为对话框内部键，不在命令表，保持现状。
 - 双键展示：openCommandCenter 取生效表第一个绑定展示。
+
+### 设置页控件、窄屏与保存反馈
+
+- 搜索框复用 `SettingsSearchInput`；普通文本使用界面字体，捕获组合键保留等宽字体。按键按钮与清除按钮复用共享 Button。
+- 工具栏沿用设置页的换行布局；搜索在窄屏独占一行，恢复默认使用紧凑 outline 按钮。
+- 宽屏保留命令、键位、作用域、操作四列；窄屏改为命令/作用域在上、键位/操作在下。长命令、组合键与冲突提示允许换行，不裁切。
+- 保存状态由 ShortcutSettingsSection 持有；绑定事实继续来自 useSettings。提交开始即禁用全部修改入口，设置更新和快照刷新完成后恢复。搜索不受影响。
+- 保存失败展示可访问的错误提示，保留当前设置并恢复编辑；用户可重新操作，不自动重试。重置确认返回时仍须通过同一保存入口。
+- 保持原搜索语义：文本与按键条件 AND，捕获后 readOnly，清除按键后恢复原文本条件。
+- SC-13：深浅主题、宽屏/窄屏下检查搜索控件、键帽的非透明底色及共享高度/圆角、长键位、操作按钮与布局；SC-14：受控保存期间不可编辑，失败提示后可重新保存（组件测试控制 Promise，E2E 验证真实保存）。
 
 ## 9. useAppKeyboard 参数化
 
@@ -218,7 +233,8 @@ e2e（packages/desktop/test/e2e/，涉及 App 交互按仓库要求必须有 e2e
 - 中文输入法组合中按键不触发命令（可模拟 isComposing 事件）。
 - 真实按键管线（`browser.keys()`，区别于合成 KeyboardEvent）：纯 Shift 组合录制→落盘→主界面生效（SC-04）；冲突后不按 Escape 直接重按第二组组合（SC-05）；录制态收到 IME 噪声事件按 code 录制（SC-06，合成 isComposing 事件）；纯 Shift+可打印键在可编辑目标内不触发命令且不吞字符（SC-07）；抢绑 menu 通道默认键后原 accelerator 摘除、按键只触发新 owner（SC-08，含 main 侧空数组语义）。
 - 「清除为未分配」（SC-10）：点击垃圾桶 → kbd 显示「未分配」且清除按钮禁用 → 主界面按原默认键不再触发该命令 → 重进设置页仍为未分配（覆盖 `[]` 持久化、不回退默认）；录制态 `Backspace` 恢复默认路径不受影响。
-- 按组合键搜索（SC-11/SC-12，`settings/shortcut-settings-key-search.test.ts`）：武装后按平台主修饰+K 过滤出默认绑定该组合的命令（openCommandCenter）且其它命令行消失 → 清除后恢复全量；无命中组合（CmdOrCtrl+Shift+9）展示空态 → 清除后重新武装、Escape 退出（aria-pressed 复位、列表不动）。
+- 按组合键搜索（SC-11/SC-12，`settings/shortcuts/shortcut-settings-key-search.test.ts`）：武装后按平台主修饰+K 过滤出默认绑定该组合的命令（openCommandCenter）且其它命令行消失 → 清除后恢复全量；无命中组合（CmdOrCtrl+Shift+9）展示空态 → 清除后重新武装、Escape 退出（aria-pressed 复位、列表不动）。
+- 默认键让位（VI-19，`ui-shell/composer/composer-voice-input.test.ts`）：`shortcutBindings` 里把 `CmdOrCtrl+Shift+d` 显式绑给 findInTask → 按该键只打开任务内查找，语音输入不开始；设置页语音输入一行显示「未分配」。
 
 ## 11. 实现步骤
 
@@ -364,3 +380,13 @@ preventDefault，工具条监听 defaultPrevented 守卫放弃，菜单静默死
   newline 显式 insertLineBreak；命中 send 复用发送链但不受手机视口 enterSubmits 门禁
   （软键盘误发只针对 Enter 物理键），且与反转投递（仅响应 Ctrl/Meta+Enter）无交集、
   无需让位。纯函数 resolveComposerKeyAction 为两条分发路径共用。
+
+### 12.7 语音输入快捷键（toggleVoiceInput）
+
+| 命令               | 默认绑定            | 说明                         |
+| ------------------ | ------------------- | ---------------------------- |
+| `toggleVoiceInput` | `CmdOrCtrl+Shift+d` | 开始或结束 Composer 语音输入 |
+
+- 行为见 `docs/chat/composer-voice-input.md`「快捷键」。分发在 voice-input 模块自己的 window capture 监听，匹配读生效表；`useAppKeyboard` 不注册处理器，不会抢先 `preventDefault`。
+- 只在桌面端注册。Web 和手机远控没有语音输入，设置页不展示这一行（与 `toggleSidePaneFullView` 同样处理）。
+- 这是快捷键自定义发版后新增的命令，默认键遵守 §5「默认键让位显式覆盖」。

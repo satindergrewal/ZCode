@@ -4,6 +4,7 @@ import {
   desktopMenuMessageIds,
   getDesktopMenuMessage,
   isValidShortcutBinding,
+  resolveLocaleFromLanguageTag,
   ZCODE_ENV,
   ZCODE_PRODUCT_FLAVOR,
   type DesktopCommandId,
@@ -35,7 +36,8 @@ export function resolveSystemApplicationLocale(): Locale {
   // With a Chinese system locale, Electron app.getLocale() may still return en-US;
   // prefer the OS preferred-languages list so System default is not misread as English.
   const systemLocale = app.getPreferredSystemLanguages?.()[0] ?? app.getLocale();
-  return systemLocale.toLowerCase().startsWith("zh") ? "zh-CN" : "en-US";
+  // 「跟随系统」映射：zh*/ja*/ru*/ko* 到对应界面语言，其它走 en-US。
+  return resolveLocaleFromLanguageTag(systemLocale);
 }
 
 export function updateZCodeStdioTapDevMenuState() {

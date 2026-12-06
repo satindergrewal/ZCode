@@ -12,7 +12,11 @@ import type {
   StableForkGoalBoundaryMetadata,
   TraceContext,
 } from "@zcode/contracts";
-import type { DynamicWorkflowMode, ZCodeAutomationBotDeliveryTarget } from "@zcode/shared";
+import type {
+  DynamicWorkflowMode,
+  ModelSelection,
+  ZCodeAutomationBotDeliveryTarget,
+} from "@zcode/shared";
 import type {
   CommandAck,
   CommandEnvelope,
@@ -39,11 +43,18 @@ export interface V4CommandLogger {
 
 export type V4QueueItemCommand = QueueItem;
 
+/** 单轮执行材料的协议原形。 */
+export type V4TurnExecution = NonNullable<CommandPayloadMap["sendText"]["modelExecution"]>;
+
 /**
  * A queue item's single-turn execution material (protocol shape). The speed-up card's Selection already went to the
- // projection via QueueItem.modelSelection; only the non-projectable dynamic credentials stage here, frozen into ModelExecutionContext at promotion.
+ * projection via QueueItem.modelSelection; only the non-projectable dynamic credentials stage here, frozen into
+ * ModelExecutionContext at promotion.
  */
-export type V4QueuedTurnExecution = NonNullable<CommandPayloadMap["sendText"]["modelExecution"]>;
+export interface V4QueuedTurnExecution {
+  modelSelection: NonNullable<CommandPayloadMap["sendText"]["modelSelection"]>;
+  modelExecution: V4TurnExecution;
+}
 
 export type V4StableForkTargetResolution =
   | {
@@ -59,6 +70,8 @@ export type V4StableForkTargetResolution =
  */
 export interface V4SessionRecordView {
   app: ZCodeApp;
+  /** 冷恢复保留的 Session 原选择；运行绑定暂不可用时仍保留，显式选模后由 owner 清除。 */
+  restoredModelSelection?: ModelSelection;
   /**
    * Session-root traceContext (traceId above sessionId, spanning the task chain).
    * Reused verbatim when the command layer calls runtime methods / re-emits core events; never fork a trace
@@ -96,6 +109,8 @@ export interface V4CommandCoreHost {
   /** guide eligibility: blocks only an existing ordinary queue; an existing guide still admits via FIFO. */
   hasQueuedDelivery?(sessionId: string, delivery: "guide" | "queue"): boolean;
   getQueueLength?(sessionId: string): number;
+  /** The queue head is frozen by the composer edit state (projected as queue.items[0].editLock). */
+  isQueueHeadEditLocked?(sessionId: string): boolean;
   /** The Highspeed queue's execution material carries credentials: memory only, never into queue event/snapshot. */
   retainQueuedTurnExecution?(
     sessionId: string,
@@ -254,11 +269,13 @@ export interface V4CommandCoreHost {
    */
   afterLegacyStateMutation?(record: V4SessionRecordView, reason: string): Promise<void>;
   /**
-   * Session close (deleteSession's execution face: unsubscribe events -> app.close -> registry removal -> gateway channel teardown).
-   // Transitional shape: the session registry still belongs to the legacy protocol host, binder-inline (order aligned with the legacy closeSession op,
-   // see zcode-protocol/server-operations.ts); once v4 owns the registry this becomes native.
+ * Session close (deleteSession's execution face: soft-delete persistence -> unsubscribe events -> app.close ->
+ * registry removal -> gateway channel teardown).
+ * Transitional shape: the session registry still belongs to the legacy protocol host, binder-inline (order
+ * aligned with the legacy closeSession op, see zcode-protocol/server-operations.ts); once v4 owns the registry
+ * this becomes native.
    */
-  closeSession?(sessionId: string): Promise<void>;
+  deleteSession?(sessionId: string): Promise<void>;
   /**
    * Session-record creation (createSession's execution: record creation / event wiring / model-catalog sync /
    * failure cleanup, all entangled with the legacy host). The binder implementation calls the legacy
@@ -266,7 +283,11 @@ export interface V4CommandCoreHost {
    * Semantic decisions (draft persistence / firstInput commit) stay in the native handler, not the hook.
    */
   createSessionRecord?(params: {
+    sessionId?: string;
+    additionalDirectories?: string[];
     workspaceId: string;
+    /** 会话 cwd 与 workspace 不同（受管 worktree）；只允许本地 workspace。 */
+    cwd?: string;
     permissionScope?: "session";
     mcpServers?: CommandPayloadMap["createSession"]["mcpServers"];
     /** Host-adjudicated Off-Peak tooling gate; absent, no tools registered. */
@@ -298,6 +319,8 @@ export interface V4CommandCoreHost {
       goalBoundary: StableForkGoalBoundaryMetadata;
       sourceCommandId: string;
       revisionAtDecision: number;
+      /** 协议原样透传；校验（仅本地）与项目身份派生由宿主负责。 */
+      targetCwd?: CommandPayloadMap["forkAssistant"]["targetCwd"];
     },
   ): Promise<{ forkedSessionId: string }>;
   /** @deprecated legacy-host shape compat only; the new editUserQuery never calls it, explicit forkAssistant unaffected. */

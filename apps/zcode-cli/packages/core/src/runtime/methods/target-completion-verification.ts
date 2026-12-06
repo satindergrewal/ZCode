@@ -16,12 +16,13 @@ import type {
   SessionGoal,
   TraceContext,
 } from "../deps.js";
-import { buildRuntimeProviderRequestMessages, throwIfTurnAborted } from "../helpers/index.js";
+import { prepareRuntimeProviderRequest, throwIfTurnAborted } from "../helpers/index.js";
 import { projectMessagesForModelMediaPolicy } from "../helpers/media-budget.js";
 import type { AgentRuntimeInternal } from "../internal.js";
 import { isRuntimeAttachmentEntry, type RuntimeMessageEntry } from "../../agent/message-history.js";
 import { createRefreshRuntimeHeadersBeforeModelAttempt } from "./model-runtime-headers.js";
 import { createRuntimeModel } from "./runtime-model.js";
+import { rebuildContextPrefix } from "./context-refresh.js";
 import { isStartPlanBusyStreamRecoveryFailure } from "./streaming-recovery.js";
 import { recordModelUsageFact } from "./usage-observability.js";
 import { runTargetCompletionVerificationWithTelemetry } from "./target-completion-verification-telemetry.js";
@@ -129,25 +130,23 @@ async function verifyTargetCompletion(
     ),
     modelTraceContext,
   );
-  const providerMessages = buildRuntimeProviderRequestMessages(this, {
-    entries: [
-      ...withoutTrailingPendingAssistantToolCallEntries(
-        this.messageHistory.borrowReadOnlyRuntimeEntries(),
-      ),
-      {
-        message: {
-          role: "user" as const,
-          content: formatGoalCompletionVerificationPrompt(input.target),
-        },
-      },
-    ],
+  // verifier 和轮内每个 model step 一样，按本次请求的模型重新投影前缀。
+  // 修复原因：轮次结束后改 output style 等重建不带模型，默认写成 MCS 文案；
+  // 不支持 MCS 的模型收到的 Harness 文案与实际送达方式矛盾，前缀缓存也失效。
+  rebuildContextPrefix(this, { model });
+  const prepared = prepareRuntimeProviderRequest(this, {
+    entries: withoutTrailingPendingAssistantToolCallEntries(
+      this.messageHistory.borrowReadOnlyRuntimeEntries(),
+    ),
+    prompt: formatGoalCompletionVerificationPrompt(input.target),
+    tools: [],
     applyCacheControl: true,
     model,
-  }).messages;
+  });
   // The verifier consumes full history but skipped normal media policy; capability alone
   // still fail-opened on overage. Run capability and budget projection pre-request.
   const messages = projectMessagesForModelMediaPolicy(
-    providerMessages,
+    prepared.request.messages,
     model.properties.inputFormat,
   ).messages;
   const modelRequestEvent = this.createEvent(
@@ -170,7 +169,7 @@ async function verifyTargetCompletion(
     const result = await generateTargetCompletionVerificationText.call(this, {
       abortSignal: input.abortSignal,
       events: input.events,
-      messages,
+      request: { ...prepared.request, messages },
       model,
       traceContext: modelTraceContext,
     });
@@ -319,7 +318,7 @@ async function generateTargetCompletionVerificationText(
   input: {
     abortSignal?: AbortSignal;
     events: SessionEvent[];
-    messages: ReturnType<typeof buildRuntimeProviderRequestMessages>["messages"];
+    request: ReturnType<typeof prepareRuntimeProviderRequest>["request"];
     model: Model;
     traceContext: TraceContext;
   },
@@ -327,12 +326,13 @@ async function generateTargetCompletionVerificationText(
   const maxAttempts = TARGET_VERIFIER_START_PLAN_BUSY_RETRY_DELAYS_MS.length + 1;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     try {
+      using statusSink = this.createModelStatusSink(input.traceContext, input.events);
       const invocationContext = {
         metadata: traceContextToLogContext(input.traceContext),
         modelCall: {
           operation: "goal_completion_verification" as const,
         },
-        statusSink: this.createModelStatusSink(input.traceContext, input.events),
+        statusSink,
         traceContext: input.traceContext,
         refreshRuntimeHeadersBeforeAttempt: createRefreshRuntimeHeadersBeforeModelAttempt(this, {
           abortSignal: input.abortSignal,
@@ -343,10 +343,9 @@ async function generateTargetCompletionVerificationText(
       return await runWithModelInvocationContext(invocationContext, () =>
         input.model.generateText({
           abortSignal: input.abortSignal,
-          messages: input.messages,
+          ...input.request,
           // The verifier keeps its bound thinking config; cheap-sidecar downshift/caps do not apply.
           options: { maxOutputTokens: input.model.optionSpecs.maxOutputTokens.max },
-          tools: [],
         }),
       );
     } catch (error) {

@@ -3,8 +3,9 @@ import { shouldExposeE2EStoreBridge } from "@/lib/e2eStoreBridge.js";
 import type { IBotsService, IZCodeAgentService, IZCodeTaskService } from "@zcode/services";
 import type { TaskListE2EActions } from "@/lib/taskListE2EActions.js";
 import { useEffect } from "react";
+import type { Locale } from "@zcode/shared";
 
-// Vite-injected import.meta.env typings
+// Vite 注入的 import.meta.env 类型声明
 declare global {
   interface ImportMeta {
     env: { PROD: boolean; DEV: boolean; [key: string]: unknown };
@@ -12,37 +13,37 @@ declare global {
 }
 
 /**
- * Actions callable via window.__testActions in E2E.
- * Registered outside production builds only.
+ * E2E 测试可通过 window.__testActions 调用的操作集合。
+ * 仅在非 production 环境下注册，避免泄露到生产。
  */
 export interface TestActions extends TaskListE2EActions {
-  /** Controlled E2E input uses the real Host bot service and CLI admission; no fake queues. */
+  /** 受控 E2E 输入走真实 Host Bot 服务与 CLI admission，不伪造队列投影。 */
   sendBotMessage: IBotsService["handleInboundMessage"];
-  /** Controlled fixtures use the real task service, upload, and CLI queue; no injected rows. */
+  /** 受控材料夹具走真实任务服务、上传与 CLI 队列，不注入 UI row。 */
   submitBotGroupInput: NonNullable<IZCodeTaskService["submitBotGroupInput"]>;
-  /** Get the active theme. */
+  /** 获取当前主题 */
   getTheme: () => string;
-  /** Set the theme. */
+  /** 设置主题 */
   setTheme: (theme: "light" | "dark" | "zai-light" | "zai-dark" | "system") => void;
-  /** Get the locale; cross-language display E2E only. */
-  getLocale: () => "zh-CN" | "en-US";
-  /** Set the locale; cross-language display E2E only. */
-  setLocale: (locale: "zh-CN" | "en-US") => void;
-  /** Inject mock messages for chat rendering. */
+  /** 获取当前语言，仅供跨语言展示 E2E */
+  getLocale: () => Locale;
+  /** 设置当前语言，仅供跨语言展示 E2E */
+  setLocale: (locale: Locale) => void;
+  /** 注入聊天展示用的 mock 消息 */
   setChatMessages: (messages: ChatMessage[]) => void;
-  /** Get the current mock message count. */
+  /** 获取当前 mock 消息数量 */
   getChatMessageCount: () => number;
-  /** E2E: plugin overview via the real zcodeAgentService. */
+  /** E2E 通过真实 zcodeAgentService 拉取插件 overview */
   getPluginsOverview: IZCodeAgentService["getPluginsOverview"];
-  /** E2E: add a marketplace via the real zcodeAgentService. */
+  /** E2E 通过真实 zcodeAgentService 添加 marketplace */
   addPluginMarketplace: IZCodeAgentService["addPluginMarketplace"];
-  /** E2E: refresh marketplaces via the real zcodeAgentService. */
+  /** E2E 通过真实 zcodeAgentService 刷新 marketplace */
   updatePluginMarketplace: IZCodeAgentService["updatePluginMarketplace"];
-  /** E2E: install a marketplace plugin via the real zcodeAgentService. */
+  /** E2E 通过真实 zcodeAgentService 安装 marketplace plugin */
   installPlugin: IZCodeAgentService["installPlugin"];
-  /** E2E: trigger plugin discover via the real zcodeAgentService. */
+  /** E2E 通过真实 zcodeAgentService 触发插件 discover */
   listPlugins: IZCodeAgentService["listPlugins"];
-  /** E2E: query workspace/session plugin catalogs via the real zcodeAgentService. */
+  /** E2E 通过真实 zcodeAgentService 查询 Workspace/Session Plugin catalog */
   getPluginReferenceCatalog: IZCodeAgentService["getPluginReferenceCatalog"];
 }
 
@@ -53,12 +54,12 @@ declare global {
 }
 
 /**
- * Registers test actions onto window.__testActions.
- * Skipped when import.meta.env.PROD is true (Vite).
+ * 将 test actions 注册到 window.__testActions。
+ * 仅在 import.meta.env.PROD 为 true 时跳过注册（Vite 环境）。
  */
 export function useTestActions(actions: TestActions) {
   useEffect(() => {
-    // Production E2E renderers still need entries; a dedicated bridge flag opens them, no leaks.
+    // E2E 的 production renderer 也需要服务入口；只能由专用 bridge 开关打开，避免普通生产包泄露。
     if (import.meta.env.PROD && !shouldExposeE2EStoreBridge()) return;
     window.__testActions = actions;
     return () => {

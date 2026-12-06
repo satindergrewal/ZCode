@@ -1,9 +1,9 @@
 // ============================================================
 // Off-Peak tools - session-level idle-time task creation
 // ============================================================
-// Idle-time tasks and cron automations are sibling entities: schemas mirror each other independently, no reuse.
-// workspace/credentials are not model inputs; permissionMode/model/thoughtLevel defaults resolve host-side
-// (yolo / last of allowed_models / highest reasoning tier); the model overrides only on explicit user request.
+// 闲时任务与 cron automation 是兄弟实体：schema 独立镜像，禁止互相复用。
+// workspace/凭证不是模型入参；permissionMode/model/thoughtLevel 缺省在 host 端解析
+// （yolo / allowed_models 末位 / 最高推理档），模型只在用户显式要求时覆盖。
 
 import { z } from "zod";
 import { toToolJsonSchema } from "./json-schema.js";
@@ -13,7 +13,7 @@ const nonEmptyString = z.string().trim().min(1);
 export const OffPeakCreateInputSchema = z
   .object({
     title: nonEmptyString.describe(
-      "Concise idle-time task title describing the deferred work, for example 'Refactor the utils dir' or 'Fix flaky auth tests'. Keep it short and do not include file paths.",
+      "Concise idle-time task title describing the deferred work, for example '重构 utils 目录' or 'Fix flaky auth tests'. Keep it short and do not include file paths.",
     ),
     prompt: nonEmptyString.describe(
       "Instructions for the deferred run, which later continues THIS conversation unattended with the full history available, so it may refer to context already established here. State the expected deliverable explicitly (nobody will answer questions during the run); never ask the run to create, schedule, or configure another idle-time task or automation.",
@@ -39,7 +39,7 @@ export const OffPeakCreateInputSchema = z
 export type OffPeakCreateInput = z.infer<typeof OffPeakCreateInputSchema>;
 export const OffPeakCreateInputJsonSchema = toToolJsonSchema(OffPeakCreateInputSchema);
 
-/** Client-side execution state (mirrors shared ZCodeOffPeakTaskStatus values; the zod v3/v4 boundary does not import shared). */
+/** 客户端执行态（与 shared ZCodeOffPeakTaskStatus 同值镜像；镜像来自 contracts 使用 zod 3 的时期）。 */
 export const OffPeakTaskStatusSchema = z.enum([
   "queued",
   "paused",
@@ -50,7 +50,7 @@ export const OffPeakTaskStatusSchema = z.enum([
 ]);
 export type OffPeakTaskStatus = z.infer<typeof OffPeakTaskStatusSchema>;
 
-/** Minimal task snapshot for turn-end cards and OffPeakList: no serverTicketId / providerName. */
+/** 轮尾卡片与 OffPeakList 的最小任务快照：不暴露 serverTicketId / providerName。 */
 export const OffPeakTaskSummarySchema = z
   .object({
     offPeakTaskId: nonEmptyString,

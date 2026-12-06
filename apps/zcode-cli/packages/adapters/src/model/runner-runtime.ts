@@ -3,6 +3,7 @@ import { generateText as aiGenerateText, streamText as aiStreamText } from "ai";
 import type {
   ModelProperties,
   ModelRequestAuth,
+  ModelRequestSessionFeature,
   ModelTextRequest,
   TraceContext,
 } from "@zcode/contracts";
@@ -47,6 +48,9 @@ export interface AiSdkModelTextRequest extends ModelTextRequest {
   // The same from-source boundary must also catch the compact-only provider stream field,
   // or adapter typecheck loses that runtime-only field before dist refreshes.
   preserveProviderStreamBoundaries?: boolean;
+  // runtime 层的会话能力标签只经调用上下文到达 adapter（docs/design/v2/model/session-features-header.md），
+  // 不属于业务 ModelTextRequest；runner 展开调用上下文时由这里接住。
+  modelRequestSessionFeatures?: readonly ModelRequestSessionFeature[];
 }
 
 export const defaultRuntime: AiSdkModelRuntime = {

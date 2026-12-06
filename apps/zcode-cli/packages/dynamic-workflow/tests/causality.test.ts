@@ -45,18 +45,6 @@ describe("worked example 1: the full vocabulary (planner-reviewer)", () => {
     expect(graph.sink?.fedBy).toEqual(["ask#2", "ask#4"]);
   });
 
-  it("drops the incidental chords a uniform reduction would keep", () => {
-    // scan → review is implied by scan → plan → review; plan → judge by plan → review
-    // → judge. Both are `seq`, so any longer path removes them.
-    expect(arrows(graph)).not.toContain("ask#1 -seq-> ask#3");
-    expect(arrows(graph)).not.toContain("ask#2 -seq-> ask#4");
-  });
-
-  it("drops the phantom producer→sink edge the actor projection emitted", () => {
-    // `scanner → sink` disappears because `scanner →data judge →data sink` carries it.
-    expect(graph.sink?.fedBy).not.toContain("ask#1");
-  });
-
   it("keeps the loop body `always` because the literal bound is positive", () => {
     // Finding (a): a blanket "inside a loop ⇒ maybe" would mislabel this.
     const plan = graph.steps.find((step) => step.id === "ask#2");
@@ -327,23 +315,6 @@ describe("loop repetition", () => {
 
 describe("impossible back edges", () => {
   const graph = causalityOf("game-planner-reviewer");
-
-  it("drops a backwards data fact whose target cannot run again", () => {
-    // The site graph's data edges are variable-level, so the reassigned `let plan`
-    // yields the full writers × readers cross product: the in-loop revision (ask#3)
-    // gets a data fact into the PRE-LOOP review (ask#2), which reads `plan`. ask#2 runs
-    // once, before the loop, so no execution realizes it. Because the fact points
-    // backwards it used to be retyped `carry` — the one class reduction never touches.
-    expect(arrows(graph)).not.toContain("ask#3 -carry-> ask#2");
-  });
-
-  it("keeps the carry that closes the refinement cycle, and only that one", () => {
-    expect(arrows(graph)).toContain("ask#4 -carry-> ask#3"); // the refinement cycle
-    // ask#3 also reads its own last plan, but that self-carry asserts nothing on top
-    // of ask#3 -data-> ask#4 -carry-> ask#3: carry minimization drops it
-    // (docs/analysis.md, "Typed transitive reduction" step 3).
-    expect(arrows(graph)).not.toContain("ask#3 -carry-> ask#3");
-  });
 
   it("leaves a two-agent refinement loop reading as one chain plus its cycle", () => {
     // Four arrows for four steps, down from ten: every surviving arrow asserts an

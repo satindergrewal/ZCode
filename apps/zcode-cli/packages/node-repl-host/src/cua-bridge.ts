@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { createConnection } from "node:net";
-import type { NodeReplCuaAppIdentity, NodeReplRequestMeta, NodeReplSession } from "@zcode/core";
-import { CUA_APP_ASSOCIATIONS_META_KEY } from "@zcode/zcode-cua/host-display-contract";
+import type { NodeReplRequestMeta, NodeReplSession } from "@zcode/core";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 
 export const NODE_REPL_CUA_BRIDGE_SYMBOL = Symbol.for("zcode.node-repl.computer-use-bridge");
@@ -14,13 +13,14 @@ export interface ActiveCuaNodeReplCall {
   signal: AbortSignal;
 }
 
+/** Worker 连 CUA broker 用的地址和本次调用的 token（由主线程账本签发）。 */
 export interface NodeReplCuaBrokerConnection {
   socketPath: string;
   token: string;
 }
 
 export interface ComputerUseRuntimeBridge {
-  /** Private capability request; not an MCP tool call -- MCP carries only the outer node_repl. */
+  /** 私有 capability 请求；这里不是 MCP tool 调用，MCP 只承载外层 node_repl。 */
   call(method: string, input: unknown): Promise<CallToolResult>;
   assertAvailable(): void;
   documentationRoot: string;
@@ -58,22 +58,16 @@ export function createComputerUseBridgeGlobals(input: {
     },
     call: async (method, methodInput) => {
       const active = assertAvailable();
+      // 只发方法与参数：会话信息由主线程 broker 按本次调用的账本条目构造，目标应用身份也由 broker
+      // 记进账本（20-node-repl-call-ledger.md「CUA broker」）。修复原因（MR !3207 评审 CR-01）：原来
+      // 身份在这里记进 Worker 的运行状态，cell 能经 worker_threads 冒充 Worker 的结果消息伪造它。
       const result = await sendCuaBrokerRequest(
         input.broker!,
-        {
-          method,
-          input: methodInput,
-          context: requestContext(active.requestMeta),
-        },
+        { method, input: methodInput },
         active.signal,
       );
       assertActive();
       if (result.responseMeta) input.session().mergeResponseMeta(result.responseMeta);
-      // The target app identity must be captured here: the broker response is the one hop the model can neither
-      // see nor modify. Once `projectToHost` hands `_meta` to `nodeRepl.emitStructuredResult`, it is on the
-      // model-writable sandbox channel and "producer-provided" vs "cell-written" can no longer be told apart.
-      const app = readPrimaryAppIdentity(result.result);
-      if (app) input.session().recordCuaAppIdentity(app);
       return result.result;
     },
   };
@@ -81,74 +75,9 @@ export function createComputerUseBridgeGlobals(input: {
   return { [NODE_REPL_CUA_BRIDGE_SYMBOL]: bridge };
 }
 
-/**
- * Extract the single target app from the producer's app-associations metadata.
- *
- * Only `primary` is read: `list_apps` uses the items shape (index-associated; no per-item list cards under
- * node_repl), and `request_access` / `stop_computer_control` declare `none` -- none of these may override the
- * identity already established by earlier actions in the same cell. The producer's inline icon PNG is deliberately
- * not taken: the session protocol does not carry icon bytes; the UI derives the locator from appKey and lets the platform service resolve it.
-
- */
-function readPrimaryAppIdentity(result: CallToolResult): NodeReplCuaAppIdentity | undefined {
-  const meta = result._meta;
-  if (!meta || typeof meta !== "object") return undefined;
-  const associations = (meta as Record<string, unknown>)[CUA_APP_ASSOCIATIONS_META_KEY];
-  if (!associations || typeof associations !== "object" || Array.isArray(associations)) {
-    return undefined;
-  }
-  const primary = (associations as { primary?: unknown }).primary;
-  if (!primary || typeof primary !== "object" || Array.isArray(primary)) return undefined;
-  const { appKey, displayName } = primary as { appKey?: unknown; displayName?: unknown };
-  if (typeof appKey !== "string" || !appKey.trim()) return undefined;
-  return {
-    appKey: appKey.trim(),
-    ...(typeof displayName === "string" && displayName.trim()
-      ? { displayName: displayName.trim() }
-      : {}),
-  };
-}
-
-function requestContext(meta: NodeReplRequestMeta): Record<string, unknown> {
-  const stringMeta = (key: string): string | undefined => {
-    const value = meta[key];
-    return typeof value === "string" && value.trim() ? value.trim() : undefined;
-  };
-  const sessionId = stringMeta("session_id");
-  if (!sessionId) throw new Error("node_repl CUA request is missing session_id metadata");
-  const workspacePath = stringMeta("workspace_path");
-  const workspaceIdentity = stringMeta("workspace_identity");
-  const workspaceKey = stringMeta("workspace_key") ?? workspaceIdentity ?? workspacePath;
-  if (!workspaceKey) throw new Error("node_repl CUA request is missing workspaceKey metadata");
-  const clientMode = stringMeta("client_mode") ?? "desktop-continuous";
-  const deliveryKind = stringMeta("delivery_kind") ?? clientMode;
-  return {
-    runtimeScope: meta.runtime_scope === "subagent" ? "subagent" : "main",
-    sessionId,
-    ...(workspacePath ? { workspacePath } : {}),
-    ...(workspaceIdentity ? { workspaceIdentity } : {}),
-    workspaceKey,
-    ...(stringMeta("remote_session_id")
-      ? { remoteSessionId: stringMeta("remote_session_id") }
-      : {}),
-    ...(stringMeta("turn_id") ? { turnId: stringMeta("turn_id") } : {}),
-    clientMode,
-    deliveryKind,
-    ...(stringMeta("trace_id")
-      ? {
-          trace: {
-            traceId: stringMeta("trace_id"),
-            ...(stringMeta("span_id") ? { spanId: stringMeta("span_id") } : {}),
-            ...(stringMeta("parent_span_id") ? { parentSpanId: stringMeta("parent_span_id") } : {}),
-          },
-        }
-      : {}),
-  };
-}
-
 async function sendCuaBrokerRequest(
   broker: NodeReplCuaBrokerConnection,
-  request: { method: string; input: unknown; context: Record<string, unknown> },
+  request: { method: string; input: unknown },
   signal: AbortSignal,
 ): Promise<{ result: CallToolResult; responseMeta?: Record<string, unknown> }> {
   const id = randomUUID();
@@ -156,10 +85,7 @@ async function sendCuaBrokerRequest(
     const socket = createConnection(broker.socketPath);
     let buffer = "";
     let settled = false;
-    const finish = (
-      error?: unknown,
-      value?: { result: CallToolResult; responseMeta?: Record<string, unknown> },
-    ) => {
+    const finish = (error?: unknown, value?: { result: CallToolResult; responseMeta?: Record<string, unknown> }) => {
       if (settled) return;
       settled = true;
       signal.removeEventListener("abort", onAbort);
@@ -190,10 +116,7 @@ async function sendCuaBrokerRequest(
           responseMeta?: Record<string, unknown>;
         };
         if (payload.id !== id) throw new Error("Computer Use broker response id mismatch");
-        if (payload.ok !== true)
-          throw new Error(
-            typeof payload.error === "string" ? payload.error : "Computer Use broker failed",
-          );
+        if (payload.ok !== true) throw new Error(typeof payload.error === "string" ? payload.error : "Computer Use broker failed");
         if (!payload.result) throw new Error("Computer Use broker returned no result");
         finish(undefined, { result: payload.result, responseMeta: payload.responseMeta });
       } catch (error) {

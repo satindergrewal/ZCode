@@ -1,53 +1,44 @@
 /*
- * Credential resolution and identity headers for the official ZCode server MCP.
+ * ZCode 官方 Server MCP 的凭证解析与身份头构造。
  *
- * This mirrors offPeakRuntimeModel.ts (Off-Peak) in spirit but is fully independent:
- * no shared functions, no behavior changes there. Plan gates, team support, and credential channels will evolve separately,
- * and a shared helper would turn any tweak into a cross-impact review.
+ * 本文件与 Off-Peak 的 offPeakRuntimeModel.ts **逻辑等价但完全独立**：
+ * 不复用其函数、不修改其行为。理由是两者的套餐门槛、Team 支持范围与凭证通道预期会独立演进，
+ * 共享 helper 会让任一侧的调整都变成需要评估双方影响的改动。
  *
- * Three deliberate differences from Off-Peak:
- *   1. Emits Bigmodel-Target-Type (Off-Peak has no producer yet);
- *   2. No mock-credential branch (no mock gateway here; tests inject sources);
- *   3. Failures classify as official_*, never Off-Peak reason strings.
+ * 与 Off-Peak 的三处有意差异：
+ *   1. 显式产出 Bigmodel-Target-Type（Off-Peak 侧当前没有生产者）；
+ *   2. 不存在任何 mock 凭证分支（官方 MCP 无 mock 网关，测试用依赖注入替换来源）；
+ *   3. 失败原因使用 official_* 分类，不复用 Off-Peak 的 reason 字符串。
  *
- * Credential channel: Coding Plan uses X-Bigmodel-Authorization with the MaaS login JWT
- * and no longer sends X-Coding-Plan-Api-Key. The server flags the key channel legacy-only, and
- * sending both hurts: the JWT wins the quota lookup while key attribution still runs, so one stale key
- * 403s the request. Off-Peak keeps the key channel, another reason for the split.
+ * 凭证通道：Coding Plan 凭证走 `X-Bigmodel-Authorization` + MaaS 登录 JWT，
+ * 不再发送 `X-Coding-Plan-Api-Key`。服务端把 API key 通道标为"仅存量客户端兼容"，且两个头同时
+ * 发送是有害的——JWT 会赢得额度查询，但 API key 的归属校验仍会照跑，一把过期 key 就能让整个
+ * 请求 403。Off-Peak 仍走 API key 通道，这也是上面"逻辑等价但完全独立"的又一个理由。
  */
 import {
   OFFICIAL_MCP_AUTH_HEADER_NAMES,
-  getModelProviderFamilySpec,
   zcodeProviderAccountAccessSchema,
+  type OfficialAuthConsumerKind,
   type OfficialMcpAuthFailureReason,
   type ZCodeAccountAccess,
   type ZCodeProviderAccountAccess,
 } from "@zcode/shared";
+import {
+  isSameOAuthAccountMaterial,
+  type OAuthAccountMaterial,
+  type OAuthIdentityMaterial,
+} from "#src/oauth/repo/oauthCredentialRepo.js";
 import type { ModelSelectionView } from "@zcode/provider";
 import { createServiceLogger } from "#src/logger/serviceLogger.js";
 
 const log = createServiceLogger("official-mcp");
 
-const ZCODE_JWT_TOKEN_KEY = "zcodejwttoken";
-const ACTIVE_OAUTH_PROVIDER_KEY = "oauth:active_provider";
-
 /**
- * Credential key of the MaaS login JWT (oauth:<provider>:access_token; see oauth/repo/oauthCredentialRepo.ts).
+ * 只为日志算出 JWT 的剩余有效期（秒）。**不参与任何控制流**，解析失败返回 undefined。
  *
- * Select per provider family with no cross-family fallback: a ZAI JWT against BigModel
- * Coding Plan buys one doomed request blaming a missing plan.
- * Equivalent-but-independent of the bigmodelUsageQuotaProvider reset channel (see header).
- */
-function maasJwtCredentialKey(providerFamily: "zai" | "bigmodel"): string {
-  return `oauth:${getModelProviderFamilySpec(providerFamily).oauthProviderId}:access_token`;
-}
-
-/**
- * Logs-only JWT remaining validity in seconds. No control flow; undefined when unparseable.
- *
- * Why: the MaaS JWT never refreshes; expiry surfaces as a queryCodingPlan upstream 401
- * while clients see need-a-plan copy. With this number,
- * mysterious 403s read as expired-token instantly. Log the number, never the token.
+ * 存在理由：MaaS JWT 没有刷新链路，过期后服务端的表现是 queryCodingPlan 上游 401，
+ * 客户端却收到"需要 Coding Plan"这类文案——真实原因与提示不符。有了这个数值，
+ * "神秘的 403"能一眼看出是"token 早就过期了"。只记数字，绝不记 token 本身。
  */
 function readJwtExpiresInSeconds(token: string): number | undefined {
   const payload = token.split(".")[1];
@@ -64,15 +55,15 @@ function readJwtExpiresInSeconds(token: string): number | undefined {
   }
 }
 
-/* */
+/** 凭证解析 info 日志的有效期分桶粒度（秒）；桶内不重复记录，见 createCredentialResolvedLogKey。 */
 const CREDENTIAL_RESOLVED_LOG_BUCKET_SECONDS = 3600;
 
 /**
- * Dedupe key for credential-resolved logs (exported for tests only).
+ * 凭证解析成功日志的去重键（导出仅为可单测，无其他消费方）。
  *
- * Production logs keep validity buckets to split expired-credential from no-plan, without token values.
- * The resolver merges in-flight requests only, no time cache; bucket hourly so
- * every MCP call is not an info line. Re-log on bucket change, expiry, or plan-type switch.
+ * 生产日志保留 JWT 有效期分桶，帮助区分凭据过期与套餐不可用，不记录凭据原文。
+ * resolver 只合并正在执行的请求，没有时间缓存；因此按小时分桶去重，避免每次
+ * MCP 调用都产生 info 日志。凭据有效期跨桶、进入 expired 或切换套餐类型时重新记录。
  */
 export function createCredentialResolvedLogKey(input: {
   providerFamily: "zai" | "bigmodel";
@@ -91,11 +82,22 @@ export function createCredentialResolvedLogKey(input: {
 
 let lastCredentialResolvedLogKey: string | undefined;
 
+export interface OfficialMcpCredentialResolveOptions {
+  /**
+   * 套餐可选（插件命令进程，技术方案 5.8）：选中连接没有有效套餐时不返回 plan_required，
+   * 只给 ZCode 登录身份，由服务端按免费档处理。登录态不完整（缺 MaaS JWT、跨 family）
+   * 仍按 unavailable 返回，绝不把付费用户降成免费。
+   */
+  planOptional?: boolean;
+}
+
 export interface OfficialMcpCredentialResolverDeps {
   accountRequestAuthService: {
     resolveAccessCurrent(access: ZCodeProviderAccountAccess): Promise<ZCodeAccountAccess | null>;
   };
-  credentialService: { load(key: string): Promise<string | null | undefined> };
+  getRegistryRevision(): number | null;
+  loadOAuthIdentityMaterial(): Promise<OAuthIdentityMaterial | null>;
+  loadOAuthAccountMaterial(family: "zai" | "bigmodel"): Promise<OAuthAccountMaterial | null>;
   modelSelectionService: {
     getView(): Promise<ModelSelectionView>;
   };
@@ -107,18 +109,18 @@ export type OfficialMcpPlanScope =
 
 export type OfficialMcpWireScope = OfficialMcpPlanScope | null;
 
-/** Post-resolution credential snapshot. Lives in host/service memory; sanitized before any RPC. */
+/** 解析成功后的凭证快照。仅在 host/service 进程内存活，脱敏后才允许过 RPC。 */
 export interface OfficialMcpCredentialSnapshot {
   jwt: string;
   /**
-   * The MaaS login JWT (oauth:<family>:access_token verbatim, no Bearer prefix).
-   * buildOfficialMcpAuthHeaders adds the prefix, matching reset/usage conventions.
+   * MaaS 登录 JWT（`oauth:<family>:access_token` 的原文，**不带 Bearer 前缀**）。
+   * 前缀在 buildOfficialMcpAuthHeaders 里加，与 reset / usage 通道的既有约定一致。
    */
   codingPlanAuthorization?: string;
-  providerFamily: "zai" | "bigmodel";
-  //* Product/quota owner of the selected connection; null when legacy keys cannot attribute. */
+  providerFamily: "zai" | "bigmodel" | "zai_cn";
+  /** 当前选中连接的产品/额度归属；畸形旧 Team key 无法精确归属时为 null。 */
   planScope: OfficialMcpPlanScope | null;
-  //* Identity-header scope actually sent; null for ZAI Team, matching Off-Peak. */
+  /** 实际发往 Server MCP 的身份头 scope；ZAI Team 与 Off-Peak 一致为 null。 */
   wireScope: OfficialMcpWireScope;
 }
 
@@ -146,8 +148,8 @@ function fail(reason: OfficialMcpAuthFailureReason): {
 }
 
 /**
- * Reads the enabled Coding Plan provider from the registry; plan type and team scope come from the account services.
- * Never read or fabricate team scope from static provider config.
+ * 从 Registry 判定当前启用的 Coding Plan Provider；动态套餐和 Team scope 随后由账号服务解析。
+ * 禁止从静态 Provider Config 读取或伪造当前 Team scope。
  */
 function resolveSelectedProvider(
   registry: ModelSelectionView,
@@ -207,16 +209,19 @@ function resolveSelectedPlan(
   };
 }
 
-/** Non-secret selection fingerprint, compared across the resolution to avoid mixing generations. */
+/** 非秘密的选择指纹，用于解析前后比对，防止把切换前后的两代凭证拼进同一请求。 */
 function createSelectionFingerprint(registry: ModelSelectionView): string {
   return JSON.stringify({ revision: registry.revision, providers: registry.providers });
 }
 
 type OfficialMcpIdentitySnapshot = {
-  activeProvider: "zai" | "bigmodel";
+  activeProvider: "zai" | "bigmodel" | "zai_cn";
+  userId: string;
+  sessionRevision: string | null;
   jwt: string;
   registry: ModelSelectionView;
   selectionFingerprint: string;
+  registryRevision: number | null;
 };
 
 async function readIdentitySnapshot(
@@ -225,22 +230,30 @@ async function readIdentitySnapshot(
   | { ok: true; snapshot: OfficialMcpIdentitySnapshot }
   | { ok: false; reason: OfficialMcpAuthFailureReason }
 > {
-  const [registry, activeProviderValue, jwtValue] = await Promise.all([
-    deps.modelSelectionService.getView(),
-    deps.credentialService.load(ACTIVE_OAUTH_PROVIDER_KEY),
-    deps.credentialService.load(ZCODE_JWT_TOKEN_KEY),
-  ]);
-  const activeProvider = activeProviderValue?.trim();
-  const jwt = jwtValue?.trim() ?? "";
-  if ((activeProvider !== "zai" && activeProvider !== "bigmodel") || !jwt) {
-    return fail("official_auth_unavailable");
-  }
+  const registryRevision = deps.getRegistryRevision();
+  const registry = await deps.modelSelectionService.getView();
+  const identity = await deps.loadOAuthIdentityMaterial();
+  // 读取身份期间套餐 Registry 可能已切换；同步版本检查之后不再 await。
+  if (deps.getRegistryRevision() !== registryRevision) return fail("official_auth_unavailable");
+  if (!identity) return fail("official_auth_unavailable");
+  const activeProvider =
+    identity.loginProvider === "zai"
+      ? "zai"
+      : identity.loginProvider === "bigmodel"
+        ? "bigmodel"
+        : identity.loginProvider === "zai_cn"
+          ? "zai_cn"
+          : null;
+  if (!activeProvider) return fail("official_auth_unavailable");
   return {
     ok: true,
     snapshot: {
       activeProvider,
-      jwt,
+      userId: identity.zcodeUserId,
+      sessionRevision: identity.sessionRevision,
+      jwt: identity.zcodeJwtToken,
       registry,
+      registryRevision,
       selectionFingerprint: createSelectionFingerprint(registry),
     },
   };
@@ -252,7 +265,10 @@ function isSameIdentitySnapshot(
 ): boolean {
   return (
     before.activeProvider === after.activeProvider &&
+    before.userId === after.userId &&
+    before.sessionRevision === after.sessionRevision &&
     before.jwt === after.jwt &&
+    before.registryRevision === after.registryRevision &&
     before.selectionFingerprint === after.selectionFingerprint
   );
 }
@@ -274,15 +290,15 @@ function identityOnlyOutcome(identity: OfficialMcpIdentitySnapshot): OfficialMcp
 }
 
 /**
- * Resolves credentials for the selected connection.
+ * 解析当前选中连接的官方 MCP 凭证。
  *
- * Race safety: registry, account access, active provider, and both JWTs
- * can change mid-resolution. Snapshot before/after and compare; any mismatch restarts
- * the whole pass. Never stitch generations: neither cross-family mixes (ZAI zcode JWT + BigModel MaaS JWT)
- * nor same-family rotations. Two unstable passes return unavailable.
+ * 防竞态：Registry、动态 Account Access、active provider、zcode JWT 与 MaaS JWT
+ * 都可能在解析期间变化。登录渠道不决定套餐 family；主身份与关联材料必须匹配同一
+ * user ID、revision 和业务 JWT。解析前后再比对选择及关联材料，两轮仍不稳定则返回不可用。
  */
 export async function resolveOfficialMcpCredentials(
   deps: OfficialMcpCredentialResolverDeps,
+  options: OfficialMcpCredentialResolveOptions = {},
 ): Promise<OfficialMcpCredentialOutcome> {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     const identity = await readIdentitySnapshot(deps);
@@ -305,60 +321,60 @@ export async function resolveOfficialMcpCredentials(
       selectedProvider.provider.access,
     );
     const selected = resolveSelectedPlan(selectedProvider.provider, accountAccess);
-    if (!selected.ok) return selected;
-
-    // The zcode JWT mirrors global login; checking selectedKey alone can mix ZAI JWT with a BigModel key.
-    if (identity.snapshot.activeProvider !== selected.plan.providerFamily) {
-      return fail("official_auth_unavailable");
+    if (!selected.ok) {
+      if (!options.planOptional || selected.reason !== "official_auth_plan_required") {
+        return selected;
+      }
+      // 套餐可选：选中的 Coding Plan 连接当前没有有效套餐（过期、类型不符），按只有登录身份处理。
+      // 和上面「没有选中套餐」一样先确认身份没有在解析期间变化。
+      const latestIdentity = await readIdentitySnapshot(deps);
+      if (
+        !latestIdentity.ok ||
+        !isSameIdentitySnapshot(identity.snapshot, latestIdentity.snapshot)
+      ) {
+        continue;
+      }
+      return identityOnlyOutcome(identity.snapshot);
     }
 
-    const maasJwtKey = maasJwtCredentialKey(selected.plan.providerFamily);
-    const codingPlanAuthorization = (await deps.credentialService.load(maasJwtKey))?.trim() ?? "";
-    if (!codingPlanAuthorization) {
-      // Classify unavailable, not plan_required: the login state is incomplete (re-login needed),
-      // not a missing plan. Both adapters persist this token at login,
-      // so normal flows never hit this; legacy imports do.
-      log.warn("official mcp maas jwt missing", {
-        providerFamily: selected.plan.providerFamily,
-        reason: "official_auth_unavailable",
-      });
-      return fail("official_auth_unavailable");
-    }
-
-    const [latestIdentity, latestMaasJwt] = await Promise.all([
-      readIdentitySnapshot(deps),
-      deps.credentialService.load(maasJwtKey),
-    ]);
-    const latestSelectedProvider = latestIdentity.ok
-      ? resolveSelectedProvider(latestIdentity.snapshot.registry)
-      : latestIdentity;
-    const latestAccountAccess = latestSelectedProvider.ok
-      ? await deps.accountRequestAuthService.resolveAccessCurrent(
-          latestSelectedProvider.provider.access,
-        )
-      : null;
+    const material = await deps.loadOAuthAccountMaterial(selected.plan.providerFamily);
+    // 登录渠道和套餐家族可以不同；只能接受主身份绑定的同一份关联材料。
+    if (
+      !material ||
+      material.loginProvider !== identity.snapshot.activeProvider ||
+      material.zcodeUserId !== identity.snapshot.userId ||
+      material.sessionRevision !== identity.snapshot.sessionRevision ||
+      material.zcodeJwtToken !== identity.snapshot.jwt
+    )
+      continue;
+    const codingPlanAuthorization = material.accessToken.trim();
+    if (!codingPlanAuthorization) return fail("official_auth_unavailable");
+    const latestAccountAccess = await deps.accountRequestAuthService.resolveAccessCurrent(
+      selectedProvider.provider.access,
+    );
+    const latestMaterial = await deps.loadOAuthAccountMaterial(selected.plan.providerFamily);
+    // 最后一项 IO 再读取主身份和 Registry，不能在换号后仍拼装此前的套餐头。
+    const latestIdentity = await readIdentitySnapshot(deps);
     if (
       !latestIdentity.ok ||
       !isSameIdentitySnapshot(identity.snapshot, latestIdentity.snapshot) ||
-      !latestSelectedProvider.ok ||
       JSON.stringify(accountAccess) !== JSON.stringify(latestAccountAccess) ||
-      codingPlanAuthorization !== (latestMaasJwt?.trim() ?? "")
-    ) {
+      !isSameOAuthAccountMaterial(material, latestMaterial)
+    )
       continue;
-    }
 
-    // The provider entry only proves the connection exists. The business key is no longer the credential
-    // (the MaaS JWT channel is), so do not require a value: a mid-refresh key
-    // would fail a viable call as plan-less. Real plan checks stay in the two gates above:
-    // API-key mode and a selected Start Plan, neither key-dependent.
+    // provider 条目只作"该 Coding Plan 连接确实存在"的门槛。业务 key 本身不再是凭证
+    // （已切到 MaaS JWT 通道），因此不再要求它有值——否则业务 key 正在刷新的瞬态
+    // 会把一次本可成功的调用判成"没有套餐"。真正的"没有套餐"由上面两道门槛拦住：
+    // API Key 模式与选中 Start Plan 连接，两者都不依赖业务 key。
     const provider = identity.snapshot.registry.providers.find(
       (candidate) => candidate.providerId === selected.plan.providerId,
     );
     if (!provider) return fail("official_auth_plan_required");
 
-    // info, not debug: prod drops debug, and remaining JWT validity is the key triage clue
-    // (see createCredentialResolvedLogKey). Log seconds, never the token.
-    // Log only on bucket change so log volume tracks buckets, not call counts.
+    // info 而非 debug：生产构建 debug 不落盘，而 MaaS JWT 剩余有效期是排障关键线索
+    // （见 createCredentialResolvedLogKey 的说明）。只记剩余秒数，绝不记 token 本身。
+    // 去重键跨桶才记录，避免日志量与官方 MCP 请求数同数量级。
     const maasJwtExpiresInSeconds = readJwtExpiresInSeconds(codingPlanAuthorization);
     const logKey = createCredentialResolvedLogKey({
       providerFamily: selected.plan.providerFamily,
@@ -391,8 +407,8 @@ export async function resolveOfficialMcpCredentials(
 }
 
 /**
- * Builds request identity headers from the snapshot.
- * Team identity is atomic: send both or neither.
+ * 由凭证快照构造本次请求的身份头。
+ * Team 身份成对原子性：organization/project 任一缺失时两者都不发送。
  */
 export function buildOfficialMcpAuthHeaders(
   snapshot: OfficialMcpCredentialSnapshot,
@@ -401,7 +417,7 @@ export function buildOfficialMcpAuthHeaders(
     [OFFICIAL_MCP_AUTH_HEADER_NAMES.authorization]: `Bearer ${snapshot.jwt}`,
   };
   if (snapshot.codingPlanAuthorization) {
-    // The server CutPrefixes Bearer and accepts bare tokens; send Bearer per the MCP doc.
+    // 服务端会 CutPrefix("Bearer ")，裸 token 也接受；这里按 MCP 接口文档发 Bearer 形式。
     headers[OFFICIAL_MCP_AUTH_HEADER_NAMES.codingPlanAuthorization] =
       `Bearer ${snapshot.codingPlanAuthorization}`;
   }
@@ -416,8 +432,9 @@ export function buildOfficialMcpAuthHeaders(
   return headers;
 }
 
-/** Request context passed through by the host handler; never selects credentials. */
+/** host handler 透传的请求上下文；不参与凭证选择。 */
 export interface OfficialMcpAuthHeadersRequestContext {
+  consumer: OfficialAuthConsumerKind;
   mcpKey: string;
   pluginId: string;
   targetOrigin: string;
@@ -429,36 +446,44 @@ export type OfficialMcpAuthHeadersOutcome =
   | { ok: false; reason: OfficialMcpAuthFailureReason };
 
 /**
- * Identity-header entry point with in-flight dedupe.
+ * 身份头解析入口，带 in-flight 去重。
  *
- * Only concurrent calls share: latecomers reuse the in-flight Promise, dropped on settle,
- * and the next request resolves fresh. No time-based cache, so no stale-credential window.
- * Host-global scope: credentials are global, and bucketing by plugin/mcpKey/workspace would weaken dedupe, not add isolation.
+ * 只合并**并发**请求：已有解析在飞时后来者复用同一 Promise；settle 后立即丢弃，
+ * 下一个请求重新完整解析。不做任何时间维度缓存，因此不存在"读到已被替换的旧凭证"的窗口。
+ * 作用域为 host 全局——凭证是全局状态，按 plugin/mcpKey/workspace 分桶只会削弱去重、不增隔离。
  */
 export function createOfficialMcpAuthHeadersResolver(deps: OfficialMcpCredentialResolverDeps): {
   resolveHeaders(
     request?: OfficialMcpAuthHeadersRequestContext,
   ): Promise<OfficialMcpAuthHeadersOutcome>;
 } {
-  let pending: Promise<OfficialMcpAuthHeadersOutcome> | null = null;
+  // 两种消费方的解析结果不同（套餐可选与否），按模式分别合并在飞的请求。
+  const pending = new Map<
+    "plan-required" | "plan-optional",
+    Promise<OfficialMcpAuthHeadersOutcome>
+  >();
 
   return {
-    // request exists for the contract only (the host handler already validated; see zcodeAgentService);
-    // credentials are host-global and never bucketed by plugin/mcpKey/workspace; buckets would weaken
-    // in-flight dedupe without adding isolation. Params stay for future audits.
-    resolveHeaders(_request?: OfficialMcpAuthHeadersRequestContext) {
-      if (pending) return pending;
+    // request 只用来选解析模式（host handler 已在此之前完成可信校验，见 zcodeAgentService）；
+    // 凭据是 host 全局状态，**不**按 plugin/mcpKey/workspace 分桶——分桶只会削弱 in-flight
+    // 去重而不增加隔离。
+    resolveHeaders(request?: OfficialMcpAuthHeadersRequestContext) {
+      const mode = request?.consumer === "plugin-command" ? "plan-optional" : "plan-required";
+      const existing = pending.get(mode);
+      if (existing) return existing;
       const inFlight = (async (): Promise<OfficialMcpAuthHeadersOutcome> => {
-        const outcome = await resolveOfficialMcpCredentials(deps);
+        const outcome = await resolveOfficialMcpCredentials(deps, {
+          planOptional: mode === "plan-optional",
+        });
         if (!outcome.ok) return { ok: false, reason: outcome.reason };
         return { ok: true, headers: buildOfficialMcpAuthHeaders(outcome.snapshot) };
       })();
-      pending = inFlight;
-      // Use paired then handlers, not finally: finally derives a equally-rejecting promise
-      // nobody awaits, turning into an unhandled rejection.
-      // Clear the slot on errors or every later request reuses the failed Promise.
+      pending.set(mode, inFlight);
+      // 用双 handler 的 then 而非 finally：finally 会派生一个同样 reject 的 promise，
+      // 调用方只 await 了 inFlight，那个派生 promise 无人处理会变成 unhandled rejection。
+      // 解析抛错也必须清空 slot，否则后续请求会永久复用失败的 Promise。
       const clear = (): void => {
-        if (pending === inFlight) pending = null;
+        if (pending.get(mode) === inFlight) pending.delete(mode);
       };
       inFlight.then(clear, clear);
       return inFlight;

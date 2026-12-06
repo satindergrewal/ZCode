@@ -1,176 +1,47 @@
-/* eslint-disable max-lines -- release staging assembles linearly step by step and lands slightly over 400 lines once oxfmt wraps; splitting it would add cross-step state sync. */
-import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { access, chmod, cp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { builtinModules } from "node:module";
+import { access, chmod, cp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { createRuntimeManifest, type ServerTarget } from "../runtime/manifest.js";
-import { isTarCommand, resolveHostTarCommand } from "./tarCommand.js";
+import { SERVER_CREDENTIAL_FORMAT } from "../contracts.js";
+import {
+  collectBareModuleSpecifiers,
+  copyPackageDir,
+  ensureNodePtyPrebuild,
+  isNodePtyRuntimePath,
+  isTargetSpecificPackage,
+  pruneKoffiRuntime,
+  resolveProductionPackageClosure,
+} from "./stageDependencies.js";
+import { createComponentArchive, hashPaths, runPackagingCommand } from "./stageArchives.js";
 
-const NODE_BUILTIN_MODULES = new Set(builtinModules);
-
-/**
- * Extract top-level bare specifiers from bundle artifacts (`from "x"` / `import("x")` / `require("x")`).
- * Results are only syntax-normalized (first two segments for scoped names); whether it is a real npm package is decided by the caller's
- * intersection with workspace node_modules; node builtins are filtered out here.
- */
-export function collectBareModuleSpecifiers(source: string): Set<string> {
-  const names = new Set<string>();
-  const specifierPattern =
-    /(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|\bimport\s+)["']([^"'\n]+)["']/g;
-  let match: RegExpExecArray | null;
-  while ((match = specifierPattern.exec(source)) !== null) {
-    const specifier = match[1];
-    if (!specifier || specifier.startsWith(".") || specifier.startsWith("/")) continue;
-    if (specifier.startsWith("node:")) continue;
-    const segments = specifier.split("/");
-    const packageName = specifier.startsWith("@") ? segments.slice(0, 2).join("/") : segments[0];
-    if (!packageName || NODE_BUILTIN_MODULES.has(packageName)) continue;
-    names.add(packageName);
-  }
-  return names;
-}
-
-async function readPackageJson(packageDir: string): Promise<Record<string, unknown> | null> {
-  try {
-    return JSON.parse(await readFile(join(packageDir, "package.json"), "utf8")) as Record<
-      string,
-      unknown
-    >;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * A simplified Node-resolution walk: locate `node_modules/<name>` upward from the depender's real directory.
- * No main/exports entry resolution, so it also works for exports-tightened or types-only packages;
- * hits both pnpm layouts (deps beside `.pnpm/<pkg>/node_modules`) and flat npm layouts.
- */
-async function findDependencyDir(fromDir: string, name: string): Promise<string | null> {
-  let current = resolve(fromDir);
-  while (true) {
-    const candidate = join(current, "node_modules", ...name.split("/"));
-    if ((await readPackageJson(candidate)) !== null) {
-      return await realpath(candidate);
-    }
-    const parent = dirname(current);
-    if (parent === current) return null;
-    current = parent;
-  }
-}
-
-/**
- * Recursively collect the production dependency closure (dependencies + optionalDependencies) from the entry packages.
- * Returns name -> real dir. Same name resolving to two real dirs is an error: a flat release layout fits one version,
- * and silent picks smuggle version drift into the release. Missing optional deps are skipped.
- */
-export async function resolveProductionPackageClosure(
-  entryPackageNames: readonly string[],
-  nodeModulesDir: string,
-  workspacePackageDirs: ReadonlyMap<string, string> = new Map(),
-): Promise<Map<string, string>> {
-  const closure = new Map<string, string>();
-  const queue: Array<{ name: string; fromDir: string; optional: boolean }> = entryPackageNames.map(
-    (name) => ({ name, fromDir: dirname(resolve(nodeModulesDir)), optional: true }),
-  );
-
-  while (queue.length > 0) {
-    const item = queue.shift();
-    if (!item) break;
-    const packageDir =
-      (await findDependencyDir(item.fromDir, item.name)) ??
-      workspacePackageDirs.get(item.name) ??
-      null;
-    if (!packageDir) {
-      if (item.optional) continue;
-      throw new Error(
-        `Missing production dependency in workspace: ${item.name} (from ${item.fromDir})`,
-      );
-    }
-    const existing = closure.get(item.name);
-    if (existing) {
-      if (existing !== packageDir) {
-        // pnpm peer deps may legitimately coexist in multiple versions (classically ajv6 + ajv8).
-        // Keep the first-resolved version at the top level and preserve the package's own nested node_modules during copy,
-        // letting Node's local resolution pick the right peer; never reject a legitimate Agent bundle from staging.
-        continue;
-      }
-      continue;
-    }
-    closure.set(item.name, packageDir);
-
-    const packageJson = await readPackageJson(packageDir);
-    const dependencies = (packageJson?.dependencies ?? {}) as Record<string, string>;
-    const optionalDependencies = (packageJson?.optionalDependencies ?? {}) as Record<
-      string,
-      string
-    >;
-    for (const dependencyName of Object.keys(dependencies)) {
-      queue.push({
-        name: dependencyName,
-        fromDir: packageDir,
-        optional: dependencyName in optionalDependencies,
-      });
-    }
-    for (const dependencyName of Object.keys(optionalDependencies)) {
-      queue.push({ name: dependencyName, fromDir: packageDir, optional: true });
-    }
-  }
-  return closure;
-}
-
-/**
- * node-pty runtime allowlist. `build/` must be dropped: it holds host-compiled artifacts, while node-pty's
- * loadNativeModule prefers build/Release, then build/Debug, then prebuilds/<platform>-<arch>;
- * a leftover build/ after cross-packing makes the target load a wrong-arch pty.node and crash instantly.
- * Drop prebuilds of non-target platforms as well to keep the release lean.
- */
-export function isNodePtyRuntimePath(relativePath: string, target: ServerTarget): boolean {
-  const normalized = relativePath.split(sep).join("/");
-  if (normalized === "" || normalized === "package.json") return true;
-  // Fix: the node-pty runtime allowlist once skipped the package's license files, shipping code without notices.
-  if (/^(?:LICENSE|NOTICE|COPYING)(?:[._-].*)?$/iu.test(normalized)) return true;
-  if (normalized === "lib" || normalized.startsWith("lib/")) return true;
-  if (normalized === "typings" || normalized.startsWith("typings/")) return true;
-  if (
-    normalized === "prebuilds" ||
-    normalized === `prebuilds/${target}` ||
-    normalized.startsWith(`prebuilds/${target}/`)
-  ) {
-    return true;
-  }
-  return false;
-}
-
-function isTargetSpecificPackage(packageName: string, target: ServerTarget): boolean {
-  if (!packageName.startsWith("@mbears/opentui-core-")) return true;
-  return packageName === `@mbears/opentui-core-${target}`;
-}
+export { collectBareModuleSpecifiers, isNodePtyRuntimePath, resolveProductionPackageClosure };
 
 export interface StageOptions {
   target: ServerTarget;
   appVersion: string;
-  /** tsup output dir (server-cli.js / server-core.js) */
+  /** tsup 产物目录（server-cli.js / server-core.js） */
   distDir: string;
-  /** Existing CLI/Agent bundle (zcode.cjs, self-contained CJS) */
+  /** 既有 CLI/Agent bundle（zcode.cjs，自包含 CJS） */
   agentBundlePath: string;
-  /** Prepared target-platform Node binary */
+  /** CLI 内置技能包；不依赖官方插件缓存。 */
+  bundledSkillsDir: string;
+  /** 已准备好的目标平台 Node 二进制 */
   nodeBinaryPath: string;
-  /** Read by the build entry from the single compliance owner (scripts/third-party-notices.mjs); component assembly never invents notices. */
+  /** 构建入口从统一合规 owner（scripts/third-party-notices.mjs）读取后传入；组件组装不能自行拼凑许可。 */
   notices: { thirdParty: string; node: string; nodeSource: string };
-  /** node_modules root the dependency closure resolves and copies from */
+  /** 依赖闭包解析与复制的来源 node_modules */
   workspaceNodeModulesDir: string;
-  /** Workspace packages not linked into node_modules by pnpm (e.g. @zcode/tui). */
+  /** 未被 pnpm 链接到 node_modules 的 workspace 包（例如 @zcode/tui）。 */
   workspacePackageDirs?: ReadonlyMap<string, string>;
-  /** Output parent dir of the release directory */
+  /** 发行目录的输出父目录 */
   outputDir: string;
-  /** Prepared native search tools root (tools/<id>/<binary>). */
+  /** 已准备好的 native search tools 根目录（tools/<id>/<binary>）。 */
   nativeToolsDir?: string;
-  /** Official plugin sources or the seeded packages dir. */
+  /** 官方插件源码或已 seed 的 packages 目录。 */
   officialPluginsDir?: string;
-  /** Also emit tar.gz (default true) */
+  /** 是否同时产出 tar.gz（默认 true） */
   archive?: boolean;
+  /** 是否生成独立组件归档（默认 true）；关闭时仍保留组件内容哈希和大小。 */
+  componentArchives?: boolean;
 }
 
 export interface StagedRelease {
@@ -181,7 +52,7 @@ export interface StagedRelease {
 }
 
 const POSIX_LAUNCHER = `#!/bin/sh
-# Generated by zcode-server staging: locate the release root and start the Server CLI with the bundled Node.
+# 由 zcode-server staging 生成：定位发行根后用随包 Node 启动 Server CLI。
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 exec "$DIR/runtime/node" "$DIR/runtime/server-cli.js" "$@"
 `;
@@ -193,83 +64,6 @@ const WINDOWS_LAUNCHER = [
   "",
 ].join("\r\n");
 
-async function copyPackageDir(
-  sourceDir: string,
-  targetDir: string,
-  filter?: (relativePath: string) => boolean,
-  includeNestedNodeModules = false,
-): Promise<void> {
-  await cp(sourceDir, targetDir, {
-    recursive: true,
-    dereference: true,
-    filter: (source) => {
-      const relativePath = relative(sourceDir, source);
-      if (relativePath === "") return true;
-      // Skip nested node_modules inside packages: closure resolution already flattened transitive deps into the release node_modules.
-      if (
-        !includeNestedNodeModules &&
-        (relativePath === "node_modules" || relativePath.split(sep).includes("node_modules"))
-      )
-        return false;
-      return filter ? filter(relativePath) : true;
-    },
-  });
-}
-
-async function runCommand(command: string, args: readonly string[], cwd: string): Promise<void> {
-  await new Promise<void>((resolvePromise, rejectPromise) => {
-    // macOS tar writes Finder extended attributes as AppleDouble `._*` entries by default.
-    // Linux/Windows extraction materializes that host metadata as real files, polluting the tree and
-    // skewing component hashes between downloader and target; disable copyfile metadata before archiving.
-    // Windows passes an absolute System32 tar.exe path, which hits the same branch.
-    const env = isTarCommand(command) ? { ...process.env, COPYFILE_DISABLE: "1" } : process.env;
-    const child = spawn(command, [...args], { cwd, env, stdio: ["ignore", "inherit", "inherit"] });
-    child.once("error", rejectPromise);
-    child.once("exit", (code) => {
-      if (code === 0) resolvePromise();
-      else
-        rejectPromise(new Error(`${command} ${args.join(" ")} exited with code ${code ?? "null"}`));
-    });
-  });
-}
-
-async function listFiles(root: string): Promise<string[]> {
-  const entries = await (await import("node:fs/promises")).readdir(root, { withFileTypes: true });
-  const files: string[] = [];
-  for (const entry of entries) {
-    const relativePath = entry.name;
-    const absolutePath = join(root, relativePath);
-    if (entry.isDirectory()) {
-      for (const nested of await listFiles(absolutePath)) files.push(join(relativePath, nested));
-    } else if (entry.isFile()) {
-      files.push(relativePath);
-    }
-  }
-  return files.sort();
-}
-
-async function hashPaths(
-  root: string,
-  paths: readonly string[],
-): Promise<{ sha256: string; sizeBytes: number }> {
-  const hash = createHash("sha256");
-  let sizeBytes = 0;
-  for (const relativePath of [...paths].sort()) {
-    const absolutePath = join(root, relativePath);
-    const stat = await (await import("node:fs/promises")).stat(absolutePath);
-    const files = stat.isDirectory()
-      ? (await listFiles(absolutePath)).map((file) => join(relativePath, file))
-      : [relativePath];
-    for (const file of files.sort()) {
-      const contents = await readFile(join(root, file));
-      hash.update(`${file}\0`);
-      hash.update(contents);
-      sizeBytes += contents.byteLength;
-    }
-  }
-  return { sha256: hash.digest("hex"), sizeBytes };
-}
-
 async function copyDirectoryIfPresent(
   sourceDir: string | undefined,
   targetDir: string,
@@ -280,18 +74,78 @@ async function copyDirectoryIfPresent(
   } catch {
     return [];
   }
-  const names = (
-    await (await import("node:fs/promises")).readdir(sourceDir, { withFileTypes: true })
-  )
+  const candidates = (await readdir(sourceDir, { withFileTypes: true }))
     .filter((entry) => entry.isDirectory() && entry.name.endsWith("-plugin"))
     .map((entry) => entry.name)
     .filter((name) => name !== "superpowers-plugin")
     .sort();
+  // Bug 原因：只按 "-plugin" 后缀识别官方插件，会把 checkout 残留的僵尸目录也算进去。CI 用
+  // GIT_CLEAN_FLAGS "-e node_modules/" 跨 job 保留 node_modules，别的分支（例如把 zcode-cua-plugin
+  // 改名为 computer-use-plugin 的分支）install 过的插件目录切回来后只剩 node_modules；tracked 文件
+  // 全没了，但目录还在。官方插件的 package.json 都是 tracked 文件，以它是否存在判定"该目录属于
+  // 当前 checkout"；通过判定的插件仍走下方 fail-closed 校验，不放松对残缺插件的拒绝。
+  const names: string[] = [];
+  for (const name of candidates) {
+    try {
+      await access(join(sourceDir, name, "package.json"));
+      names.push(name);
+    } catch {
+      // 无 package.json ⇒ 不是当前 checkout 的 workspace 包，跳过。
+    }
+  }
   for (const name of names) {
-    await copyPackageDir(join(sourceDir, name), join(targetDir, name));
+    const stagedDir = join(targetDir, name);
+    await copyPackageDir(join(sourceDir, name), stagedDir);
+    await assertOfficialPluginRuntime(stagedDir, name);
   }
   return names.map((name) => name.replace(/-plugin$/u, ""));
 }
+
+const PLUGIN_ROOT_PLACEHOLDER_PREFIX = "${ZCODE_PLUGIN_ROOT}/";
+
+/**
+ * Bug 原因：legacy prepare-prebuilds.mjs 曾显式构建并断言 android-emulator / ios-simulator /
+ * browser-use 的 `dist/mcp/server.js`；切到 stageRelease 后只剩整目录复制，而插件 dist 被
+ * gitignore，干净 CI 工作区会把只有 plugin.json 与 skills、却没有 MCP 入口的插件静默打进
+ * archive，远端启用插件后 MCP server 启动时才报找不到文件。这里以 plugin.json 声明为事实源做
+ * fail-closed 校验：manifest 缺失，或 mcpServers 的 command/args 引用的 `${ZCODE_PLUGIN_ROOT}/...`
+ * 文件不在 staged 目录里，staging 直接失败，而不是产出残缺 archive。
+ */
+async function assertOfficialPluginRuntime(stagedDir: string, name: string): Promise<void> {
+  const manifestPath = join(stagedDir, ".zcode-plugin", "plugin.json");
+  let manifest: {
+    mcpServers?: Record<string, { command?: unknown; args?: unknown } | undefined>;
+  };
+  try {
+    manifest = JSON.parse(await readFile(manifestPath, "utf8")) as typeof manifest;
+  } catch (error) {
+    throw new Error(`Official plugin ${name} has no readable manifest: ${manifestPath}`, {
+      cause: error,
+    });
+  }
+  const missing: string[] = [];
+  for (const server of Object.values(manifest.mcpServers ?? {})) {
+    if (!server) continue;
+    const references = [server.command, ...(Array.isArray(server.args) ? server.args : [])];
+    for (const reference of references) {
+      if (typeof reference !== "string" || !reference.startsWith(PLUGIN_ROOT_PLACEHOLDER_PREFIX))
+        continue;
+      const relativePath = reference.slice(PLUGIN_ROOT_PLACEHOLDER_PREFIX.length);
+      try {
+        await access(join(stagedDir, ...relativePath.split("/")));
+      } catch {
+        missing.push(relativePath);
+      }
+    }
+  }
+  if (missing.length > 0) {
+    throw new Error(
+      `Official plugin ${name} manifest references MCP runtime files missing from the staged package: ${missing.join(", ")} (build the plugin before staging)`,
+    );
+  }
+}
+
+const BUNDLED_SKILL_PACK_TOP_LEVEL_PATHS: readonly string[] = ["README.md", "skills"];
 
 async function copyNativeTools(
   sourceDir: string | undefined,
@@ -324,7 +178,7 @@ async function copyNativeTools(
     const targetPath = join(targetDir, id, source.split(sep).pop() ?? id);
     await mkdir(dirname(targetPath), { recursive: true });
     await cp(source, targetPath, { dereference: true });
-    // Fix: copying only binaries dropped the prepared notices from the standalone native-search-tools component.
+    // 修复：只复制可执行文件会让独立 native-search-tools 组件丢失已准备的声明。
     for (const notice of ["THIRD-PARTY-NOTICES.txt", "SOURCES.json"]) {
       const bytes = await readFile(join(dirname(source), notice));
       if (!bytes.length) throw new Error(`Empty native notice: ${notice}`);
@@ -336,47 +190,7 @@ async function copyNativeTools(
   return copied;
 }
 
-async function createComponentArchive(
-  releaseDir: string,
-  outputDir: string,
-  target: ServerTarget,
-  id: string,
-  paths: readonly string[],
-): Promise<{ archivePath: string; sha256: string; sizeBytes: number }> {
-  const info = await hashPaths(releaseDir, paths);
-  const componentRoot = join(outputDir, ".components", `${id}-${info.sha256.slice(0, 12)}`);
-  await rm(componentRoot, { force: true, recursive: true });
-  await mkdir(componentRoot, { recursive: true });
-  for (const relativePath of paths) {
-    const source = join(releaseDir, relativePath);
-    try {
-      await access(source);
-    } catch {
-      continue;
-    }
-    const targetPath = join(componentRoot, relativePath);
-    await mkdir(dirname(targetPath), { recursive: true });
-    await cp(source, targetPath, { recursive: true, dereference: true });
-  }
-  const extension = target.startsWith("win32-") ? "zip" : "tar.gz";
-  const archivePath = join(outputDir, "components", target, `${id}-${info.sha256}.${extension}`);
-  await mkdir(dirname(archivePath), { recursive: true });
-  await rm(archivePath, { force: true });
-  // Windows hosts have no zip command and Git Bash GNU tar is unusable (see
-  // tarCommand.ts); every tar call pins the System32 bsdtar. POSIX hosts keep using zip for zip archives.
-  const tarCommand = resolveHostTarCommand();
-  if (extension === "zip") {
-    if (process.platform === "win32")
-      await runCommand(tarCommand, ["-acf", archivePath, "."], componentRoot);
-    else await runCommand("zip", ["-qr", archivePath, "."], componentRoot);
-  } else if (process.platform === "win32") {
-    await runCommand(tarCommand, ["-czf", archivePath, "."], componentRoot);
-  } else await runCommand("tar", ["-czf", archivePath, "."], componentRoot);
-  await rm(componentRoot, { force: true, recursive: true });
-  return { archivePath, ...info };
-}
-
-/** Assemble the `zcode-server-<os>-<arch>/` release dir; local assembly only, no upload, no publish. */
+/** 组装 `zcode-server-<os>-<arch>/` 发行目录（spec §7.1）；只做本地组装，不上传、不发布。 */
 export async function stageRelease(options: StageOptions): Promise<StagedRelease> {
   for (const [name, value] of Object.entries(options.notices)) {
     if (!value.trim()) throw new Error(`Missing distribution notice: ${name}`);
@@ -386,13 +200,16 @@ export async function stageRelease(options: StageOptions): Promise<StagedRelease
   const releaseDir = join(outputRoot, releaseName);
   const runtimeDir = join(releaseDir, "runtime");
   await rm(releaseDir, { force: true, recursive: true });
-  // Staging rebuilds the release dir: delete stale component archives for the same target so a previous build's
-  // hash never gets uploaded to the CDN by mistake, leaving the catalog with components mismatched to this manifest.
-  await rm(join(outputRoot, "components", options.target), { force: true, recursive: true });
+  // staging 是发布目录的重建操作：删除同 target 的旧组件归档，避免上一次构建的
+  // hash 仍被误上传到 CDN，导致 catalog 暴露无法与本次 manifest 对齐的组件。
+  await rm(join(outputRoot, "components", options.target), {
+    force: true,
+    recursive: true,
+  });
   await rm(join(outputRoot, ".components"), { force: true, recursive: true });
   await mkdir(join(releaseDir, "bin"), { recursive: true });
   await mkdir(runtimeDir, { recursive: true });
-  // Every independently downloadable component carries its applicable notice, written before the component hash is computed.
+  // 每个可独立下载的组件都要带适用声明，并在计算组件哈希前写入。
   await writeFile(join(runtimeDir, "THIRD-PARTY-NOTICES.md"), options.notices.thirdParty);
   await writeFile(join(runtimeDir, "LICENSE.node.txt"), options.notices.node);
   await writeFile(join(runtimeDir, "NODE-SOURCES.json"), options.notices.nodeSource);
@@ -404,7 +221,7 @@ export async function stageRelease(options: StageOptions): Promise<StagedRelease
     );
   }
 
-  // Entry bundle and sourcemap copy under the same name; the names must match cli.ts's relative-path resolution.
+  // 入口 bundle 与 sourcemap 同名复制，文件名必须与 cli.ts 的相对路径解析保持一致。
   const bundleSources: string[] = [];
   for (const entryName of ["server-cli.js", "server-core.js"]) {
     const sourcePath = join(options.distDir, entryName);
@@ -414,11 +231,29 @@ export async function stageRelease(options: StageOptions): Promise<StagedRelease
   }
   await writeFile(
     join(runtimeDir, "package.json"),
-    `${JSON.stringify({ name: releaseName, private: true, type: "module" }, null, 2)}\n`,
+    `${JSON.stringify({ name: releaseName, private: true, type: "module", zcodeCredentialFormat: SERVER_CREDENTIAL_FORMAT }, null, 2)}\n`,
     "utf8",
   );
-  await cp(options.agentBundlePath, join(runtimeDir, "zcode.cjs"), { dereference: true });
-  // The Agent bundle is the third real entrypoint; scanning only the Server bundle misses externalized TUI/Playwright deps.
+  await cp(options.agentBundlePath, join(runtimeDir, "zcode.cjs"), {
+    dereference: true,
+  });
+  // 修复原因：dynamic-workflows 已迁出插件，按 -plugin 复制会漏带工作流的必需技能。
+  // 随 Agent 组件独立交付并参与内容哈希，不能依赖服务器旧版本的插件缓存。
+  for (const file of ["SKILL.md", "patterns.md", "examples.md"]) {
+    const skillPath = join(options.bundledSkillsDir, "skills/dynamic-workflows", file);
+    try {
+      await access(skillPath);
+    } catch (cause) {
+      throw new Error(`Missing bundled skill required asset: ${skillPath}`, { cause });
+    }
+  }
+  // 插件缓存可能缺包或过期；只复制 Agent 源中的发布资产，避免二次复制覆盖。
+  await copyPackageDir(
+    options.bundledSkillsDir,
+    join(runtimeDir, "packages/bundled-skills"),
+    (relativePath) => BUNDLED_SKILL_PACK_TOP_LEVEL_PATHS.includes(relativePath.split(sep)[0] ?? ""),
+  );
+  // Agent bundle 是第三个实际运行入口；只扫描 Server bundle 会漏掉外置的 TUI/Playwright。
   bundleSources.push(await readFile(options.agentBundlePath, "utf8"));
 
   const nodeTargetPath = join(
@@ -428,8 +263,8 @@ export async function stageRelease(options: StageOptions): Promise<StagedRelease
   await cp(options.nodeBinaryPath, nodeTargetPath, { dereference: true });
   if (!options.target.startsWith("win32-")) await chmod(nodeTargetPath, 0o755);
 
-  // runtime/node_modules treats artifact scanning as the source of truth: install exactly what the bundles import (transitive deps included),
-  // not the tsup external lists, so declarations can never drift from actual imports.
+  // runtime/node_modules 以产物扫描为事实源：bundle 引用什么就装什么（含传递依赖），
+  // 不使用 tsup external 声明列表，避免声明与实际引用漂移。
   const referencedPackages = new Set<string>();
   for (const source of bundleSources) {
     for (const name of collectBareModuleSpecifiers(source)) referencedPackages.add(name);
@@ -451,8 +286,8 @@ export async function stageRelease(options: StageOptions): Promise<StagedRelease
         isNodePtyRuntimePath(relativePath, options.target),
       );
     } else {
-      // Agent externalization has coexisting peer versions (e.g. ajv6 + ajv8). Keep nested node_modules only for
-      // known peer-conflicting packages, and never copy pnpm's whole dev tree into the release.
+      // Agent 的外置依赖存在 peer 版本并存（例如 ajv6 + ajv8）。只为已知 peer
+      // 冲突包保留 nested node_modules，避免把 pnpm 的整棵开发依赖树复制进发行包。
       await copyPackageDir(
         packageDir,
         targetDir,
@@ -472,6 +307,16 @@ export async function stageRelease(options: StageOptions): Promise<StagedRelease
     join(runtimeDir, "tools"),
     options.target,
   );
+  if (options.target.startsWith("win32-")) {
+    if (!options.nativeToolsDir)
+      throw new Error("Windows release requires runtime Job host assets");
+    const targetDir = join(runtimeDir, "tools/runtime-host");
+    await mkdir(targetDir, { recursive: true });
+    await cp(
+      join(options.nativeToolsDir, "runtime-host/zcode-runtime-host.exe"),
+      join(targetDir, "zcode-runtime-host.exe"),
+    );
+  }
   const plugins = await copyDirectoryIfPresent(
     options.officialPluginsDir,
     join(runtimeDir, "packages"),
@@ -506,18 +351,27 @@ export async function stageRelease(options: StageOptions): Promise<StagedRelease
         "runtime/package.json",
         "runtime/node_modules",
         "runtime/THIRD-PARTY-NOTICES.md",
+        ...(options.target.startsWith("win32-") ? ["runtime/tools/runtime-host"] : []),
       ],
     },
-    { id: "agent-runtime", paths: ["runtime/zcode.cjs", "runtime/licenses/agent"] },
+    {
+      id: "agent-runtime",
+      paths: ["runtime/zcode.cjs", "runtime/packages/bundled-skills", "runtime/licenses/agent"],
+    },
     ...(plugins.length > 0
       ? [
           {
             id: "official-plugins",
-            paths: ["runtime/packages", "runtime/licenses/official-plugins"],
+            paths: [
+              ...plugins.map((name) => `runtime/packages/${name}-plugin`),
+              "runtime/licenses/official-plugins",
+            ],
           },
         ]
       : []),
-    ...(tools.length > 0 ? [{ id: "native-search-tools", paths: ["runtime/tools"] }] : []),
+    ...(tools.length > 0
+      ? [{ id: "native-search-tools", paths: tools.map((id) => `runtime/tools/${id}`) }]
+      : []),
   ];
   const componentMeta: Array<{
     id: string;
@@ -536,22 +390,20 @@ export async function stageRelease(options: StageOptions): Promise<StagedRelease
     plugins,
     components: componentMeta,
   });
-  await writeFile(
-    join(releaseDir, "manifest.json"),
-    `${JSON.stringify(manifest, null, 2)}\n`,
-    "utf8",
-  );
-
-  for (const component of componentMeta) {
-    const archive = await createComponentArchive(
-      releaseDir,
-      outputRoot,
-      options.target,
-      component.id,
-      component.paths,
-    );
-    component.archivePath = relative(outputRoot, archive.archivePath).split(sep).join("/");
-    componentArchivePaths.push(archive.archivePath);
+  // SSH 开发验证只安装整包；独立组件归档会重复哈希、复制和压缩同一批内容。
+  // 仅跳过归档生成，保留上方组件身份计算和完整资源校验；默认发布链仍生成组件包。
+  if (options.componentArchives !== false) {
+    for (const component of componentMeta) {
+      const archive = await createComponentArchive(
+        releaseDir,
+        outputRoot,
+        options.target,
+        component.id,
+        component.paths,
+      );
+      component.archivePath = relative(outputRoot, archive.archivePath).split(sep).join("/");
+      componentArchivePaths.push(archive.archivePath);
+    }
   }
   await writeFile(
     join(releaseDir, "manifest.json"),
@@ -564,15 +416,9 @@ export async function stageRelease(options: StageOptions): Promise<StagedRelease
     const extension = options.target.startsWith("win32-") ? "zip" : "tar.gz";
     archivePath = join(outputRoot, `${releaseName}.${extension}`);
     await rm(archivePath, { force: true });
-    // Windows hosts pin the System32 bsdtar regardless of caller PATH (same reason as tarCommand.ts).
-    const tarCommand = resolveHostTarCommand();
-    if (extension === "zip") {
-      if (process.platform === "win32")
-        await runCommand(tarCommand, ["-acf", archivePath, releaseName], outputRoot);
-      else await runCommand("zip", ["-qr", archivePath, releaseName], outputRoot);
-    } else if (process.platform === "win32") {
-      await runCommand(tarCommand, ["-czf", archivePath, releaseName], outputRoot);
-    } else await runCommand("tar", ["-czf", archivePath, releaseName], outputRoot);
+    if (extension === "zip")
+      await runPackagingCommand("zip", ["-qr", archivePath, releaseName], outputRoot);
+    else await runPackagingCommand("tar", ["-czf", archivePath, releaseName], outputRoot);
   }
 
   return {
@@ -581,74 +427,4 @@ export async function stageRelease(options: StageOptions): Promise<StagedRelease
     componentArchivePaths,
     packagedDependencies: [...closure.keys()].sort(),
   };
-}
-
-async function pruneKoffiRuntime(
-  sourceDir: string,
-  targetDir: string,
-  target: ServerTarget,
-): Promise<void> {
-  const [platform, architecture] = target.split("-");
-  const targetKeys =
-    platform === "linux"
-      ? [`linux_${architecture}`, `musl_${architecture}`]
-      : [`${platform}_${architecture}`];
-  const sourceBuild = join(sourceDir, "build", "koffi");
-  const targetBuild = join(targetDir, "build", "koffi");
-  await rm(targetBuild, { recursive: true, force: true });
-  await mkdir(targetBuild, { recursive: true });
-  for (const targetKey of targetKeys) {
-    const sourcePath = join(sourceBuild, targetKey);
-    try {
-      await access(sourcePath);
-    } catch {
-      continue;
-    }
-    await cp(sourcePath, join(targetBuild, targetKey), { recursive: true, dereference: true });
-  }
-}
-
-/**
- * Ensure release node-pty has the target platform's pty.node. The official node-pty npm package only ships
- * darwin/win32 prebuilds; fill linux from the workspace `@lydell/node-pty-<target>`
- * packages (same source as the legacy remote-asset chain); fail hard when missing or the release terminal is broken by construction.
- */
-async function ensureNodePtyPrebuild(
-  options: StageOptions,
-  nodeModulesTargetDir: string,
-): Promise<void> {
-  const prebuildDir = join(nodeModulesTargetDir, "node-pty", "prebuilds", options.target);
-  const ptyNodePath = join(prebuildDir, "pty.node");
-  let hasPtyNode = true;
-  try {
-    await access(ptyNodePath);
-  } catch {
-    hasPtyNode = false;
-  }
-  if (!hasPtyNode) {
-    // The official package lacks this platform's prebuild (linux); fill from the @lydell platform package.
-    const lydellDir = await findDependencyDir(
-      dirname(resolve(options.workspaceNodeModulesDir)),
-      `@lydell/node-pty-${options.target}`,
-    );
-    const lydellPtyNode = lydellDir
-      ? join(lydellDir, "prebuilds", options.target, "pty.node")
-      : null;
-    if (!lydellPtyNode) {
-      throw new Error(
-        `Missing node-pty prebuild for ${options.target}: install @lydell/node-pty-${options.target}`,
-      );
-    }
-    await mkdir(prebuildDir, { recursive: true });
-    await cp(lydellPtyNode, ptyNodePath, { dereference: true });
-  }
-  // darwin's spawn-helper must stay executable; npm publish/extract does not preserve modes, and without it node-pty
-  // fails during posix_spawn (the legacy remote-asset chain hit the same pit, see prepare-prebuilds.mjs).
-  const spawnHelperPath = join(prebuildDir, "spawn-helper");
-  try {
-    await access(spawnHelperPath);
-    await chmod(spawnHelperPath, 0o755);
-  } catch {
-    // Non-darwin platforms have no spawn-helper; ignore.
-  }
 }

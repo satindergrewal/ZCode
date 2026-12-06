@@ -1,27 +1,31 @@
 export const ZCODE_RUNTIME_ENV_KEY = "ZCODE_RUNTIME_ENV";
 export const ZCODE_HTTP_PROXY_ENV_KEY = "ZCODE_HTTP_PROXY";
 export const ZCODE_NO_PROXY_ENV_KEY = "ZCODE_NO_PROXY";
-/** Network config the desktop host passes once to its desktop-attached remote server. */
+/** Desktop Host 只向 desktop-attached remote server 传递一次的网络配置。 */
 export const ZCODE_REMOTE_RUNTIME_NETWORK_AUTHORITY_ENV_KEY =
   "ZCODE_REMOTE_RUNTIME_NETWORK_AUTHORITY";
 export const ZCODE_REMOTE_HTTP_PROXY_ENV_KEY = "ZCODE_REMOTE_HTTP_PROXY";
 export const ZCODE_REMOTE_NO_PROXY_ENV_KEY = "ZCODE_REMOTE_NO_PROXY";
 export const ZCODE_AGENT_CA_CERT_ENV_KEY = "ZCODE_AGENT_CA_CERT";
 export const ZCODE_TOOL_ENV_PASSTHROUGH_ENV_KEY = "ZCODE_TOOL_ENV_PASSTHROUGH_JSON";
-/** Desktop main hands single-feature rollout verdicts to the local/remote host. */
+/** Desktop Main 将服务端裁决的单功能灰度结果传给 Local/Remote Host。 */
 export const ZCODE_DESKTOP_CONTEXT_PROMPT_ENABLED_ENV = "ZCODE_DESKTOP_CONTEXT_PROMPT_ENABLED";
-/** Desktop -> Host -> Agent: task-list-driven autonomous continuation (mission mode) switch. */
-export const ZCODE_MISSION_CONTINUATION_ENV_KEY = "ZCODE_MISSION_CONTINUATION";
 export const ZCODE_CUA_PRODUCT_HELPER_ENV_KEY = "ZCODE_CUA_PRODUCT_HELPER";
 export const ZCODE_CUA_BROKER_SOCKET_ENV_KEY = "ZCODE_CUA_PERMISSION_BROKER_SOCKET";
+/** 独立 CLI 自签凭据组时的 socket 哨兵值：node_repl 见到它就在本进程内运行 broker。 */
+export const ZCODE_CUA_IN_PROCESS_BROKER_SOCKET = "in-process";
+// 官方命令端点（agent 侧代理，技术方案 5.8）：地址与 session token 只由 agent 按 session 注入
+// Bash/tool 子进程，不随 agent 全局 env 继承。
+export const ZCODE_OFFICIAL_ENDPOINT_ENV_KEY = "ZCODE_OFFICIAL_ENDPOINT";
+export const ZCODE_OFFICIAL_ENDPOINT_TOKEN_ENV_KEY = "ZCODE_OFFICIAL_ENDPOINT_TOKEN";
 /** Shared node_repl host marker; unlike the broker bearer values it is not a secret. */
 export const ZCODE_CUA_NODE_REPL_HOST_ENV_KEY = "ZCODE_CUA_NODE_REPL_HOST";
 // One-knob local-development bundle. Setting ZCODE_CUA_DEV_MODE implies the internal feature
 // flag (below) plus the local-helper relaxations wired in packages/services (unsigned/
 // unauthenticated local helper, dev install variant, "Dev.app" naming). It exists so a developer
 // can launch the full local CUA loop with a single env var instead of the historical four-var
-// incantation. These switches only act in unpackaged local builds; the release desktop/Helper bundle compiles them
-// off and strips them at the main->host boundary, never a runtime override for signed releases.
+// incantation. 这些开关只在未打包本地构建生效；正式 desktop/Helper bundle 会在编译期关闭并在
+// main→host 边界删除，不能用于 signed release 的 runtime override。
 export const ZCODE_CUA_DEV_MODE_ENV_KEY = "ZCODE_CUA_DEV_MODE";
 
 export type ZCodeRuntimeEnv = "development" | "production" | "test";
@@ -34,8 +38,8 @@ export function isCuaDevModeRequested(env: EnvRecord = process.env): boolean {
 }
 
 export function isZCodeCuaInternalFeatureEnabled(env: EnvRecord = process.env): boolean {
-  // CUA now ships in release builds by default (plugin staged + Helper enabled); no explicit env flag needed.
-  // DEV_MODE stays implied (one-key dev); PRODUCT_HELPER=0/off/false turns it off explicitly.
+  // CUA 现已默认打包进正式版（plugin staged + Helper enabled），不再需要显式 env flag。
+  // DEV_MODE 仍然 implied（开发一键），PRODUCT_HELPER=0/off/false 可显式关闭。
   if (isCuaDevModeRequested(env)) return true;
   const explicit = env[ZCODE_CUA_PRODUCT_HELPER_ENV_KEY]?.trim().toLowerCase();
   if (explicit === "0" || explicit === "false" || explicit === "off") return false;
@@ -59,21 +63,25 @@ const SANITIZED_RUNTIME_ENV_KEYS = [
   ZCODE_REMOTE_RUNTIME_NETWORK_AUTHORITY_ENV_KEY,
   ZCODE_REMOTE_HTTP_PROXY_ENV_KEY,
   ZCODE_REMOTE_NO_PROXY_ENV_KEY,
-  // The CUA broker socket is connection material meant only for the target zcode-cua MCP server (desktop/CLI
-  // inject it into that server's env at resolution). It must never leak via the agent's global env to other
-  // MCP servers / Bash / tool subprocesses--or a malicious MCP or prompt-injected command inside the same
-  // agent could drive the authorized Helper directly (confused deputy). Stripped from every child env here; the
-  // zcode-cua server's targeted injection spreads after buildMcpStdioEnv, so it still gets them (see adapters/mcp StdioClientTransport).
+  // CUA broker socket 是只该给目标 zcode-cua MCP server 的连接材料（由 desktop/CLI 在
+  // 解析该 server 时定向注入其 env）。绝不能随 agent 全局 env 泄漏给其它 MCP server / Bash / tool
+  // 子进程 —— 否则同 agent 内的恶意 MCP 或被 prompt-injection 触发的命令能直接驱动
+  // 已授权 Helper（confused-deputy）。这里统一从所有子进程 env 剔除；zcode-cua server 的定向
+  // env 注入在 buildMcpStdioEnv 之后 spread，因此仍能拿到（见 adapters/mcp StdioClientTransport）。
   ZCODE_CUA_BROKER_SOCKET_ENV_KEY,
-  // Legacy bearer token: the broker is identity-based today (socket + authority, no secret; see
-  // captureZCodeCuaBrokerCredentials); this process no longer produces or consumes it. Still stripped: user machines
-  // may run old Helpers that trust the bearer token, and leaking the var via the agent's global env to another
-  // MCP/Bash child would re-create the same confused deputy. Stripping an unused key is free.
+  // 遗留 bearer token：当前 broker 是 identity 模式（socket + authority，无口令，见
+  // captureZCodeCuaBrokerCredentials），本进程不再产生也不再消费它。仍然剔除，因为用户机上
+  // 可能装着旧版 Helper —— 那些版本认 bearer token，一旦这个变量随 agent 全局 env 漏给别的
+  // MCP server / Bash 子进程，同一个 confused-deputy 又成立。剔除一个已不用的键是零成本的。
   "ZCODE_CUA_PERMISSION_BROKER_TOKEN",
   "ZCODE_CUA_PERMISSION_BROKER_REFRESH_MARKER",
   "ZCODE_CUA_PLUGIN_AUTHORITY",
-  // Agent OTLP endpoint/auth/identity belong to the CLI telemetry bootstrap; keep them out of Bash, MCP, and
-  // model-tool subprocesses. sanitize captures them into a process-private map for the agent startup boundary.
+  // 官方命令端点的地址与 token 属于某一个 session，由 agent 定向注入；从父进程继承来的
+  // 值（例如嵌套运行的 agent）一律剔除，避免一个 session 拿着另一个 session 的 token。
+  ZCODE_OFFICIAL_ENDPOINT_ENV_KEY,
+  ZCODE_OFFICIAL_ENDPOINT_TOKEN_ENV_KEY,
+  // Agent OTLP Endpoint/Auth/Identity 只属于 CLI telemetry bootstrap，不能继续泄漏给
+  // Bash、MCP 或模型工具子进程。sanitize 前会捕获到本进程私有 Map，供 Agent 启动边界读取。
   "OTEL_EXPORTER_OTLP_ENDPOINT",
   "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
   "OTEL_EXPORTER_OTLP_HEADERS",
@@ -85,8 +93,8 @@ const SANITIZED_RUNTIME_ENV_KEYS = [
   "OTEL_EXPORTER_OTLP_COMPRESSION",
   "ZCODE_MODEL_TELEMETRY_ENABLED",
   "ZCODE_TELEMETRY_DEVICE_MID",
-  // Legacy identity variables are unsupported yet still stripped from every child env, so old configs cannot
-  // leak raw accounts or forgeable hashes to the host, Bash, or MCP.
+  // 历史身份变量不再受支持，但仍须从所有子进程环境剔除，避免旧配置把原始账号
+  // 或可伪造 hash 泄漏给 Host、Bash 与 MCP。
   "ZCODE_TELEMETRY_USER_ID",
   "ZCODE_TELEMETRY_USER_ID_HASH",
   "ZCODE_TELEMETRY_USER_SUBJECT_ID",
@@ -99,10 +107,12 @@ const NON_TOOL_PASSTHROUGH_RUNTIME_ENV_KEYS = [
   "NODE_ENV",
   "ELECTRON_RUN_AS_NODE",
   "NODE_NO_WARNINGS",
-  // CUA broker credentials must not be restored into Bash/tool children via tool-env-passthrough (that would bypass the stripping above).
+  // CUA broker 凭据不得经 tool-env-passthrough 恢复到 Bash/tool 子进程（否则等于绕过上面的剔除）。
   ZCODE_CUA_BROKER_SOCKET_ENV_KEY,
   "ZCODE_CUA_PERMISSION_BROKER_REFRESH_MARKER",
   "ZCODE_CUA_PLUGIN_AUTHORITY",
+  ZCODE_OFFICIAL_ENDPOINT_ENV_KEY,
+  ZCODE_OFFICIAL_ENDPOINT_TOKEN_ENV_KEY,
   ZCODE_REMOTE_RUNTIME_NETWORK_AUTHORITY_ENV_KEY,
   ZCODE_REMOTE_HTTP_PROXY_ENV_KEY,
   ZCODE_REMOTE_NO_PROXY_ENV_KEY,
@@ -139,19 +149,19 @@ interface CapturedCuaBrokerCredentials {
 let capturedCuaBrokerCredentials: Readonly<CapturedCuaBrokerCredentials> | undefined;
 const capturedZCodeAgentTelemetryEnv: Record<string, string> = {};
 
-// The sanitize above strips CUA broker socket vars from child env (confused-deputy guard--other MCP/Bash/tool
-// children must not drive the authorized Helper). But the CLI entry sanitizes process.env during bootstrap
-// before resolving the global ~/.zcode/cli/config.json `zcode-cua` server, so targeted injection would find no
-// credentials and the global zcode-cua falls back to --backend auto, making Python/uvx the TCC principal
-//(fail-open, violating "Python/uvx must never become the implicit permission owner"). So the credentials are
-// captured into process-private storage before stripping, exposed to bootstrap's targeted injection only via
-// getCapturedZCodeCuaBrokerCredentials(), never written back to any child env.
+// CUA broker socket 会被上面的 sanitize 从子进程 env 中剔除（confused-deputy 防护 —— 不能让
+// 其它 MCP server / Bash / tool 子进程直接驱动已授权 Helper）。但 CLI 入口在 bootstrap
+// 解析全局 ~/.zcode/cli/config.json 里的 `zcode-cua` server 之前就会先 sanitize process.env，导致
+// 定向注入时已经读不到凭据 → 全局 zcode-cua 回退 `--backend auto`，让 Python/uvx 成为 TCC 主体
+// （fail-open，违反 "Python/uvx must never become the implicit permission owner"）。因此在剔除前把
+// 凭据捕获进本进程私有存储，只经 getCapturedZCodeCuaBrokerCredentials() 暴露给 bootstrap 的定向
+// 注入路径，绝不写回任何子进程 env。
 function captureZCodeCuaBrokerCredentials(env: Record<string, string | undefined>): void {
   const socket = env[ZCODE_CUA_BROKER_SOCKET_ENV_KEY]?.trim();
   const pluginAuthority = env[ZCODE_CUA_PLUGIN_AUTHORITY_ENV_KEY]?.trim();
   const refreshMarker = env["ZCODE_CUA_PERMISSION_BROKER_REFRESH_MARKER"]?.trim();
-  // The connection has no secret: socket + authority (config-provenance nonce) together form the valid credential set;
-  // half a set means incomplete upstream injection or mid-rotation.
+  // 连接没有口令：socket + authority（config-provenance 随机数）同批出现才构成有效凭据组；
+  // 半组说明上游注入不完整或正在轮换。
   if (socket && pluginAuthority) {
     capturedCuaBrokerCredentials = Object.freeze({
       socket,
@@ -161,7 +171,7 @@ function captureZCodeCuaBrokerCredentials(env: Record<string, string | undefined
     return;
   }
   if (socket || pluginAuthority) {
-    // A half set means incomplete injection or rotation; drop the old snapshot and fail closed, never reuse half.
+    // 发现半组凭据说明上游注入不完整或正在轮换；清掉旧快照并 fail-closed，不能复用另一半。
     capturedCuaBrokerCredentials = undefined;
   }
 }
@@ -171,8 +181,8 @@ function captureZCodeAgentTelemetryEnv(env: Record<string, string | undefined>):
 }
 
 /**
- * Extract only the config the agent telemetry bootstrap needs. After the generic env scrub the host may
- * pass this set directly to host/agent; never merge it into Bash/MCP tool env.
+ * 只提取供 Agent telemetry bootstrap 使用的配置。宿主可在经过通用 env 清洗后，
+ * 将这组值定向传给 host/Agent；不得把它并入 Bash/MCP 的 tool env。
  */
 export function readZCodeAgentTelemetryEnv(
   env: Record<string, string | undefined>,
@@ -190,6 +200,15 @@ export function getCapturedZCodeAgentTelemetryEnv(): Record<string, string> {
   return { ...capturedZCodeAgentTelemetryEnv };
 }
 
+export function mintStandaloneZCodeCuaBrokerCredentials(): boolean {
+  if (capturedCuaBrokerCredentials) return false;
+  capturedCuaBrokerCredentials = Object.freeze({
+    socket: ZCODE_CUA_IN_PROCESS_BROKER_SOCKET,
+    pluginAuthority: globalThis.crypto.randomUUID().replaceAll("-", ""),
+  });
+  return true;
+}
+
 export function getCapturedZCodeCuaBrokerCredentials(): {
   socket: string | undefined;
   pluginAuthority: string | undefined;
@@ -200,7 +219,7 @@ export function getCapturedZCodeCuaBrokerCredentials(): {
     : { socket: undefined, pluginAuthority: undefined };
 }
 
-// Test-only reset of the in-process capture state.
+// 仅供测试重置进程内捕获状态。
 export function resetCapturedZCodeCuaBrokerCredentialsForTest(): void {
   capturedCuaBrokerCredentials = undefined;
 }

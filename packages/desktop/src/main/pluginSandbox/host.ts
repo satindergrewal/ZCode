@@ -1,16 +1,17 @@
-import type { Locale } from "@zcode/shared";
+import { resolveLocaleFromLanguageTag, toZhOrEnLocale, type Locale } from "@zcode/shared";
 import { PlatformChannels } from "@zcode/shared";
 import type { PluginSandboxHandle, PluginSandboxRegisterInput } from "@zcode/shared/mcp-apps";
 import {
   BrowserWindow,
   clipboard,
-  nativeImage,
+  ClipboardItem,
   MessageChannelMain,
   app,
   dialog,
   session as electronSession,
   webContents as electronWebContents,
   ipcMain,
+  nativeTheme,
   systemPreferences,
   type WebContents,
 } from "electron";
@@ -24,18 +25,19 @@ import type { PluginSandboxAssetSource } from "./protocol.js";
 import { createPluginSandboxRegistry } from "./registry.js";
 import { preparePluginSandboxSession } from "./session.js";
 import { sandboxCaptureSchema, scaleCaptureRect } from "./capture.js";
+import { DesktopBrowserScreenshotActivityController } from "@desktop/main/browserView/browserScreenshotActivityController.js";
 
 export interface PluginSandboxHost {
   clearBrowserData(): Promise<void>;
-  /** The host process registers via parentPort; partition session preparation completes before the handle returns. */
+  /** host 进程经 parentPort 登记；返回句柄前完成 partition session 准备。 */
   registerFromHost(input: PluginSandboxRegisterInput): PluginSandboxHandle;
-  /** desktopWindowChrome's will-attach branch. */
+  /** desktopWindowChrome 的 will-attach 分支。 */
   configureGuest(input: {
     webPreferences: Electron.WebPreferences;
     params: Record<string, string>;
     ownerWebContentsId: number;
   }): ReturnType<typeof configurePluginSandboxGuest>;
-  /** desktopWindowChrome's did-attach branch. */
+  /** desktopWindowChrome 的 did-attach 分支。 */
   attachGuest(input: { guest: WebContents; hostWebContents: WebContents; sandboxId: string }): void;
 }
 
@@ -46,26 +48,60 @@ export function getPluginSandboxHost(): PluginSandboxHost | null {
 }
 
 /**
- * Installed once after app ready: creates the registry and the two renderer-callable IPC
- * endpoints (dispose / gesture consume, validated by sender ownership).
- * The scheme's privileged registration must happen before app ready in the same call as
- * zcode-media — not here.
+ * 在 app ready 后安装一次：创建注册表、注册 renderer 可调的两条 IPC（dispose / 手势消费，按 sender 归属校验）。
+ * scheme 的 privileged 注册必须在 app ready 前、与 zcode-media 同一次调用完成，不在这里。
  */
 export function installPluginSandboxHost(input: {
   preloadPath: string;
   rendererDir: string;
   aliasDir: string;
-  /** Vite dev server URL; when set, shell assets proxy from it (see PluginSandboxAssetSource). */
+  /** vite dev server 地址；有值时 shell 资源从它代理（见 PluginSandboxAssetSource）。 */
   devServerUrl?: string;
   logger?: { warn: (...args: unknown[]) => void; info?: (...args: unknown[]) => void };
   registry?: PluginSandboxRegistryPort;
-  /** Registry capacity (default 64); e2e L05 uses 1 to verify quota rejection. */
+  /** 注册表容量（缺省 64）；e2e L05 用 1 验证配额拒绝。 */
   registryMaxEntries?: number;
+  /** 当前界面语言；权限确认框跟随界面语言而不是系统语言（未注入时才回退系统语言）。 */
+  getApplicationLocale?: () => Locale;
 }): PluginSandboxHost {
   if (installedHost) return installedHost;
   const detachByKey = new Map<string, () => void>();
   const watchedOwners = new Set<number>();
   const guests = new Map<string, WebContents>();
+  const activity = new DesktopBrowserScreenshotActivityController({
+    fromId: (id) => BrowserWindow.fromId(id),
+    fromWebContentsId: (id) => electronWebContents.fromId(id) ?? null,
+    log: (message) => input.logger?.warn(message),
+  });
+  const executions = new Map<string, { lease?: ReturnType<typeof activity.acquire> }>();
+  const releaseExecution = (sandboxId: string) => {
+    executions.get(sandboxId)?.lease?.release();
+    executions.delete(sandboxId);
+  };
+  const syncExecution = (sandboxId: string) => {
+    const state = executions.get(sandboxId);
+    const guest = guests.get(sandboxId);
+    if (!state || state.lease || !guest || guest.isDestroyed() || guest.isLoadingMainFrame())
+      return;
+    const owner = guest.hostWebContents;
+    const win = owner && BrowserWindow.fromWebContents(owner);
+    if (!win) return;
+    state.lease = activity.acquire({
+      windowId: win.id,
+      webContentsId: guest.id,
+      requestId: sandboxId,
+      reason: "plugin-execution",
+    });
+    // 隐藏页面仅需低频推进；不能全局关闭 backgroundThrottling，否则同窗空闲 guest 也会跑帧。
+    state.lease?.markPrepared?.();
+    state.lease?.invalidated?.addEventListener(
+      "abort",
+      () => {
+        if (executions.get(sandboxId) === state) releaseExecution(sandboxId);
+      },
+      { once: true },
+    );
+  };
   const stopping = new WeakMap<WebContents, Promise<void>>();
   const partitions = new Set<string>();
   let clearing = false;
@@ -78,9 +114,8 @@ export function installPluginSandboxHost(input: {
     if (guest.isDestroyed()) return Promise.resolve();
     const existing = stopping.get(guest);
     if (existing) return existing;
-    // In Electron 41, close on an attached guest destroys only the wrapper; the iframe can
-    // still write storage. Navigate to a native blank page first to really drop the old
-    // document; do not guess via destroyed or delays that the page has stopped.
+    // Electron 41 的 attached guest.close 只销毁包装对象，iframe 仍可写存储。
+    // 先完成原生空白页导航，真正移除旧文档；不用 destroyed 或延时猜测页面已经停止。
     const stopped = Promise.resolve().then(async () => {
       if (guest.isDestroyed()) return;
       const allowUnload = (event: Electron.Event) => event.preventDefault();
@@ -88,8 +123,7 @@ export function installPluginSandboxHost(input: {
       try {
         await guest.loadURL("about:blank");
       } catch (error) {
-        // Removing the webview from the renderer or closing the owner aborts navigation; the
-        // document is already released by then.
+        // Renderer 移除 webview / owner 关闭时会中止导航，此时实际文档已释放。
         if (!guest.isDestroyed()) throw error;
       } finally {
         guest.removeListener("will-prevent-unload", allowUnload);
@@ -102,15 +136,14 @@ export function installPluginSandboxHost(input: {
     stopping.set(guest, stopped);
     return stopped;
   };
-  // The partition is persistent and isolated per trusted app identity: dispose closes the guest
-  // and ports, keeps the protocol handler and storage; storage cleanup uses the existing
-  // clear-all-data entry.
+  // partition 持久且按可信 App 身份隔离：dispose 关闭 guest 和端口，
+  // 不撤 protocol handler、不清存储；存储清理走已有清除所有数据入口。
   const onDispose = (record: PluginSandboxRecord) => {
+    releaseExecution(record.sandboxId);
     detachByKey.get(record.sandboxId)?.();
     detachByKey.delete(record.sandboxId);
     const guest = guests.get(record.sandboxId);
-    // Retain the guest until fully stopped: clear-data must be able to wait on an instance
-    // already entering dispose.
+    // 保留 guest 到真正停止：清除数据必须能等待已经进入 dispose 的旧实例。
     if (guest)
       void stopGuest(guest).catch((error: unknown) =>
         input.logger?.warn("[plugin-sandbox] guest stop failed", String(error)),
@@ -123,10 +156,10 @@ export function installPluginSandboxHost(input: {
       ...(input.registryMaxEntries !== undefined ? { maxEntries: input.registryMaxEntries } : {}),
     });
 
-  // Page browser-permission gate: the confirm dialog is native, parented by the host window that
-  // registered the sandbox; the page cannot forge it.
+  // 页面浏览器权限闸门：确认框由 main 原生弹出，父窗口是登记该沙箱的宿主窗口，页面无法伪造。
+  // 确认框文案只有中英两套：中文界面用中文，其它界面语言用英文。
   const resolveLocale = (): Locale =>
-    app.getLocale().toLowerCase().startsWith("zh") ? "zh-CN" : "en-US";
+    toZhOrEnLocale(input.getApplicationLocale?.() ?? resolveLocaleFromLanguageTag(app.getLocale()));
   const permissions = createPluginSandboxPermissionGate({
     registry,
     async prompt({ record, permissions: pending }) {
@@ -193,8 +226,7 @@ export function installPluginSandboxHost(input: {
       if (!owner || owner.isDestroyed()) throw new Error("MCP App window is no longer available");
       const handle = registry.register(registerInput);
       partitions.add(handle.partition);
-      // Registrations prepared but not yet attached still belong to the window; close and
-      // clear-data must not miss them.
+      // prepare 后尚未挂载的登记也属于窗口；关闭和清除数据不能漏掉它们。
       if (!watchedOwners.has(owner.id)) {
         watchedOwners.add(owner.id);
         owner.once("destroyed", () => {
@@ -207,9 +239,11 @@ export function installPluginSandboxHost(input: {
         registry,
         assets,
         permissions,
+        // 应用主题经 setTitleBarTheme 同步到 nativeTheme（跟随系统时为 system），这里读到的就是当前生效主题。
+        resolveInitialTheme: () => (nativeTheme.shouldUseDarkColors ? "dark" : "light"),
         logger: input.logger,
       });
-      // One line per sandbox registration, for tri-segment renderer/host/main handshake tracing.
+      // 每个沙箱登记一次一条，供排 renderer / host / main 三段握手用。
       input.logger?.info?.("[plugin-sandbox] registered", {
         sandboxId: handle.sandboxId,
         initId: handle.initId,
@@ -233,11 +267,16 @@ export function installPluginSandboxHost(input: {
         return;
       }
       guests.set(sandboxId, guest);
+      // dom-ready / did-finish-load 回调时仍可能处于 loading，早到的活动请求会被上面的守卫跳过。
+      // 以真正停止加载的事件承接待处理请求，不能依赖插件或 session 再发一次活动请求。
+      guest.on("did-stop-loading", () => syncExecution(sandboxId));
       guest.once("destroyed", () => {
-        if (guests.get(sandboxId) === guest) guests.delete(sandboxId);
+        if (guests.get(sandboxId) === guest) {
+          releaseExecution(sandboxId);
+          guests.delete(sandboxId);
+        }
       });
-      // H14: when the host webContents is destroyed (window closed/crash), release every
-      // registration it owns; hook each owner once.
+      // H14：宿主 webContents 销毁（窗口关闭 / 崩溃）时释放它名下全部登记；每个 owner 只挂一次。
       if (!watchedOwners.has(hostWebContents.id)) {
         watchedOwners.add(hostWebContents.id);
         const ownerId = hostWebContents.id;
@@ -262,6 +301,31 @@ export function installPluginSandboxHost(input: {
   };
 
   ipcMain.handle(PlatformChannels.PluginSandboxOwnerWebContentsId, (event) => event.sender.id);
+  ipcMain.handle(
+    PlatformChannels.PluginSandboxExecutionActive,
+    (event, sandboxId: unknown, initId: unknown, active: unknown) => {
+      if (
+        typeof sandboxId !== "string" ||
+        typeof initId !== "number" ||
+        typeof active !== "boolean"
+      )
+        throw new Error("Invalid sandbox execution request");
+      const record = registry.get(sandboxId);
+      if (
+        !record ||
+        record.ownerWebContentsId !== event.sender.id ||
+        record.initId !== initId ||
+        record.contentKind === "gen-ui"
+      )
+        throw new Error("Sandbox execution is no longer available");
+      if (!active) {
+        releaseExecution(sandboxId);
+        return;
+      }
+      if (!executions.has(sandboxId)) executions.set(sandboxId, {});
+      syncExecution(sandboxId);
+    },
+  );
   ipcMain.handle(PlatformChannels.PluginSandboxCopyImage, async (event, value: unknown) => {
     const request = sandboxCaptureSchema.parse(value);
     const record = registry.get(request.sandboxId);
@@ -277,23 +341,22 @@ export function installPluginSandboxHost(input: {
       guests.get(request.sandboxId) === guest;
     if (!isCurrent() || !guest) throw new Error("Sandbox capture is no longer available");
     const captured = await guest.capturePage();
-    // The page may be released or regenerated during capture; a stale request must not write
-    // the wrong page's image to the clipboard.
+    // 截图期间页面可能释放或换代；旧请求不得把错误页面的图像写入剪贴板。
     if (!isCurrent()) throw new Error("Sandbox capture is no longer available");
     const cropped = captured.crop(scaleCaptureRect(request, captured.getSize()));
-    clipboard.writeImage(
-      process.platform === "win32"
-        ? nativeImage.createFromBitmap(cropped.toBitmap(), cropped.getSize())
-        : cropped,
-    );
+    // Electron 44 移除同步 writeImage；以 PNG 保留图像编码，等待原生写入后才确认复制成功。
+    await clipboard.write([
+      new ClipboardItem({
+        "image/png": new Blob([Uint8Array.from(cropped.toPNG())], { type: "image/png" }),
+      }),
+    ]);
   });
   ipcMain.handle(
     PlatformChannels.PluginSandboxDispose,
     (event, sandboxId: unknown, initId: unknown) => {
       if (typeof sandboxId !== "string") return;
       const record = registry.get(sandboxId);
-      // Only the host window that registered a sandbox may dispose it; other senders are
-      // silently ignored.
+      // 只有登记时的宿主窗口能释放自己的沙箱；其他 sender 静默忽略。
       if (!record || record.ownerWebContentsId !== event.sender.id) return;
       input.logger?.info?.("[plugin-sandbox] dispose requested", {
         sandboxId,
@@ -302,7 +365,7 @@ export function installPluginSandboxHost(input: {
       });
       registry.dispose(sandboxId, typeof initId === "number" ? initId : undefined);
       const guest = guests.get(sandboxId);
-      // A late dispose with a stale initId must not stop a still-valid registration.
+      // 旧 initId 的迟到 dispose 不能停止仍有效的登记。
       if (guest && !registry.get(sandboxId)) return stopGuest(guest);
     },
   );

@@ -1,10 +1,11 @@
+import { formatBotInputClientId, isAuxiliarySessionKind } from "@zcode/shared";
 import { createBotTopicAdmission } from "#src/zcode-agent/botTopicAdmission.js";
 import {
   readBotGroupRuntimeSnapshot,
   waitBotGroupExecutionEnd,
 } from "#src/zcode-agent/groupRuntimeSnapshot.js";
 import { uploadBotGroupAttachments } from "./groupAttachmentUpload.js";
-/* oxlint-disable eslint(max-lines) -- Migration period: the legacy task projection to ZCode session protocol adapter lives in this one facade. */
+/* oxlint-disable eslint(max-lines) -- 迁移期需要在一个门面里集中维护旧 task projection 到 ZCode session 的协议适配。 */
 import { createHash, randomUUID } from "node:crypto";
 import { createZCodeAgentConnectionScope } from "#src/zcode-agent/zcodeAgentConnectionScope.js";
 import { existsSync, readFileSync } from "node:fs";
@@ -33,12 +34,13 @@ import {
   collectZCodeBackgroundTaskNotificationsByToolUseId,
   mergeZCodeBackgroundTaskControlItems,
   parseZCodeBackgroundTaskControlItems,
-  parseZCodeBackgroundTaskNotificationText,
+  parseZCodeBackgroundTaskNotifications,
   parseModelPickerValue as parseSharedModelSelection,
   resolveWorkspaceKey,
   resolveZCodeVisibleSessionTitle,
   textFromZCodeMessageParts,
   ZCODE_AGENT_PROVIDER,
+  zcodeBackgroundTaskNotificationFailureText,
   zcodeBackgroundTaskNotificationToolUpdateStatus,
   appendZCodeStreamingToolInputDelta,
   buildZCodeStreamingToolInputPreview,
@@ -151,7 +153,11 @@ import type {
   ZCodeTaskIndexTerminalEvent,
 } from "./zcodeTaskIndexSyncer.js";
 import { readModelTrajectory } from "./modelTrajectory.js";
-import { errorAttributionSchema, type CommandPayloadMap } from "@zcode/shared/zcode-protocol-v4";
+import {
+  errorAttributionSchema,
+  type CommandAck,
+  type CommandPayloadMap,
+} from "@zcode/shared/zcode-protocol-v4";
 import {
   assertV4CommandAckOk,
   createHostCommandEnvelope,
@@ -163,7 +169,6 @@ import {
 } from "#src/paths.js";
 import { claudeNativeSessionImportRepo } from "#src/session/claude-native/claudeNativeSessionImportRepo.js";
 import { importClaudeNativeSessions } from "#src/session/claude-native/claudeNativeSessionImportService.js";
-import { buildImportedClaudeTaskId } from "#src/session/claude-native/buildImportedClaudeTaskFile.js";
 import { repairImportedClaudeSessionSnapshot } from "#src/session/claude-native/importedClaudeHistoryRepair.js";
 import { safeParseLegacyTaskSessionFile } from "#src/session/legacyTaskSessionFile.js";
 import {
@@ -179,20 +184,11 @@ import {
 import type { CuaProductMcpServerResolver } from "#src/cua-permission-broker/index.js";
 import { registerMemoryDiagnosticsProvider } from "#src/memoryDiagnostics.js";
 
-interface TaskOverlay {
-  archived?: boolean;
-  deleted?: boolean;
-  pinned?: boolean;
-  title?: string;
-  unreadAt?: number;
-}
-
 interface CreateZCodeTaskServiceAdapterOptions {
   zcodeAgentService: IZCodeAgentService;
   taskIndexRepo?: TaskIndexRepo;
-  // The syncer now owns the workspace emitter and broadcast entry; the adapter must share
-  // the same instance, or desktop-continuous and task-adapter event subscriptions split in
-  // two and the UI misses events.
+  // syncer 现在持有 workspace emitter 和 broadcast 入口，adapter 必须共用同一实例，
+  // 否则 desktop-continuous 路径和 task adapter 路径的事件订阅会分裂成两份，UI 收不全。
   taskIndexSyncer: ZCodeTaskIndexSyncer;
   settingService?: Pick<ISettingService, "get">;
   cuaProductMcpServerResolver?: CuaProductMcpServerResolver;
@@ -207,6 +203,7 @@ interface TaskTarget {
 }
 
 interface TaskTargetWithMcpServers extends TaskTarget {
+  additionalDirectories?: string[];
   model?: string;
   thoughtLevel?: string;
   mcpServers?: ZCodeAgentMcpServer[];
@@ -227,16 +224,6 @@ const EXIT_PLAN_MODE_TOOL_NAME = "ExitPlanMode";
 const EXIT_PLAN_MODE_APPROVAL_QUESTION = "Review this implementation plan.";
 const EXIT_PLAN_MODE_APPROVAL_APPROVE = "approve";
 
-function sameModelSelection(
-  left: ModelSelection | undefined,
-  right: ModelSelection | undefined,
-): boolean {
-  return (
-    left?.providerId === right?.providerId &&
-    left?.modelId === right?.modelId &&
-    left?.options?.reasoningLevel === right?.options?.reasoningLevel
-  );
-}
 const MAX_LIVE_TOOL_PROJECTION_TASKS = 128;
 const MAX_LIVE_TOOL_PROJECTION_TOOLS_PER_TASK = 2000;
 
@@ -264,9 +251,8 @@ function resolveZCodeAgentCurrentLogFilePath(now = new Date()): string {
 export function createZCodeTaskServiceAdapter(
   options: CreateZCodeTaskServiceAdapterOptions,
 ): IZCodeTaskService {
-  // Bots used to bypass the connection facade, leaving real attachment admission without a
-  // trusted identity; reuse one scope per bot so attachments, commands, and reconciliation
-  // share the connection, without changing desktop or phone transports.
+  // Bot 原来绕过连接 facade，导致真实附件 admission 缺少可信身份；复用既有 scope，
+  // 同一 Bot 接入的附件、命令及对账共用连接，不改变桌面与手机各自的传输模式。
   const botConnectionScopes = new Map<string, ReturnType<typeof createZCodeAgentConnectionScope>>();
   function botAgent(workspace: ZCodeAgentWorkspaceTarget) {
     const key = JSON.stringify([resolveWorkspaceKey(workspace), workspace.remoteSessionId ?? ""]);
@@ -284,7 +270,6 @@ export function createZCodeTaskServiceAdapter(
   const errorEmitter = new Emitter<ZCodeError>();
   const taskEmitters = new Map<string, Emitter<ZCodeStreamEvent>>();
   const globalTaskEmitters = new Map<string, Emitter<ZCodeStreamEvent>>();
-  const overlays = new Map<string, TaskOverlay>();
   const taskTargets = new Map<string, TaskTarget>();
   const topicAdmission = createBotTopicAdmission();
   const runtimeCommands = new Map<string, ZCodeTaskRuntimeCommand[]>();
@@ -297,19 +282,18 @@ export function createZCodeTaskServiceAdapter(
   const liveToolProjectionsByTaskKey = new Map<string, Map<string, LiveToolProjection>>();
   let liveToolProjectionOrder = 0;
   const legacySnapshotTaskKeys = new Set<string>();
-  // Memory diagnostics counters (docs/monitoring/memory-diagnostics-log.md): read-only
-  // sizes of the per-task maps the audit found leaking on closeTask/deleteTask.
+  // 内存诊断计数器（docs/monitoring/memory-diagnostics-log.md）：对应审计里 deleteTask
+  // 不清理的 per-task 表，只读 size。
   const memoryDiagnostics = registerMemoryDiagnosticsProvider("task", () => ({
     runtimeCommands: runtimeCommands.size,
     toolMemoryTasks: toolProjectionMemoryByTaskKey.size,
     taskEmitters: taskEmitters.size,
-    overlays: overlays.size,
   }));
   const taskIndexRepo = options.taskIndexRepo ?? new TaskIndexRepo();
   const taskIndexSyncer = options.taskIndexSyncer;
 
-  // notifySyncerSession used to treat the syncer as optional; it is now a required ctor
-  // arg, so call it directly instead of null-checking at every callsite.
+  // 之前 adapter 自带 notifySyncerSession 时把 syncer 视为可选；现在 syncer 是构造必填项，
+  // 简化为直接调用，避免每个 callsite 都做空判断。
   function notifySyncerSession(target: TaskTarget): void {
     taskIndexSyncer.ensureSessionSubscription({
       workspacePath: target.workspacePath,
@@ -333,16 +317,15 @@ export function createZCodeTaskServiceAdapter(
     toolDenylist?: string[];
   }): string[] | undefined {
     const toolDenylist = new Set(params.toolDenylist);
-    // The persisted cronAutomationId is not the current turn's execution identity; after a
-    // scheduled run, user edits to the schedule in the same session would never see
-    // CronUpdate again. Permissions must use only this turn's automationId; cronAutomationId
-    // stays ownership/UI-display only.
+    // 持久化的 cronAutomationId 不能当成当前 turn 的执行身份，否则定时任务
+    // 跑过一次后，用户在同一会话主动修改调度也永久看不到 CronUpdate。权限必须只看本轮
+    // automationId；cronAutomationId 仅保留任务归属和 UI 展示语义。
     if (params.automationId) {
       for (const toolName of AUTOMATION_MUTATION_TOOL_NAMES) {
         toolDenylist.add(toolName);
       }
     }
-    // Hide OffPeakCreate on idle-dispatch turns; kept separate from the automation branch (cron turns pass).
+    // 闲时派发轮纵深隐藏 OffPeakCreate；不与 automation 分支合并（cron 轮放行）。
     if (params.offPeakTaskId) {
       for (const toolName of OFF_PEAK_MUTATION_TOOL_NAMES) {
         toolDenylist.add(toolName);
@@ -396,14 +379,13 @@ export function createZCodeTaskServiceAdapter(
     const key = taskKey(params);
     const activeRunId = activePromptInputIds.get(key);
     if (!activeRunId) {
-      // By the time a phone owner command reaches the host, the task may already be terminal.
-      // Without an active run, do not enqueue the stale command or the desktop shared host
-      // would re-send old input.
+      // 手机端 owner command 到达 host 时，task 可能已经终态收口。
+      // 没有 active run 时不能再把旧 command 写入 host 队列，否则会在桌面 shared host 上误发旧输入。
       throw createTaskOwnerCommandError("No active task owner.", "NO_ACTIVE_TASK_OWNER");
     }
     if (activeRunId !== ownerRunId) {
-      // ownerRunId is the stale-guard boundary for remote-control requests: enqueue/promote
-      // from an old run must not touch the current task command queue.
+      // ownerRunId 是远控请求的 stale 防护边界。
+      // 旧 run 的 enqueue/promote 不能修改当前 task command queue。
       throw createTaskOwnerCommandError("Stale task owner command.", "STALE_TASK_OWNER_COMMAND");
     }
   }
@@ -422,21 +404,20 @@ export function createZCodeTaskServiceAdapter(
       clientMode?: ZCodeTaskClientMode;
       logReason?: string;
       modelSelection?: CommandPayloadMap["sendText"]["modelSelection"];
+      modelSelectionBasis?: CommandPayloadMap["sendText"]["modelSelectionBasis"];
       modelExecution?: CommandPayloadMap["sendText"]["modelExecution"];
     } & ZCodeBackgroundTurnAttribution,
-  ): Promise<void> {
+  ): Promise<CommandAck | undefined> {
     const startedAt = Date.now();
     notifySyncerSession(target);
-    // Live tool projection exists only to settle the current run's terminal state.
-    // Clear the previous turn's live-only subtools on new input, or later snapshots append
-    // old tools to the tail of the new reply.
+    // live tool projection 只用于当前运行的终态收口。
+    // 新输入开始时必须清掉上一轮 live-only 子工具，避免后续 snapshot 把旧工具补到新回复尾部。
     clearLiveToolProjection(target);
     clearStreamingToolInputCache(target);
-    // The ZCode task wrapper still names this field traceId, but here it is a single-input
-    // inputId. Record it up front so the UI can settle terminals per input turn when ZCode
-    // session events project back.
+    // ZCode task wrapper 的字段仍叫 traceId，但这里语义已经是单次输入 inputId。
+    // 先记录 inputId，后续 ZCode session 事件回投 ZCode Agent 时才能让 UI 终态按输入轮次收口。
     activePromptInputIds.set(taskKey(target), params.traceId);
-    logger.info(params.traceId, "ZCode task facade sendPrompt start", {
+    logger.info(params.traceId, "ZCode task facade sendPrompt 开始", {
       attachmentCount: params.attachments?.length ?? 0,
       queryId: params.queryId ?? null,
       reason: params.logReason ?? "direct",
@@ -448,11 +429,13 @@ export function createZCodeTaskServiceAdapter(
     });
     try {
       const promptToolDenylist = resolvePromptToolDenylist(params);
+      // 附件旧路径没有 v4 ACK，保持 undefined。
+      let ack: CommandAck | undefined;
       if (params.attachments?.length) {
-        // Legacy (attachment command surface): v4 sendText attachments use the attachmentRef
-        // reference model and upload/staging commands are not modeled yet (same CLI ruling in
-        // fork-edit-retry.ts). Keep legacy session/send for attachments so phone replayable
-        // image/file input does not regress; endgame = the v4 attachment command surface.
+        // 遗留（附件命令面）：v4 sendText 的 attachments 是 attachmentRef 引用模型，
+        // 上传/寄存命令面尚未建模（CLI 侧 fork-edit-retry.ts 同款裁决“附件命令面后续”）。
+        // 带附件输入保留旧 session/send，避免手机 replayable 图片/文件输入回归；
+        // 过渡归宿 = v4 附件命令面（届时由 v4 sendText 承接）。
         await options.zcodeAgentService.sendPrompt({
           workspacePath: target.workspacePath,
           workspaceIdentity: target.workspaceIdentity,
@@ -465,8 +448,9 @@ export function createZCodeTaskServiceAdapter(
           attachments: params.attachments.map((attachment) => ({
             ...attachment,
           })),
-          // The attachment fallback only changes payload transport; never drop the resolved model or execution scope.
+          // 附件回退只改变载荷传输，不得丢掉本次已解析的模型或执行范围。
           modelSelection: params.modelSelection,
+          modelSelectionBasis: params.modelSelectionBasis,
           modelExecution: params.modelExecution,
           ...turnAttributionOf(params),
           toolDenylist: promptToolDenylist,
@@ -474,13 +458,12 @@ export function createZCodeTaskServiceAdapter(
           ...(params.clientMode ? { clientMode: params.clientMode } : {}),
         });
       } else {
-        // The send main path converges on v4 sendText. Idempotency key inputId->commandId
-        // alignment: the CLI starts the turn with commandId as inputId so terminal event
-        // inputId reconciles with the host command queue traceId
-        // (completeRuntimeCommandByInputId unchanged). heldQueueDisposition=keepQueueAndSend:
-        // legacy session/send had no held-choice gate; replayable no-interaction paths keep
-        // the equivalent send-now-leave-queue behavior.
-        const ack = await options.zcodeAgentService.sendConversationCommandV4({
+        // send 主路径收敛 v4 sendText。幂等键 inputId→commandId 对齐：
+        // CLI 侧以 commandId 为 inputId 起 turn，终态事件 inputId 才能与 host command
+        // queue 的 traceId 对账（completeRuntimeCommandByInputId 语义不变）。
+        // heldQueueDisposition=keepQueueAndSend：旧 session/send 没有 held choice 闸门，
+        // replayable 无人机交互路径按“立即发送、不动队列”等价老语义。
+        const sendAck = await options.zcodeAgentService.sendConversationCommandV4({
           workspacePath: target.workspacePath,
           workspaceIdentity: target.workspaceIdentity,
           ...(target.remoteSessionId ? { remoteSessionId: target.remoteSessionId } : {}),
@@ -491,6 +474,9 @@ export function createZCodeTaskServiceAdapter(
               text: params.content,
               heldQueueDisposition: "keepQueueAndSend",
               ...(params.modelSelection ? { modelSelection: params.modelSelection } : {}),
+              ...(params.modelSelectionBasis
+                ? { modelSelectionBasis: params.modelSelectionBasis }
+                : {}),
               ...(params.modelExecution ? { modelExecution: params.modelExecution } : {}),
               ...turnAttributionOf(params),
               ...(params.botDeliveryTarget ? { botDeliveryTarget: params.botDeliveryTarget } : {}),
@@ -501,9 +487,11 @@ export function createZCodeTaskServiceAdapter(
             clientId: params.clientId,
           }),
         });
-        assertV4CommandAckOk("sendText", ack, `session=${target.taskId}`);
+        // 调用方需要区分 accepted 与 duplicate：duplicate 不会开新一轮，也没有终态事件。
+        ack = assertV4CommandAckOk("sendText", sendAck, `session=${target.taskId}`);
       }
       logger.info(params.traceId, "ZCode task facade sendPrompt ACK", {
+        ackStatus: ack?.status ?? null,
         durationMs: Date.now() - startedAt,
         queryId: params.queryId ?? null,
         reason: params.logReason ?? "direct",
@@ -512,9 +500,10 @@ export function createZCodeTaskServiceAdapter(
         workspaceKey: resolveWorkspaceKey(target),
         workspacePath: target.workspacePath,
       });
+      return ack;
     } catch (error) {
       activePromptInputIds.delete(taskKey(target));
-      logger.warn(params.traceId, "ZCode task facade sendPrompt failed", {
+      logger.warn(params.traceId, "ZCode task facade sendPrompt 失败", {
         durationMs: Date.now() - startedAt,
         error: error instanceof Error ? error.message : String(error),
         queryId: params.queryId ?? null,
@@ -614,10 +603,10 @@ export function createZCodeTaskServiceAdapter(
     if (!command) {
       return;
     }
-    // Phone host commands must stay running after the sendPrompt ACK, or a phone refresh
-    // loses the send-started pendingCommands. Remove from the host queue on real terminal only.
+    // 手机 host command 在 sendPrompt ACK 后仍要保持 running，
+    // 否则手机刷新拿不到“已开始发送”的 pendingCommands。只有真实终态到达后才能从 host 队列移除。
     removeRuntimeCommand(params, command.commandId);
-    logger.info(command.traceId, "ZCode task command terminal settled", {
+    logger.info(command.traceId, "ZCode task command 终态收口", {
       commandId: command.commandId,
       terminalType,
       taskId: params.taskId,
@@ -652,7 +641,7 @@ export function createZCodeTaskServiceAdapter(
     }
 
     const runningCommand = markRuntimeCommandRunning(params, command);
-    logger.info(runningCommand.traceId, "ZCode task command drain start", {
+    logger.info(runningCommand.traceId, "ZCode task command drain 开始", {
       commandId: runningCommand.commandId,
       queryId: runningCommand.queryId ?? null,
       reason,
@@ -671,13 +660,13 @@ export function createZCodeTaskServiceAdapter(
         ...turnAttributionOf(
           runningCommand.automationId ? { automationId: runningCommand.automationId } : {},
         ),
-        // Keep the phone submitter clientId in the v4 sendText envelope (pendingCommands display and idempotency key by submitter).
+        // v4 sendText 信封保留手机提交端 clientId（pendingCommands 展示与幂等表按提交端区分）。
         clientId: runningCommand.clientId,
         logReason: "host-command-drain",
       });
     } catch (error) {
       markRuntimeCommandFailed(params, runningCommand, error);
-      logger.warn(runningCommand.traceId, "ZCode task command drain failed", {
+      logger.warn(runningCommand.traceId, "ZCode task command drain 失败", {
         commandId: runningCommand.commandId,
         error: error instanceof Error ? error.message : String(error),
         reason,
@@ -693,7 +682,7 @@ export function createZCodeTaskServiceAdapter(
     try {
       await drainRuntimeCommands(params, reason);
     } catch (error) {
-      logger.warn(undefined, "ZCode task command drain scheduling failed", {
+      logger.warn(undefined, "ZCode task command drain 调度失败", {
         error: error instanceof Error ? error.message : String(error),
         reason,
         taskId: params.taskId,
@@ -872,10 +861,9 @@ export function createZCodeTaskServiceAdapter(
     return {
       ...liveTool,
       ...snapshotTool,
-      // Terminal snapshots come from parent session message parts and may lack the live
-      // mirror's subagent parentToolCallId/raw/output. Treat the snapshot as terminal truth
-      // while keeping the parentage and large fields from live events, so the tool tree
-      // survives task_complete instead of being overwritten.
+      // 终态 snapshot 来自父 session message parts，可能没有 live mirror 的
+      // subagent parentToolCallId/raw/output。这里把 snapshot 作为终态事实源，同时保留
+      // live 协议事件已经提供的父子归属和大字段，避免 task_complete 后工具树被覆盖丢失。
       input: snapshotTool.input ?? liveTool.input,
       output: snapshotTool.output ?? liveTool.output,
       raw: mergeToolRaw(snapshotTool.raw, liveTool.raw),
@@ -995,7 +983,7 @@ export function createZCodeTaskServiceAdapter(
     }
 
     if (changed) {
-      logger.debug(undefined, "ZCode snapshot merged live tool projection", {
+      logger.debug(undefined, "ZCode snapshot 合并 live tool projection", {
         event: "zcode_task.snapshot.live_tool_projection.merged",
         liveToolCount: liveTools.length,
         mergedToolCount,
@@ -1011,9 +999,9 @@ export function createZCodeTaskServiceAdapter(
     const existing = taskTargets.get(params.taskId);
     taskTargets.set(params.taskId, {
       ...params,
-      // cronAutomationId is the session's sticky ownership marker for UI grouping; it does
-      // not affect the current turn's tool permissions. Keep the authoritative value when
-      // resume/onDynamicTaskEvent omit it; only rememberIndexedTaskMeta may set or clear it.
+      // cronAutomationId 是会话的 sticky 归属标记，供 UI 展示和任务关联使用，不参与当前
+      // turn 的工具权限。resume/onDynamicTaskEvent 等入口不带值时仍需保留权威归属；明确设置
+      // 或清除只能走 rememberIndexedTaskMeta。
       cronAutomationId: params.cronAutomationId ?? existing?.cronAutomationId,
     });
   }
@@ -1026,14 +1014,6 @@ export function createZCodeTaskServiceAdapter(
       });
     }
     return target;
-  }
-
-  function getOverlay(params: {
-    workspacePath: string;
-    workspaceIdentity?: string;
-    taskId: string;
-  }) {
-    return overlays.get(taskKey(params)) ?? {};
   }
 
   function getToolProjectionMemory(params: TaskTarget): ZCodeToolProjectionMemory {
@@ -1050,21 +1030,8 @@ export function createZCodeTaskServiceAdapter(
     toolProjectionMemoryByTaskKey.get(taskKey(params))?.streamingToolInputById?.clear();
   }
 
-  function setOverlay(
-    params: {
-      workspacePath: string;
-      workspaceIdentity?: string;
-      taskId: string;
-    },
-    patch: Partial<TaskOverlay>,
-  ) {
-    const key = taskKey(params);
-    overlays.set(key, { ...overlays.get(key), ...patch });
-  }
-
-  // The workspace emitter moved up into the syncer; the adapter gets the shared emitter via
-  // the syncer so task-adapter and desktop-continuous paths share one subscription and the
-  // UI misses nothing.
+  // Bugfix: workspace emitter 已上提到 syncer，adapter 通过 syncer 获取共享 emitter，
+  // 保证 task adapter 路径和 desktop-continuous 路径走同一份订阅，UI 不会漏事件。
   function getWorkspaceEmitter(workspace: WorkspaceEventInput): Emitter<ZCodeWorkspaceEvent> {
     return taskIndexSyncer.getWorkspaceEmitter(workspace);
   }
@@ -1093,9 +1060,9 @@ export function createZCodeTaskServiceAdapter(
     getGlobalTaskEmitter(params.taskId).fire(event);
   }
 
-  // Delegate to the syncer so task metadata changes (archive/rename/pin/delete) and the
-  // desktop-continuous path (turn.completed etc.) share one broadcast channel.
-  // Design correction: reason is required; emit sites must declare the change kind.
+  // 委托到 syncer，让 archive/rename/pin/delete 等 task 元数据变更和
+  // desktop-continuous 路径（turn.completed 等）走同一条广播通道。
+  // 设计修正：reason 必填，发射点必须声明变更类别。
   function emitWorkspaceTaskListChanged(
     params: {
       workspacePath: string;
@@ -1120,67 +1087,6 @@ export function createZCodeTaskServiceAdapter(
     });
   }
 
-  async function readTaskAutoArchiveConfig(): Promise<{
-    olderThanDays: number;
-  } | null> {
-    if (!options.settingService) {
-      return null;
-    }
-    try {
-      const settings = await options.settingService.get();
-      if (!settings.taskAutoArchiveEnabled) {
-        return null;
-      }
-      return {
-        olderThanDays: settings.taskAutoArchiveOlderThanDays ?? 7,
-      };
-    } catch (error) {
-      logger.warn(undefined, "Auto-archive settings read failed; skipping this round", error);
-      return null;
-    }
-  }
-
-  async function runWorkspaceTaskAutoArchive(
-    scopes: Array<{ workspacePath: string; workspaceIdentity?: string }>,
-  ): Promise<void> {
-    if (scopes.length === 0) {
-      return;
-    }
-    const config = await readTaskAutoArchiveConfig();
-    if (!config) {
-      return;
-    }
-    const seenWorkspaceKeys = new Set<string>();
-    let archivedCount = 0;
-    for (const scope of scopes) {
-      const key = resolveWorkspaceKey(scope);
-      if (seenWorkspaceKeys.has(key)) {
-        continue;
-      }
-      seenWorkspaceKeys.add(key);
-      // Auto-archive covers every existing task by workspace/age/completion, including history hidden from lists.
-      const archivedTasks = await taskIndexRepo.archiveStaleTasks({
-        workspacePath: scope.workspacePath,
-        workspaceIdentity: scope.workspaceIdentity,
-        olderThanDays: config.olderThanDays,
-      });
-      archivedCount += archivedTasks.length;
-      for (const task of archivedTasks) {
-        setOverlay(task, { archived: true });
-        rememberIndexedTaskMeta(task);
-        // Ownership change (auto-archive): keep the task_meta_changed membership-refetch
-        // convergence for now.
-        emitWorkspaceTaskListChanged(task, task, "task_meta_changed");
-      }
-    }
-    if (archivedCount > 0) {
-      logger.info(
-        undefined,
-        `Auto-archived old tasks count=${archivedCount} olderThanDays=${config.olderThanDays}`,
-      );
-    }
-  }
-
   async function resumeSnapshot(
     params: TaskTargetWithMcpServers,
   ): Promise<ZCodeSessionStateSnapshot> {
@@ -1191,9 +1097,11 @@ export function createZCodeTaskServiceAdapter(
       workspacePath: params.workspacePath,
       workspaceIdentity: params.workspaceIdentity,
       sessionId: params.taskId,
-      // Phone replayable resume still goes through the task adapter, and the stale-model
-      // guard runs inside session resume; pass the current UI model so the guard is not
-      // desktop-continuous-only.
+      ...(params.additionalDirectories !== undefined
+        ? { additionalDirectories: params.additionalDirectories }
+        : {}),
+      // Bugfix: replayable 手机端恢复仍经 task adapter，但 stale model guard 在
+      // session resume 内执行；这里带上当前 UI 模型，避免只保护 desktop continuous 主链路。
       model: params.model ? parseModelPickerValue(params.model) : undefined,
       ...(thoughtLevel ? { thoughtLevel } : {}),
       ...(mcpServers ? { mcpServers } : {}),
@@ -1202,11 +1110,10 @@ export function createZCodeTaskServiceAdapter(
   }
 
   /**
-   * Submits session-level config writes (model/thought level/mode) as v4 CAS commands.
-   * The host keeps no local v4 projection; revision converges via the stale ACK's
-   * revisionAtDecision (sendHostCasCommandV4).
-   * Same caveat as compact/goal: legacy stateRevision and the v4 conversation revision are
-   * two counters. Use only the revision reported by the v4 ACK; never mix in expectedRevision.
+   * 会话级配置写（模型/思考深度/模式）的 v4 CAS 命令提交。
+   * host 无本地 v4 投影，revision 用 stale ACK 的 revisionAtDecision 收敛（sendHostCasCommandV4）。
+   * 注意与 compact/goal 标注同一坑位：旧协议 stateRevision 与 v4 conversation revision
+   * 是两套计数器，这里全程只用 v4 ACK 回报的 revision，绝不混入旧 expectedRevision。
    */
   async function sendConfigCasCommandV4<T extends "switchModelConfig" | "switchCollaborationMode">(
     target: TaskTarget,
@@ -1230,10 +1137,9 @@ export function createZCodeTaskServiceAdapter(
 
   /**
    * session/setMode → v4 switchCollaborationMode。
-   * auto exception: the v4 command value domain deliberately excludes auto (not
-   * user-switchable, not in the UI command surface, per command.ts) while the legacy
-   * ZCodeSessionMode includes it. For zero UI behavior change, auto keeps the legacy op and
-   * every other value goes native v4. Endgame = settle once v4 rules on auto semantics.
+   * auto 例外保真：v4 命令值域刻意排除 auto（「auto 非用户可切，不进 UI 命令面」，
+   * command.ts 裁决），而旧协议 ZCodeSessionMode 含 auto 且旧 op 接受它——为 UI 行为
+   * 零变化，auto 继续走旧 op，其余值一律 v4 原生。过渡归宿 = auto 语义在 v4 侧裁决后收口。
    */
   async function switchCollaborationModeViaProtocol(
     target: TaskTarget,
@@ -1267,7 +1173,7 @@ export function createZCodeTaskServiceAdapter(
       onRepair: (history) => {
         logger.warn(
           undefined,
-          `Claude import protocol history abnormal; backfilled from ${history.source} taskId=${params.taskId}`,
+          `Claude 导入 protocol session 历史异常，按 ${history.source} 回填 taskId=${params.taskId}`,
         );
       },
     });
@@ -1275,7 +1181,7 @@ export function createZCodeTaskServiceAdapter(
       return snapshot;
     }
     const meta = await syncTaskIndexSnapshot(repaired);
-    await syncTaskIndexMeta({ ...meta, migrationSource: "claudeCode" });
+    await updateIndexedPresentation({ ...meta, migrationSource: "claudeCode" });
     return repaired;
   }
 
@@ -1308,7 +1214,7 @@ export function createZCodeTaskServiceAdapter(
       if (!parsed.success) {
         logger.warn(
           undefined,
-          `Invalid legacy task snapshot taskId=${params.taskId}`,
+          `读取 legacy task snapshot 非法 taskId=${params.taskId}`,
           parsed.error.flatten(),
         );
         return null;
@@ -1318,11 +1224,10 @@ export function createZCodeTaskServiceAdapter(
       const indexedMeta = await taskIndexRepo.getTaskMeta(params).catch(() => null);
       const legacyMeta: ZCodeTaskMeta = {
         ...legacyFile.meta,
-        // Bugfix: legacy ACP tasks live only in ~/.zcode/v2/sessions/*.json, never in the
-        // zcode-cli sqlite session table, so protocol resume treats taskId as sessionId and
-        // fails with Session not found. Restore read-only history from the legacy snapshot and
-        // backfill rename/archive/terminal status from the task index instead of treating the
-        // old task as a subscribable new session.
+        // Bugfix: 旧 ACP task 只落在 ~/.zcode/v2/sessions/*.json，没有写入
+        // zcode-cli 的 sqlite session 表。新协议 resume 会把 taskId 当 sessionId
+        // 直接报 Session not found；这里按旧快照恢复只读历史内容，并用 task index
+        // 补齐用户改名、归档状态和终态 status，避免把旧 task 误当成可订阅的新 session。
         taskId: params.taskId,
         workspacePath: params.workspacePath,
         workspaceIdentity: params.workspaceIdentity ?? legacyFile.meta.workspaceIdentity,
@@ -1335,7 +1240,10 @@ export function createZCodeTaskServiceAdapter(
       };
       const snapshot: ZCodeTaskSnapshot = {
         ...legacyFile,
-        meta: applyOverlayToMeta(legacyMeta, getOverlay(params)),
+        meta: {
+          ...legacyMeta,
+          ...(indexedMeta ? { title: indexedMeta.title, unreadAt: indexedMeta.unreadAt } : {}),
+        },
         runtime: {
           apiRetry: apiRetryByTaskKey.get(taskKey(params)) ?? null,
           pendingCommands: runtimeCommands.get(taskKey(params)) ?? [],
@@ -1345,7 +1253,7 @@ export function createZCodeTaskServiceAdapter(
       rememberIndexedTaskMeta(snapshot.meta);
       return snapshot;
     } catch (error) {
-      logger.warn(undefined, `Legacy task snapshot read failed taskId=${params.taskId}`, error);
+      logger.warn(undefined, `读取 legacy task snapshot 失败 taskId=${params.taskId}`, error);
       return null;
     }
   }
@@ -1395,23 +1303,23 @@ export function createZCodeTaskServiceAdapter(
             },
           });
           const meta = await syncTaskIndexSnapshot(snapshot);
-          await syncTaskIndexMeta({ ...meta, migrationSource: "claudeCode" });
+          await updateIndexedPresentation({ ...meta, migrationSource: "claudeCode" });
           logger.info(
             undefined,
-            `Legacy Claude import promoted to ZCode session taskId=${params.taskId}`,
+            `legacy Claude 导入 task 已升级为 ZCode session taskId=${params.taskId}`,
           );
           return { kind: "session", snapshot };
         } catch (upgradeError) {
           logger.warn(
             undefined,
-            `Legacy promotion failed; read-only resume continues taskId=${params.taskId}`,
+            `legacy Claude 导入 task 升级为 ZCode session 失败，继续只读恢复 taskId=${params.taskId}`,
             upgradeError,
           );
         }
       }
       logger.warn(
         undefined,
-        `ZCode session missing; restored from legacy snapshot taskId=${params.taskId}`,
+        `ZCode Protocol session 缺失，已按 legacy task snapshot 恢复 taskId=${params.taskId}`,
         error,
       );
       return { kind: "legacy", snapshot: legacySnapshot };
@@ -1425,47 +1333,43 @@ export function createZCodeTaskServiceAdapter(
       workspaceIdentity: snapshot.session.workspace.workspaceIdentity,
     };
     rememberTaskTarget(target);
-    return applyOverlayToMeta(
-      {
-        taskId: snapshot.session.sessionId,
-        traceId: snapshot.session.traceId ?? generateTraceId(snapshot.session.sessionId),
-        title: deriveTitleFromSnapshot(snapshot),
-        workspacePath: snapshot.session.workspace.workspacePath,
-        workspaceIdentity: snapshot.session.workspace.workspaceIdentity,
-        createdAt: snapshot.session.createdAt,
-        updatedAt: snapshot.session.updatedAt,
-        mode: fromZCodeMode(snapshot.session.mode),
-        model: formatTaskMetaModelSelectionFromSnapshot(snapshot),
-        thoughtLevel: snapshot.settings.thoughtLevel.current,
-        provider: GLM_PROVIDER,
-        status: deriveZCodeTaskStatusFromSessionSnapshot(snapshot),
-        lastError: snapshot.projection.lastError
-          ? {
-              code: snapshot.projection.lastError.code ?? snapshot.projection.lastError.type,
-              ...(snapshot.projection.lastError.detail
-                ? { detail: snapshot.projection.lastError.detail }
-                : {}),
-              // The service snapshot feeds mobile replayable/cold task meta; keep its
-              // lastError attribution aligned with the UI projection.
-              ...(snapshot.projection.lastError.attribution
-                ? { attribution: snapshot.projection.lastError.attribution }
-                : {}),
-              message: snapshot.projection.lastError.message,
-            }
-          : undefined,
-        target: snapshot.projection.target
-          ? fromZCodeGoal(snapshot.projection.target)
-          : snapshot.projection.target,
-      },
-      getOverlay(target),
-    );
+    return {
+      taskId: snapshot.session.sessionId,
+      traceId: snapshot.session.traceId ?? generateTraceId(snapshot.session.sessionId),
+      title: deriveTitleFromSnapshot(snapshot),
+      workspacePath: snapshot.session.workspace.workspacePath,
+      workspaceIdentity: snapshot.session.workspace.workspaceIdentity,
+      createdAt: snapshot.session.createdAt,
+      updatedAt: snapshot.session.updatedAt,
+      mode: fromZCodeMode(snapshot.session.mode),
+      model: formatTaskMetaModelSelectionFromSnapshot(snapshot),
+      thoughtLevel: snapshot.settings.thoughtLevel.current,
+      provider: GLM_PROVIDER,
+      status: deriveZCodeTaskStatusFromSessionSnapshot(snapshot),
+      lastError: snapshot.projection.lastError
+        ? {
+            code: snapshot.projection.lastError.code ?? snapshot.projection.lastError.type,
+            ...(snapshot.projection.lastError.detail
+              ? { detail: snapshot.projection.lastError.detail }
+              : {}),
+            // 修复原因：service snapshot 是 mobile replayable/cold task meta 的来源，不能
+            // 让它与 UI 直接投影的 lastError 产生归因漂移。
+            ...(snapshot.projection.lastError.attribution
+              ? { attribution: snapshot.projection.lastError.attribution }
+              : {}),
+            message: snapshot.projection.lastError.message,
+          }
+        : undefined,
+      target: snapshot.projection.target
+        ? fromZCodeGoal(snapshot.projection.target)
+        : snapshot.projection.target,
+    };
   }
 
   function rememberIndexedTaskMeta(meta: ZCodeTaskMeta): ZCodeTaskMeta {
     const existing = taskTargets.get(meta.taskId);
-    // Authoritative ownership refresh: index meta is the only source allowed to set/clear
-    // cronAutomationId; write it verbatim (bypassing rememberTaskTarget's merge-preserve) so
-    // unlinking/deleting an automation truly clears it.
+    // 权威归属刷新：index meta 是唯一可以设置/清除 cronAutomationId 的来源，直接以 meta 为准
+    // 写入（绕过 rememberTaskTarget 的 merge-preserve），以便解绑/删除 automation 后能真正清空。
     taskTargets.set(meta.taskId, {
       ...existing,
       taskId: meta.taskId,
@@ -1481,7 +1385,7 @@ export function createZCodeTaskServiceAdapter(
     reason: "replayable_snapshot" | "resume_task",
   ): Promise<{ model?: string; thoughtLevel?: string }> {
     const meta = await taskIndexRepo.getTaskMeta(params).catch((error) => {
-      logger.warn(undefined, "Resume hint read failed; resuming without saved config", {
+      logger.warn(undefined, "读取 task index resume hint 失败，继续不带历史配置恢复", {
         error: error instanceof Error ? error.message : String(error),
         reason,
         taskId: params.taskId,
@@ -1493,9 +1397,9 @@ export function createZCodeTaskServiceAdapter(
     const model = meta?.model?.trim();
     const thoughtLevel = meta?.thoughtLevel?.trim();
     if (model || thoughtLevel) {
-      // Task-local thoughtLevel is a history-restore hint, same as model. Without backfill,
-      // the workspace draft default overwrites the active task after session/resume.
-      logger.info(undefined, "Resume config backfilled from the task index", {
+      // task-local thoughtLevel 和 model 一样属于历史 session 恢复 hint。
+      // 不回填 thoughtLevel 时，同 workspace 的 draft 默认值会在 session/resume 后覆盖 active task。
+      logger.info(undefined, "从 task index 回填 ZCode session resume 配置", {
         model: model || null,
         thoughtLevel: thoughtLevel || null,
         reason,
@@ -1510,120 +1414,55 @@ export function createZCodeTaskServiceAdapter(
     };
   }
 
-  async function syncTaskIndexMeta(meta: ZCodeTaskMeta): Promise<ZCodeTaskMeta> {
-    const indexedMeta = await taskIndexRepo.syncTaskMeta({ meta });
-    return rememberIndexedTaskMeta(indexedMeta);
+  async function updateIndexedPresentation(meta: ZCodeTaskMeta): Promise<ZCodeTaskMeta> {
+    const {
+      mode,
+      model,
+      thoughtLevel,
+      lastError,
+      target,
+      migrationSource,
+      cronAutomationId,
+      offPeakTaskId,
+    } = meta;
+    const presentation = Object.fromEntries(
+      Object.entries({
+        mode,
+        model,
+        thoughtLevel,
+        lastError,
+        target,
+        migrationSource,
+        cronAutomationId,
+        offPeakTaskId,
+      }).filter(([, value]) => value !== undefined),
+    );
+    const indexedMeta = await taskIndexRepo.updateTaskPresentation({ ...meta, presentation });
+    return rememberIndexedTaskMeta(indexedMeta ?? meta);
   }
 
   async function syncTaskIndexSnapshot(
     snapshot: ZCodeSessionStateSnapshot,
+    broadcastReason: ZCodeWorkspaceTaskListChanged["reason"] | null = "task_status_changed",
   ): Promise<ZCodeTaskMeta> {
-    const meta = snapshotToMeta(snapshot);
-    // Explicit restore of a stale polluted tab must not write the read-only child into the main task index again.
-    if (snapshot.session.sessionKind === "subagent_child") return meta;
-    return syncTaskIndexMeta(meta);
+    if (isAuxiliarySessionKind(snapshot.session.sessionKind)) return snapshotToMeta(snapshot);
+    return rememberIndexedTaskMeta(
+      await taskIndexSyncer.syncSnapshotAndBroadcast(snapshot, {
+        broadcastReason,
+      }),
+    );
   }
 
   async function updateIndexedTaskState(
     params: TaskTarget,
-    patch: {
-      pinned?: boolean;
-      archived?: boolean;
-      deleted?: boolean;
-      title?: string;
-      titleOverridden?: boolean;
-      updatedAt?: number;
-      unreadAt?: number;
-    },
+    patch: { pinned?: boolean; archived?: boolean; unreadAt?: number },
   ): Promise<ZCodeTaskMeta> {
-    try {
-      return await taskIndexRepo.updateTaskState({
-        workspacePath: params.workspacePath,
-        workspaceIdentity: params.workspaceIdentity,
-        taskId: params.taskId,
-        patch,
-      });
-    } catch (error) {
-      // A legacy ZCode session may have no lightweight task index row yet. State actions
-      // happen only after a task is opened, so seeding the index on demand is fine; the
-      // sidebar full list still reads sqlite only and never starts every workspace agent.
-      logger.warn(undefined, "Task index missing; seeding current task from the agent", error);
-      await syncTaskIndexSnapshot(await resumeSnapshot(params));
-      return taskIndexRepo.updateTaskState({
-        workspacePath: params.workspacePath,
-        workspaceIdentity: params.workspaceIdentity,
-        taskId: params.taskId,
-        patch,
-      });
-    }
-  }
-
-  function updateTaskIndexFromStreamEvent(params: TaskTarget, event: ZCodeStreamEvent): void {
-    if (event.type === "session_info_update") {
-      const patch: Parameters<typeof taskIndexRepo.applyAgentPatch>[0]["patch"] = {
-        title: typeof event.title === "string" ? event.title : undefined,
-        updatedAt: Date.now(),
-      };
-      if (event.target) {
-        // session_info_update often carries only title/updatedAt; overwrite the task-index
-        // target only when the event includes it, or goals restored from db.sqlite become
-        // undefined.
-        patch.target = event.target.target;
-      }
-      void taskIndexRepo
-        .applyAgentPatch({
-          workspacePath: params.workspacePath,
-          workspaceIdentity: params.workspaceIdentity,
-          taskId: params.taskId,
-          patch,
-        })
-        .catch((error) => {
-          logger.warn(undefined, "session_info_update index sync failed", error);
-        });
-      return;
-    }
-
-    if (event.type === "task_complete") {
-      void taskIndexRepo
-        .applyAgentPatch({
-          workspacePath: params.workspacePath,
-          workspaceIdentity: params.workspaceIdentity,
-          taskId: params.taskId,
-          patch: {
-            status: "completed",
-            lastError: undefined,
-            updatedAt: Date.now(),
-          },
-        })
-        .catch((error) => {
-          logger.warn(undefined, "task_complete index sync failed", error);
-        });
-      return;
-    }
-
-    if (event.type === "task_error") {
-      void taskIndexRepo
-        .applyAgentPatch({
-          workspacePath: params.workspacePath,
-          workspaceIdentity: params.workspaceIdentity,
-          taskId: params.taskId,
-          patch: {
-            status: "error",
-            lastError: {
-              code: event.code,
-              ...(event.detail ? { detail: event.detail } : {}),
-              message: event.error,
-              traceId: event.traceId,
-              taskId: params.taskId,
-              ...(event.attribution ? { attribution: event.attribution } : {}),
-            },
-            updatedAt: Date.now(),
-          },
-        })
-        .catch((error) => {
-          logger.warn(undefined, "task_error index sync failed", error);
-        });
-    }
+    return taskIndexRepo.updateTaskState({
+      workspacePath: params.workspacePath,
+      workspaceIdentity: params.workspaceIdentity,
+      taskId: params.taskId,
+      patch,
+    });
   }
 
   function updateTaskApiRetryFromStreamEvent(params: TaskTarget, event: ZCodeStreamEvent): void {
@@ -1706,8 +1545,8 @@ export function createZCodeTaskServiceAdapter(
       messages,
       fileChanges: [],
       configOptions: settingsToConfigOptions(snapshot.settings),
-      // The agent protocol snapshot carries commands like /compact; the task facade must
-      // keep them or replayable/legacy restore blanks the UI slashCommands.
+      // agent 协议 snapshot 含有 `/compact` 等命令；task facade 投影时必须保留，
+      // 否则 replayable/legacy task restore 会把 UI 的 slashCommands 回填成空。
       slashCommands: snapshot.slashCommands ?? EMPTY_SLASH_COMMANDS,
       runtime: {
         activeTurnKind: snapshot.runtime.activeTurnKind,
@@ -1718,15 +1557,14 @@ export function createZCodeTaskServiceAdapter(
           undefined,
         pendingPermissions,
         backgroundBashJobs: backgroundTaskControls,
-        // Phone replayable snapshots need an empty array to mean user-input-queue-cleared.
-        // Keep the desktop-continuous projection unchanged so replayable restore semantics
-        // do not leak into it.
+        // 手机 replayable 快照需要用空数组表达“用户输入队列已清空”。
+        // desktop-continuous 主链路仍保持原投影形态，避免把 replayable 的集合恢复语义扩散过去。
         ...(pendingElicitations.length > 0 || options?.includeEmptyPendingElicitations
           ? { pendingElicitations }
           : {}),
         pendingCommands: runtimeCommands.get(taskKey(meta)) ?? [],
-        // Todo truth lives in the agent DB; history restore must map it to the UI via the
-        // snapshot, not rely on plan stream events the renderer happened to receive.
+        // todo 的权威数据在 agent DB；历史恢复时必须随 snapshot 映射给 UI，
+        // 不能只依赖 renderer 运行期收到过的 plan stream event。
         plan: sessionTodosToPlanSteps(snapshot.todos),
         goalStats: sessionGoalStatsToRuntime(snapshot.goalStats),
         goalVerifications: snapshot.runtime.goalVerifications ?? null,
@@ -1739,7 +1577,7 @@ export function createZCodeTaskServiceAdapter(
   function mapServiceEvent(params: TaskTarget, event: ZCodeAgentServiceEvent): void {
     if (event.type === "snapshot") {
       void syncTaskIndexSnapshot(event.snapshot).catch((error) => {
-        logger.warn(undefined, "ZCode snapshot index sync failed", error);
+        logger.warn(undefined, "同步 ZCode snapshot 到 task index 失败", error);
       });
       const snapshotEvent: ZCodeStreamEvent = {
         type: "task_snapshot_updated",
@@ -1789,9 +1627,8 @@ export function createZCodeTaskServiceAdapter(
         const payload = asRecord(event.event.payload);
         const inputId = stringValue(payload.inputId);
         if (inputId) {
-          // remote/replayable/fallback subscriptions are not always created by sendPrompt.
-          // turn.started is the protocol fact attributing later model.streaming events to
-          // this input; record it in the services projection layer too.
+          // remote/replayable/fallback 订阅不一定由 sendPrompt 建立。
+          // turn.started 是后续 model.streaming 事件归属当前输入的协议事实，必须在 services 投影层同步记录。
           activePromptInputIds.set(taskKey(params), inputId);
         }
       }
@@ -1810,7 +1647,6 @@ export function createZCodeTaskServiceAdapter(
     for (const streamEvent of streamEvents) {
       rememberLiveToolProjection(params, streamEvent);
       updateTaskApiRetryFromStreamEvent(params, streamEvent);
-      updateTaskIndexFromStreamEvent(params, streamEvent);
       emitTaskEvent(params, streamEvent);
       if (streamEvent.type === "task_complete" || streamEvent.type === "task_error") {
         completeRuntimeCommandForTerminalEvent(params, streamEvent);
@@ -1833,13 +1669,12 @@ export function createZCodeTaskServiceAdapter(
     if (!activePromptInputIds.has(key) && !runtimeCommands.has(key)) {
       return;
     }
-    // Terminal events now come from v4 sessions-index phase transitions whose summaries
-    // carry no inputId; always settle with the locally recorded active input (the same
-    // fallback as legacy missing payload.inputId, semantics unchanged).
+    // 终态事件源换成 v4 sessions-index 的 phase 迁移，摘要不携带 inputId，
+    // 一律用本地记录的 active input 收口（旧协议 payload.inputId 缺失时的兜底路径，语义不变）。
     const terminalInputId = activePromptInputIds.get(key);
     completeRuntimeCommandByInputId(params, terminalInputId, event.kind);
-    // A turn terminal only means the stream closed, not that the agent server released its
-    // active lock. Settle this input only; the next host command waits for the ready event.
+    // turn 终态只说明 stream 收口已到，不代表 agent server 的 active lock 已释放。
+    // 这里仅收口当前 input；下一条 host command 必须等 ready 事件触发。
     activePromptInputIds.delete(key);
   }
 
@@ -1863,10 +1698,9 @@ export function createZCodeTaskServiceAdapter(
     }
     const activeInputId = activePromptInputIds.get(key);
     completeRuntimeCommandByInputId(params, activeInputId, event.reason);
-    // prompt_completed/prompt_failed are emitted after the agent server releases
-    // activeAbortController. The phone host command queue uses them as the next-send-ok ready
-    // boundary instead of fixed-delay retries; the desktop continuous renderer-local queue
-    // is unchanged.
+    // prompt_completed/prompt_failed 由 agent server 在释放 activeAbortController 后发出。
+    // 手机 host command queue 以它作为“下一条可以发送”的 ready 边界，避免 fixed delay 重试，
+    // 也不改变桌面 continuous 的 renderer-local queue。
     activePromptInputIds.delete(key);
     scheduleRuntimeCommandDrain(params, "session-ready");
   }
@@ -1918,9 +1752,10 @@ export function createZCodeTaskServiceAdapter(
     },
 
     async releaseWorkspacePreparation(params): Promise<void> {
-      // Closing the workspace UI only releases the RPC consumer; it does not stop a prewarmed
-      // agent. Shared WSL hosts keep living, so reclaim the runtime by workspaceKey.
-      await options.zcodeAgentService.disposeWorkspace(normalizeWorkspaceParams(params));
+      await options.zcodeAgentService.disposeWorkspace({
+        ...normalizeWorkspaceParams(params),
+        releasePreparation: true,
+      });
     },
 
     async checkCodexConnectivity(): Promise<ZCodeCodexConnectivityCheckResult> {
@@ -1937,141 +1772,94 @@ export function createZCodeTaskServiceAdapter(
               ...(params.thoughtLevel ? { options: { reasoningLevel: params.thoughtLevel } } : {}),
             }
           : undefined);
-      const draftSessionId = params.draftSessionId?.trim();
       const mcpServers = await resolveProductMcpServers(params.mcpServers);
-      let snapshot: ZCodeSessionStateSnapshot | null = null;
-      if (draftSessionId && !mcpServers) {
-        try {
-          snapshot = await options.zcodeAgentService.readSession({
+      let snapshot: ZCodeSessionStateSnapshot;
+      // M5 ③-2 评估标注（生命周期 op，不迁）：v4 createSession 命令已原生（desktop
+      // v4 UI 在用），但 replayable createTask 需要 mcpServers/model/importedHistory
+      // 载荷与 snapshot 返回值（task index 同步依赖），v4 命令面均未建模；
+      // 迁移属 ③-3/波次 3 生命周期收口。
+      if (params.v4Create === true) {
+        const model = requestedSelection;
+        const ack = assertV4CommandAckOk(
+          "createSession",
+          await options.zcodeAgentService.sendConversationCommandV4({
             ...target,
-            sessionId: draftSessionId,
-          });
-          if (requestedSelection) {
-            if (!sameModelSelection(snapshot.settings.model.current, requestedSelection)) {
-              // When replayable first-send reuses a draft session, the draft may still be on
-              // the prewarm-time model. Sync the UI model before reuse or the phone shows the
-              // new model while the request uses the old one.
-              snapshot = await options.zcodeAgentService.setModel({
-                ...target,
-                sessionId: draftSessionId,
-                model: requestedSelection,
-              });
-            }
-          }
-          if (
-            requestedSelection?.options?.reasoningLevel &&
-            snapshot.settings.thoughtLevel.current !== requestedSelection.options.reasoningLevel
-          ) {
-            // Replayable first-send reuse must also honor the current UI thought_level, or a
-            // reused draft session sends with a stale reasoning level.
-            snapshot = await options.zcodeAgentService.setThoughtLevel({
-              ...target,
-              sessionId: draftSessionId,
-              thoughtLevel: requestedSelection.options.reasoningLevel,
-            });
-          }
-        } catch (error) {
-          if (!isSessionMissingError(error)) {
-            throw error;
-          }
-          // Phone draft sessions live only in agent runtime memory, like on desktop. A
-          // reconnect/agent restart can invalidate the draftSessionId; fall back to a fresh
-          // task at first send instead of stranding the user.
-          logger.warn(undefined, "Phone replayable draft expired; creating a fresh task", {
-            draftSessionId,
-            workspaceIdentity: target.workspaceIdentity ?? null,
-            workspacePath: target.workspacePath,
-          });
-        }
-      }
-      if (!snapshot) {
-        // The v4 createSession command is native (the desktop v4 UI uses it), but replayable
-        // createTask needs mcpServers/model/importedHistory payloads plus a snapshot return
-        // value (task index sync); none are modeled on the v4 command surface yet.
-        if (params.v4Create === true) {
-          const model = requestedSelection;
-          const ack = assertV4CommandAckOk(
-            "createSession",
-            await options.zcodeAgentService.sendConversationCommandV4({
-              ...target,
-              envelope: createHostCommandEnvelope({
-                type: "createSession",
-                sessionId: null,
-                payload: {
-                  workspaceId: target.workspaceIdentity?.trim() || target.workspacePath,
-                  ...(params.permissionScope ? { permissionScope: params.permissionScope } : {}),
-                  config: {
-                    ...(model ? { provider: model.providerId, model: model.modelId } : {}),
-                    ...(model?.options?.reasoningLevel
-                      ? { thought: model.options.reasoningLevel }
-                      : {}),
-                    ...(params.mode ? { mode: toZCodeMode(params.mode) } : {}),
-                  },
-                  ...(mcpServers ? { mcpServers } : {}),
+            projectId: params.projectId ?? null,
+            envelope: createHostCommandEnvelope({
+              type: "createSession",
+              sessionId: null,
+              payload: {
+                workspaceId: target.workspaceIdentity?.trim() || target.workspacePath,
+                ...(params.additionalDirectories !== undefined
+                  ? { additionalDirectories: params.additionalDirectories }
+                  : {}),
+                ...(params.permissionScope ? { permissionScope: params.permissionScope } : {}),
+                config: {
+                  ...(model ? { provider: model.providerId, model: model.modelId } : {}),
+                  ...(model?.options?.reasoningLevel
+                    ? { thought: model.options.reasoningLevel }
+                    : {}),
+                  ...(params.mode ? { mode: toZCodeMode(params.mode) } : {}),
                 },
-              }),
+                ...(mcpServers ? { mcpServers } : {}),
+              },
             }),
-            `workspace=${target.workspacePath}`,
-          );
-          const sessionId = ack.result?.type === "createSession" ? ack.result.sessionId : undefined;
-          if (!sessionId) {
-            throw new Error("v4 createSession accepted without sessionId result");
-          }
-          snapshot = await options.zcodeAgentService.readSession({
-            ...target,
-            sessionId,
-          });
-        } else {
-          snapshot = await options.zcodeAgentService.createSession({
-            ...target,
-            sessionTraceId: createSessionTraceId(),
-            mode: toZCodeMode(params.mode),
-            model: requestedSelection,
-            thoughtLevel: requestedSelection?.options?.reasoningLevel,
-            ...(params.automationId || params.deferPersistenceUntilFirstPrompt
-              ? {
-                  // Fix: automation/off-peak tasks sendText right after creating an empty
-                  // session. session_input has a session FK, so V4 admission must persist the
-                  // session row before the first send, or the first prompt deterministically
-                  // fails with FOREIGN KEY constraint failed.
-                  persistence: "deferred" as const,
-                }
-              : {}),
-            ...(params.automationId
-              ? {
-                  titleGenerationEnabled: false,
-                }
-              : {}),
-            // Bugfix: the replayable task facade also starts a runtime on session create;
-            // dropping mcpServers here made phone remote-control MCP behavior differ from
-            // desktop-continuous.
-            mcpServers,
-          });
+          }),
+          `workspace=${target.workspacePath}`,
+        );
+        const sessionId = ack.result?.type === "createSession" ? ack.result.sessionId : undefined;
+        if (!sessionId) {
+          throw new Error("v4 createSession accepted without sessionId result");
         }
+        snapshot = await options.zcodeAgentService.readSession({
+          ...target,
+          sessionId,
+        });
+      } else {
+        snapshot = await options.zcodeAgentService.createSession({
+          ...target,
+          projectId: params.projectId ?? null,
+          additionalDirectories: params.additionalDirectories,
+          sessionTraceId: createSessionTraceId(),
+          mode: toZCodeMode(params.mode),
+          model: requestedSelection,
+          thoughtLevel: requestedSelection?.options?.reasoningLevel,
+          ...(params.automationId || params.deferPersistenceUntilFirstPrompt
+            ? {
+                // 修复原因：automation / 闲时任务新建空 session 后会立即 sendText。session_input 有
+                // session 外键，必须让 V4 admission 在首发前统一持久化 session 主记录；
+                // 否则 create 返回成功后第一条 prompt 会稳定触发 FOREIGN KEY constraint failed。
+                persistence: "deferred" as const,
+              }
+            : {}),
+          ...(params.automationId
+            ? {
+                titleGenerationEnabled: false,
+              }
+            : {}),
+          // Bugfix: replayable task facade 创建 session 时同样会启动 runtime；
+          // 之前这里丢掉 mcpServers，导致手机远控路径和 desktop-continuous 的 MCP 行为不一致。
+          mcpServers,
+        });
       }
-      const baseMeta = snapshotToMeta(snapshot);
-      const meta = await syncTaskIndexMeta({
+      const baseMeta = await syncTaskIndexSnapshot(snapshot, null);
+      const meta = await updateIndexedPresentation({
         ...baseMeta,
         ...(params.automationId ? { cronAutomationId: params.automationId } : {}),
-        // Off-peak dispatch stamps persistent ownership at creation; the moon icon and later system grouping read only this marker.
+        // 闲时派发在创建时即盖章持久归属；月亮图标与后续系统分组归属都只看该标记。
         ...(params.offPeakTaskId ? { offPeakTaskId: params.offPeakTaskId } : {}),
       });
-      await taskIndexRepo.initializeGroupedTaskAtTop({
-        workspacePath: meta.workspacePath,
-        workspaceIdentity: meta.workspaceIdentity,
-        taskId: meta.taskId,
-      });
+
       notifySyncerSession({
         taskId: meta.taskId,
         workspacePath: meta.workspacePath,
         workspaceIdentity: meta.workspaceIdentity,
       });
       emitWorkspaceConfig(target, snapshot.settings);
-      // Tasks created via shared-host get no local optimistic insert on the desktop renderer.
-      // Keep task_created semantics or the UI merely re-sorts existing items on meta events
-      // and the remote home page never shows the new task.
+      // 手机端通过 shared-host 创建 task 时，桌面 renderer 没有本地乐观插入。
+      // create 事件必须保留 task_created 语义，否则 UI 会按普通 meta 事件只重排已存在项，远控首页就拿不到新任务。
       emitWorkspaceTaskListChanged(target, meta, "task_created");
-      // The create result must carry the slash commands from the agent snapshot or the replayable first paint blanks them.
+      // task 创建结果需要携带 agent 协议快照里的命令列表；否则 replayable 首屏会覆盖为空。
       return {
         ...meta,
         initialSlashCommands: snapshot.slashCommands ?? EMPTY_SLASH_COMMANDS,
@@ -2143,7 +1931,7 @@ export function createZCodeTaskServiceAdapter(
         remoteSessionId: params.remoteSessionId ?? target.remoteSessionId,
       };
       const agent = botAgent(workspace);
-      // Register the terminal listener before stopping so a fast finish cannot land between ACK and subscribe.
+      // 先注册终态监听再停止，避免快速结束发生在 ACK 与订阅之间。
       const observation = new AbortController();
       const ended = waitBotGroupExecutionEnd(
         agent,
@@ -2246,9 +2034,8 @@ export function createZCodeTaskServiceAdapter(
         workspace.remoteSessionId ?? null,
       ]);
       const version = topicAdmission.capture(admissionKey);
-      // Bug: after a host restart the task index survives but the CLI has not loaded the
-      // session, so immediate admission returns sessionNotFound. Reuse the background
-      // subscription's cold-resume barrier instead of requiring the desktop to open the task.
+      // Bug 原因：Host 重启后任务索引仍在，但 CLI 尚未加载原会话；直接 admission
+      // 会返回 sessionNotFound。复用后台订阅的冷恢复屏障，不依赖 Desktop 打开任务。
       await readBotGroupRuntimeSnapshot(botAgent(workspace), {
         ...workspace,
         sessionId: target.taskId,
@@ -2258,7 +2045,7 @@ export function createZCodeTaskServiceAdapter(
         { ...workspace, sessionId: target.taskId },
         params.attachments ?? [],
       );
-      // Stop can land mid-upload; a finished upload does not mean the old input is still accepted.
+      // 停止可以发生在附件上传期间；完成上传不代表旧输入仍允许被接受。
       if (params.source.threadId && version !== topicAdmission.capture(admissionKey)) {
         throw new Error("Topic input was cancelled during preparation");
       }
@@ -2266,7 +2053,7 @@ export function createZCodeTaskServiceAdapter(
         type: "sendText",
         sessionId: target.taskId,
         commandId: params.commandId,
-        clientId: `bot:${params.source.botId}:${params.source.chatId}:${params.source.senderId}`,
+        clientId: formatBotInputClientId(params.source),
         payload: {
           text: params.content,
           attachments,
@@ -2291,7 +2078,7 @@ export function createZCodeTaskServiceAdapter(
             envelope,
           });
         } catch (error) {
-          // On a lost ACK, query the same command; never regenerate an ID and resend.
+          // ACK 丢失时查询同一个命令，不能生成新 ID 重发输入。
           const query = await botAgent(workspace)
             .queryConversationCommandsV4({
               ...workspace,
@@ -2306,13 +2093,13 @@ export function createZCodeTaskServiceAdapter(
       return params.source.threadId ? topicAdmission.run(admissionKey, version, send) : send();
     },
 
-    async sendPrompt(params): Promise<void> {
+    async sendPrompt(params): Promise<CommandAck | undefined> {
       const storedTarget = getTaskTarget(params.taskId);
       const target = {
         ...storedTarget,
         ...(params.remoteSessionId ? { remoteSessionId: params.remoteSessionId } : {}),
       };
-      await sendPromptToAgent(target, {
+      return sendPromptToAgent(target, {
         traceId: params.traceId,
         queryId: params.queryId,
         messageId: params.messageId,
@@ -2357,16 +2144,14 @@ export function createZCodeTaskServiceAdapter(
         type: "send_prompt",
         content: params.content,
         attachments: params.attachments,
-        // manual run / phone replayable prompts may sit in the host command queue first;
-        // dropping automationId here would drain them as plain user input and re-expose
-        // CronCreate.
+        // manual run / 手机 replayable 的 prompt 可能先进入 host command queue；
+        // 若这里丢 automationId，drain 时会按普通用户输入发送，CronCreate 会重新暴露。
         automationId: params.automationId,
       };
       const key = taskKey(params);
       runtimeCommands.set(key, [...(runtimeCommands.get(key) ?? []), command]);
-      // After a phone replayable host command is accepted, the frontend drain skips
-      // hostCommand itself, so the host must consume it once the task is idle. Desktop
-      // continuous never hits this entry.
+      // 手机 replayable host command 被 accepted 后，前端本地 drain 会主动跳过 hostCommand。
+      // 因此 host 需要在当前 task 已空闲时自行触发消费；桌面 continuous 不调用该入口，不会受影响。
       scheduleRuntimeCommandDrain(params, "enqueue");
       return { accepted: true, command };
     },
@@ -2400,7 +2185,7 @@ export function createZCodeTaskServiceAdapter(
       const commands = runtimeCommands.get(key) ?? [];
       const command = commands.find((candidate) => candidate.commandId === params.commandId);
       if (!command) {
-        logger.info(undefined, "ZCode task command already gone at cancel", {
+        logger.info(undefined, "ZCode task command 取消时已不存在", {
           commandId: params.commandId,
           taskId: params.taskId,
           workspaceIdentity: params.workspaceIdentity ?? null,
@@ -2414,7 +2199,7 @@ export function createZCodeTaskServiceAdapter(
         };
       }
       if (command.status === "running") {
-        logger.info(command.traceId, "ZCode task command already running; skipping cancel", {
+        logger.info(command.traceId, "ZCode task command 已开始运行，跳过取消", {
           commandId: command.commandId,
           taskId: params.taskId,
           workspaceIdentity: params.workspaceIdentity ?? null,
@@ -2428,14 +2213,14 @@ export function createZCodeTaskServiceAdapter(
           status: command.status,
         };
       }
-      // Truth for the phone replayable queue is the host runtime command queue. Deletion must
-      // not only clear renderer state, or the next snapshot resurrect accepted commands.
+      // 手机 replayable 队列的事实源在 host runtime command queue。
+      // 删除按钮不能只清 renderer 本地 store，否则下一次 snapshot 会把已 accepted 的命令恢复回来。
       setRuntimeCommands(
         params,
         commands.filter((item) => item.commandId !== command.commandId),
       );
       emitRuntimeCommandSnapshotUpdated(params, command.traceId);
-      logger.info(command.traceId, "ZCode task command cancelled", {
+      logger.info(command.traceId, "ZCode task command 已取消", {
         commandId: command.commandId,
         status: command.status,
         taskId: params.taskId,
@@ -2459,20 +2244,20 @@ export function createZCodeTaskServiceAdapter(
             workspaceIdentity: params.workspaceIdentity,
           }
         : getTaskTarget(params.taskId);
-      logger.info(params.runId, "ZCode task facade stopGeneration start", {
+      logger.info(params.runId, "ZCode task facade stopGeneration 开始", {
         hasRunId: Boolean(params.runId),
         taskId: params.taskId,
         workspaceIdentity: target.workspaceIdentity ?? null,
         workspaceKey: resolveWorkspaceKey(target),
         workspacePath: target.workspacePath,
       });
-      // session/stop -> v4 stop command (goal-pause barrier semantics live in the CLI native handler).
+      // session/stop → v4 stop 命令（goal-pause barrier 语义由 CLI 原生 handler 承接）。
       const ack = await options.zcodeAgentService.sendConversationCommandV4({
         workspacePath: target.workspacePath,
         workspaceIdentity: target.workspaceIdentity,
         envelope: createHostCommandEnvelope({
           type: "stop",
-          // Topic stop must keep the observed execution identity; a log traceId is not the CLI execution identity.
+          // 话题停止必须保留已观察到的执行身份；日志 traceId 不能替代 CLI 执行身份。
           payload: params.expectedForegroundExecutionId
             ? { expectedForegroundExecutionId: params.expectedForegroundExecutionId }
             : {},
@@ -2490,10 +2275,10 @@ export function createZCodeTaskServiceAdapter(
     },
 
     async compactSession(params) {
-      // v4 compact is a CAS command (baseRevision from the v4 conversation revision) while
-      // this facade's expectedRevision is the legacy stateRevision: two counters, not
-      // interchangeable. Migrating before replayable sees a v4 revision would fake staleness.
-      // v4 compact also has no instructions/runtimeModel payload.
+      // v4 compact 是 CAS 命令（必带 v4 conversation revision
+      // 的 baseRevision），而本 facade 的 expectedRevision 是旧协议 stateRevision——
+      // 两套计数器不可互换；replayable 侧拿到 v4 revision 前强行迁移会造成假 stale。
+      // 且 v4 compact 无 instructions/runtimeModel 载荷。
       const target = params.workspacePath
         ? {
             taskId: params.taskId,
@@ -2518,7 +2303,7 @@ export function createZCodeTaskServiceAdapter(
           return result;
         }
         const meta = await syncTaskIndexSnapshot(result.snapshot);
-        // The compact settle is a state sync, not ownership; the default task_meta_changed would trigger a global membership refetch.
+        // compact 收敛是状态同步，不涉及归属；缺省 task_meta_changed 会触发全局 membership 重拉。
         emitWorkspaceTaskListChanged(target, meta, "task_status_changed");
         activePromptInputIds.delete(taskKey(target));
         return result;
@@ -2529,10 +2314,10 @@ export function createZCodeTaskServiceAdapter(
     },
 
     async goalSession(params) {
-      // v4 sendGoalCommand covers only set (verbatim text); this facade's
-      // action=resume/clear/replace/status needs the legacy op's structured actions (v4
-      // resumeGoal is CAS, with the same revision-counter caveat as compactSession).
-      // Endgame = the replayable v4 read-path batch, together with compactSession.
+      // v4 sendGoalCommand 只覆盖 set 语义（text 原文），
+      // 本 facade 的 action=resume/clear/replace/status 依赖旧 op 的结构化 action 面
+      // （v4 侧 resumeGoal 是 CAS 命令，revision 计数器问题同 compactSession）。
+      // 过渡归宿 = replayable v4 读路径收口，与 compactSession 同批。
       const startedAt = Date.now();
       const target = params.workspacePath
         ? {
@@ -2545,7 +2330,7 @@ export function createZCodeTaskServiceAdapter(
       const mayStartContinuation =
         params.action === "set" || params.action === "replace" || params.action === "resume";
       if (mayStartContinuation) {
-        // goal resume can also start a new model turn; do not inherit the previous turn's live-only tools.
+        // goal resume 也可能启动新一轮模型输出，不能继承上一轮 live-only 工具。
         clearLiveToolProjection(target);
         clearStreamingToolInputCache(target);
       }
@@ -2569,7 +2354,7 @@ export function createZCodeTaskServiceAdapter(
         objective: params.objective,
         expectedRevision: params.expectedRevision,
       });
-      logger.info(params.inputId, "[zcode-task-service] goalSession agent returned", {
+      logger.info(params.inputId, "[zcode-task-service] goalSession agent 返回", {
         action: params.action,
         durationMs: Date.now() - startedAt,
         responseLength: result.response?.length ?? 0,
@@ -2581,9 +2366,9 @@ export function createZCodeTaskServiceAdapter(
       });
       const syncStartedAt = Date.now();
       const meta = await syncTaskIndexSnapshot(result.snapshot);
-      // The post-goal snapshot settle is likewise a state sync, not ownership; avoid the global membership refetch.
+      // goal 动作后的快照收敛同为状态同步，不涉及归属，避免全局 membership 重拉。
       emitWorkspaceTaskListChanged(target, meta, "task_status_changed");
-      logger.info(params.inputId, "[zcode-task-service] goalSession index sync complete", {
+      logger.info(params.inputId, "[zcode-task-service] goalSession task index 同步完成", {
         action: params.action,
         durationMs: Date.now() - startedAt,
         startedTurn: result.startedTurn,
@@ -2607,11 +2392,10 @@ export function createZCodeTaskServiceAdapter(
             workspaceIdentity: params.workspaceIdentity,
           }
         : getTaskTarget(params.taskId);
-      // Permission responses converge on v4 resolveInteraction.
-      // interactionId equals the business requestId (registered in the CLI interaction-broker);
-      // optionId maps back exactly via the CLI's buildProtocolPermissionOptions, keeping the
-      // allow_project permissionUpdates persistence rule (see interaction-broker
-      // v4AnswerToPermissionResponse).
+      // permission 回执收敛 v4 resolveInteraction。
+      // interactionId ≡ 业务 requestId（CLI interaction-broker 同源注册）；optionId 由
+      // CLI 侧 buildProtocolPermissionOptions 精确回映 response（allow_project 的
+      // permissionUpdates 持久化规则不丢，见 interaction-broker v4AnswerToPermissionResponse）。
       const ack = await options.zcodeAgentService.sendConversationCommandV4({
         workspacePath: target.workspacePath,
         workspaceIdentity: target.workspaceIdentity,
@@ -2636,10 +2420,9 @@ export function createZCodeTaskServiceAdapter(
             workspaceIdentity: params.workspaceIdentity,
           }
         : getTaskTarget(params.taskId);
-      // AskUserQuestion/plan-approval responses converge on v4 resolveInteraction.
-      // answer.action/content are additive extensions (lossless multi-question answers and
-      // annotations; the CLI interaction-broker maps by action first, falling back to
-      // optionId/freeText for compatibility).
+      // AskUserQuestion/plan-approval 回执收敛 v4 resolveInteraction。
+      // answer.action/content 是 additive 扩展（多题答案/注解无损承载，CLI 侧
+      // interaction-broker 优先按 action 精确映射，缺省回落 optionId/freeText 兼容路径）。
       const ack = await options.zcodeAgentService.sendConversationCommandV4({
         workspacePath: target.workspacePath,
         workspaceIdentity: target.workspaceIdentity,
@@ -2657,10 +2440,9 @@ export function createZCodeTaskServiceAdapter(
       });
       assertV4CommandAckOk("resolveInteraction", ack, `elicitation ${params.requestId}`);
       if (params.clientMode === "web-remote-replayable") {
-        // Semantics preserved from agentService.respondUserInput's web-remote-replayable
-        // branch: after the phone answers, desktop/other observers need an explicit response
-        // event to clear the dialog for the same requestId. The v4 path bypasses the legacy
-        // respondUserInput, so the adapter re-emits the event locally.
+        // 语义保真（原 agentService.respondUserInput 的 web-remote-replayable 分支）：
+        // 手机远控应答后，桌面/其它 observer 需要显式响应事件清理同一 requestId 的弹窗；
+        // v4 命令路径不再经过旧 respondUserInput，这里由 adapter 本地补投同一事件。
         emitTaskEvent(
           target,
           userInputResponseToElicitationStreamEvent(params.taskId, params.requestId, {
@@ -2672,26 +2454,10 @@ export function createZCodeTaskServiceAdapter(
       return true;
     },
 
-    async closeTask(params): Promise<void> {
-      // This compat entry still closes via closeSession; a runtime-only close does not exist yet.
-      const target = getTaskTarget(params.taskId);
-      await options.zcodeAgentService.closeSession({
-        workspacePath: target.workspacePath,
-        workspaceIdentity: target.workspaceIdentity,
-        sessionId: params.taskId,
-      });
-      setOverlay(target, { deleted: true });
-      await updateIndexedTaskState(target, { deleted: true });
-      clearLiveToolProjection(target);
-      clearStreamingToolInputCache(target);
-      // Deleted-list convergence is driven by sessions-index session.removed; this broadcast is the legacy fallback.
-      emitWorkspaceTaskListChanged(target, undefined, "task_meta_changed");
-    },
-
     async resumeTask(params): Promise<ZCodeTaskMeta> {
-      // v4 resume already goes through the subscribe cold-resume hook (CLI cold-resume), but
-      // replayable resumeTask also backfills model/thoughtLevel and reindexes the snapshot
-      // body into the task index; keep the legacy resumeSession op until the v4 lifecycle lands.
+      // v4 侧 resume 已走 subscribe 冷恢复钩子
+      // （CLI cold-resume），但 replayable resumeTask 还承担 model/thoughtLevel 回填与
+      // snapshot→task index 正文索引回源，旧 resumeSession op 保留到 v4 生命周期收口。
       const explicitModel = params.model?.trim();
       const explicitThoughtLevel = params.thoughtLevel?.trim();
       const indexHints =
@@ -2707,15 +2473,16 @@ export function createZCodeTaskServiceAdapter(
         model,
         thoughtLevel,
         mcpServers: params.mcpServers,
+        additionalDirectories: params.additionalDirectories,
       });
       if (restored.kind === "legacy") {
-        const meta = await syncTaskIndexMeta({
+        const meta = await updateIndexedPresentation({
           ...restored.snapshot.meta,
           ...(params.automationId ? { cronAutomationId: params.automationId } : {}),
-          // D48: backfill ownership when a pre-marked session is resumed by an off-peak continuation; belt-and-suspenders beyond the backfill.
+          // D48：pre-打点会话被闲时续跑恢复时补写归属；backfill 之外的双保险。
           ...(params.offPeakTaskId ? { offPeakTaskId: params.offPeakTaskId } : {}),
         });
-        // Open/resume is a snapshot settle, not ownership; same broadcast semantics as resumeSession.
+        // 打开/恢复任务是快照收敛，不涉及归属，与 resumeSession 广播同语义。
         emitWorkspaceTaskListChanged(params, meta, "task_status_changed");
         return meta;
       }
@@ -2724,10 +2491,10 @@ export function createZCodeTaskServiceAdapter(
       const snapshotMeta = await syncTaskIndexSnapshot(snapshot);
       const meta =
         params.automationId || params.offPeakTaskId
-          ? await syncTaskIndexMeta({
+          ? await updateIndexedPresentation({
               ...snapshotMeta,
               ...(params.automationId ? { cronAutomationId: params.automationId } : {}),
-              // Re-stamp the off-peak ownership marker on continuation.
+              // 续跑时补写闲时归属标记。
               ...(params.offPeakTaskId ? { offPeakTaskId: params.offPeakTaskId } : {}),
             })
           : snapshotMeta;
@@ -2778,10 +2545,19 @@ export function createZCodeTaskServiceAdapter(
       });
     },
 
-    // listTaskList serves full-text search (searchable_text/snippets) and the
-    // remoteTimelineTaskStore supplement path; sidebar views and remote-shard rows without
-    // search use the three partitioned reads above. Workspace rows are joined client-side from
-    // per-endpoint task rows + session detail.
+    async listActiveTaskIds(params): Promise<string[]> {
+      const key = workspaceKey(params);
+      return taskIndexSyncer
+        .activeTaskRefs()
+        .filter((ref) => workspaceKey(ref) === key)
+        .map((ref) => ref.taskId);
+    },
+
+    async listPermanentlyDeletedTaskIds(params) {
+      return taskIndexRepo.listPermanentlyDeletedTaskIds(params);
+    },
+
+    // 保留全局搜索与 Controller 的显式 scopes 查询；项目侧栏不再维护旧远端列表镜像。
     async listTaskList(params: ZCodeTaskListQuery): Promise<ZCodeTaskListResult> {
       const result = await taskIndexRepo.queryTaskList({
         ...params,
@@ -2793,67 +2569,6 @@ export function createZCodeTaskServiceAdapter(
       };
     },
 
-    async createTaskGroup(params) {
-      const group = await taskIndexRepo.createTaskGroup(params);
-      return group;
-    },
-
-    async renameTaskGroup(params) {
-      const group = await taskIndexRepo.renameTaskGroup(params);
-      for (const scope of params.workspaceScopes ?? []) {
-        // Grouped structure changes carry no per-task meta; keep task_meta_changed to refetch the grouped view.
-        emitWorkspaceTaskListChanged(scope, undefined, "task_meta_changed");
-      }
-      return group;
-    },
-
-    async updateTaskGroupColor(params) {
-      const group = await taskIndexRepo.updateTaskGroupColor(params);
-      for (const scope of params.workspaceScopes ?? []) {
-        emitWorkspaceTaskListChanged(scope, undefined, "task_meta_changed");
-      }
-      return group;
-    },
-
-    async deleteTaskGroup(params) {
-      await taskIndexRepo.deleteTaskGroup(params);
-      for (const scope of params.workspaceScopes ?? []) {
-        emitWorkspaceTaskListChanged(scope, undefined, "task_meta_changed");
-      }
-    },
-
-    // Grouped-view task content comes from sessions-index; provider filtering and meta
-    // translation happen in the client join. This path stays structure-only.
-
-    async listGroupedTaskViewStructure(params) {
-      // Raw grouped structure (no tasks-table join); content comes from sessions-index, joined client-side.
-      // Keep the auto-archive trigger on par with listGroupedTaskView (expire stale tasks on view entry).
-      await runWorkspaceTaskAutoArchive(params.workspaceScopes);
-      return taskIndexRepo.queryGroupedTaskViewStructure(params);
-    },
-
-    async applyGroupedTaskViewOrder(params) {
-      const result = await taskIndexRepo.applyGroupedTaskViewOrder({
-        ...params,
-        // The grouped reorder response must inherit the list query's glm provider boundary,
-        // or legacy external-provider tasks reappear briefly via the unfiltered second query.
-        provider: GLM_PROVIDER,
-      });
-      for (const scope of params.workspaceScopes) {
-        emitWorkspaceTaskListChanged(scope, undefined, "task_meta_changed");
-      }
-      return {
-        nodes: result.nodes.map((node) =>
-          node.type === "task"
-            ? { ...node, task: rememberIndexedTaskMeta(node.task) }
-            : {
-                ...node,
-                tasks: node.tasks.map(rememberIndexedTaskMeta),
-              },
-        ),
-      };
-    },
-
     async listArchivedTasks(params): Promise<ZCodeTaskMeta[]> {
       const tasks = await taskIndexRepo.listTaskMetas({
         workspacePath: params.workspacePath,
@@ -2862,46 +2577,6 @@ export function createZCodeTaskServiceAdapter(
         archived: true,
       });
       return tasks.map(rememberIndexedTaskMeta);
-    },
-
-    async archiveStaleTasks(params): Promise<ZCodeTaskMeta[]> {
-      // The stale-archive API matches the settings auto-archive: sweep every legacy provider.
-      const archivedTasks = await taskIndexRepo.archiveStaleTasks({
-        ...params,
-      });
-      for (const task of archivedTasks) {
-        setOverlay(task, { archived: true });
-        rememberIndexedTaskMeta(task);
-        // Same as runWorkspaceTaskAutoArchive: task_meta_changed drives the membership-refetch convergence.
-        emitWorkspaceTaskListChanged(task, task, "task_meta_changed");
-      }
-      return archivedTasks;
-    },
-
-    async archiveWorkspaceTasks(params): Promise<ZCodeTaskMeta[]> {
-      const tasks = await taskIndexRepo.listTaskMetas({
-        workspacePath: params.workspacePath,
-        workspaceIdentity: params.workspaceIdentity,
-        provider: GLM_PROVIDER,
-        archived: false,
-      });
-      for (const task of tasks) {
-        setOverlay(task, { archived: true });
-        await taskIndexRepo.updateTaskState({
-          workspacePath: task.workspacePath,
-          workspaceIdentity: task.workspaceIdentity,
-          taskId: task.taskId,
-          patch: { archived: true },
-        });
-      }
-      // Bulk archive has no per-task meta; task_meta_changed drives the membership-refetch convergence.
-      emitWorkspaceTaskListChanged(params, undefined, "task_meta_changed");
-      return taskIndexRepo.listTaskMetas({
-        workspacePath: params.workspacePath,
-        workspaceIdentity: params.workspaceIdentity,
-        provider: GLM_PROVIDER,
-        archived: true,
-      });
     },
 
     async getTaskSnapshot(params): Promise<ZCodeTaskSnapshot | null> {
@@ -2922,9 +2597,9 @@ export function createZCodeTaskServiceAdapter(
         taskId: params.taskId,
         workspacePath: params.workspacePath,
         workspaceIdentity: params.workspaceIdentity,
-        // The phone replayable first paint snapshots before any later resumeTask. Feed the
-        // model/thoughtLevel resolved from task meta into session/resume so cold restore does
-        // not pollute context window or reasoning level with workspace/draft defaults.
+        // 手机 replayable 首屏 snapshot 会先于后续 resumeTask 读取。
+        // 这里必须把 task meta 解析出的历史模型和 thoughtLevel 传进 session/resume，
+        // 避免冷恢复用 workspace/draft 默认配置污染 context window 与思考强度。
         model,
         thoughtLevel,
       });
@@ -2934,11 +2609,9 @@ export function createZCodeTaskServiceAdapter(
         const legacySnapshot = limitTaskSnapshotMessages(restored.snapshot, params.messageLimit);
         const limitDurationMs = Date.now() - limitStartedAt;
         const indexStartedAt = Date.now();
-        const indexedMeta =
-          (await taskIndexRepo.getTaskMeta(params)) ??
-          (await syncTaskIndexMeta(legacySnapshot.meta));
+        const indexedMeta = (await taskIndexRepo.getTaskMeta(params)) ?? legacySnapshot.meta;
         const indexDurationMs = Date.now() - indexStartedAt;
-        logger.info(undefined, "[zcode-task-service] history snapshot loaded", {
+        logger.info(undefined, "[zcode-task-service] 历史快照读取完成", {
           clientMode: params.clientMode ?? "unknown",
           durationMs: Date.now() - startedAt,
           indexDurationMs,
@@ -2962,11 +2635,11 @@ export function createZCodeTaskServiceAdapter(
         params.messageLimit,
       );
       const projectionDurationMs = Date.now() - projectionStartedAt;
-      // The session owner's snapshot refreshes the index projection; syncTaskMeta keeps user-renamed titles.
+      // 恢复先从 CLI 对账事实，再补模型/思考深度/正文；快照不再推导持久状态。
       const indexStartedAt = Date.now();
-      const indexedMeta = await syncTaskIndexMeta(zcodeSnapshot.meta);
+      const indexedMeta = await syncTaskIndexSnapshot(snapshot);
       const indexDurationMs = Date.now() - indexStartedAt;
-      logger.info(undefined, "[zcode-task-service] history snapshot loaded", {
+      logger.info(undefined, "[zcode-task-service] 历史快照读取完成", {
         clientMode: params.clientMode ?? "unknown",
         durationMs: Date.now() - startedAt,
         indexDurationMs,
@@ -2986,7 +2659,7 @@ export function createZCodeTaskServiceAdapter(
       const startedAt = Date.now();
       const snapshot = await service.getTaskSnapshot(params);
       if (!snapshot) {
-        logger.info(undefined, "[zcode-task-service] history snapshot ETag empty", {
+        logger.info(undefined, "[zcode-task-service] 历史快照 ETag 读取为空", {
           clientMode: params.clientMode ?? "unknown",
           durationMs: Date.now() - startedAt,
           messageLimit: params.messageLimit ?? null,
@@ -3000,7 +2673,7 @@ export function createZCodeTaskServiceAdapter(
       const etag = createHash("sha256").update(JSON.stringify(snapshot)).digest("hex");
       const etagDurationMs = Date.now() - etagStartedAt;
       if (params.ifNoneMatch && params.ifNoneMatch === etag) {
-        logger.info(undefined, "[zcode-task-service] history snapshot ETag hit", {
+        logger.info(undefined, "[zcode-task-service] 历史快照 ETag 命中缓存", {
           clientMode: params.clientMode ?? "unknown",
           durationMs: Date.now() - startedAt,
           etagDurationMs,
@@ -3012,7 +2685,7 @@ export function createZCodeTaskServiceAdapter(
         });
         return { snapshot: null, etag, notModified: true };
       }
-      logger.info(undefined, "[zcode-task-service] history snapshot ETag computed", {
+      logger.info(undefined, "[zcode-task-service] 历史快照 ETag 生成完成", {
         clientMode: params.clientMode ?? "unknown",
         durationMs: Date.now() - startedAt,
         etagDurationMs,
@@ -3084,9 +2757,8 @@ export function createZCodeTaskServiceAdapter(
       modifiedSince?: number;
       limit?: number;
     }): Promise<ZCodeImportableSessionCandidate[]> {
-      // After legacy ACP sunset this stayed a stub and the migration wizard missed
-      // ~/.claude/projects. workspaceIdentity only affects the import destination; scanning
-      // filters by the jsonl cwd and an optional workspacePath.
+      // legacy ACP 下线后 scanImportableClaudeSessions 被留成空桩，迁移向导扫不到 ~/.claude/projects。
+      // workspaceIdentity 仅影响导入落盘目录，扫描仍按 jsonl 内 cwd 与可选 workspacePath 过滤。
       void params.workspaceIdentity;
       return claudeNativeSessionImportRepo.scanImportableSessions({
         workspacePath: params.workspacePath,
@@ -3112,7 +2784,7 @@ export function createZCodeTaskServiceAdapter(
           const snapshot = await options.zcodeAgentService.createSession({
             workspacePath: source.workspacePath,
             workspaceIdentity: targetWorkspaceIdentity,
-            sessionId: buildImportedClaudeTaskId(source.workspacePath, source.sessionId),
+            // 显式重新导入产生新 CLI 会话，不能用来源 hash 覆盖已删除或已继续对话的记录。
             sessionTraceId: createSessionTraceId(),
             persistence: "immediate",
             importedHistory: {
@@ -3128,9 +2800,9 @@ export function createZCodeTaskServiceAdapter(
             },
           });
           const meta = await syncTaskIndexSnapshot(snapshot);
-          // Imported tasks must be real ZCode sessions or setModel/sendPrompt miss the runtime.
-          // Keep migrationSource so the task list does not treat Claude Code imports as new local sessions.
-          return syncTaskIndexMeta({ ...meta, migrationSource: "claudeCode" });
+          // 导入后的任务必须是真实 ZCode session，setModel/sendPrompt 才能继续命中 runtime。
+          // 同时保留 migrationSource，避免任务列表把 Claude Code 迁移历史当成本地新会话。
+          return updateIndexedPresentation({ ...meta, migrationSource: "claudeCode" });
         },
         onTaskImported: (meta) => {
           rememberIndexedTaskMeta(meta);
@@ -3141,7 +2813,7 @@ export function createZCodeTaskServiceAdapter(
               taskId: meta.taskId,
             },
             meta,
-            // Imports keep the legacy task_meta_changed semantics.
+            // 导入沿用 task_meta_changed 旧语义。
             "task_meta_changed",
           );
         },
@@ -3149,10 +2821,9 @@ export function createZCodeTaskServiceAdapter(
     },
 
     async setMode(params): Promise<void> {
-      // session/setMode -> v4 switchCollaborationMode (CAS; revision convergence in
-      // sendHostCasCommandV4). The v4 handler emits no legacy state.updated; observer
-      // consistency lands with the desktop v4 toolbar batch (read path converges on the v4
-      // store) and the initiator stays faithful via resumeSnapshot below.
+      // session/setMode → v4 switchCollaborationMode（CAS，revision 收敛见
+      // sendHostCasCommandV4）。v4 handler 不发旧 state.updated，观察端一致性与桌面
+      // v4 工具条切换同批（读路径 v4 store 收口）；发起端由下方 resumeSnapshot 保真。
       const target = getTaskTarget(params.taskId);
       await switchCollaborationModeViaProtocol(target, toZCodeMode(params.mode) ?? "build");
       const snapshot = await resumeSnapshot(target);
@@ -3169,19 +2840,18 @@ export function createZCodeTaskServiceAdapter(
         });
       }
       if (params.configId === THOUGHT_LEVEL_CONFIG_ID) {
-        // session/setThoughtLevel -> v4 switchModelConfig (no dedicated v4 thought command;
-        // the thought field carries it, with provider/model from the current session selection,
-        // same command surface as the desktop v4 toolbar). Same provider+model switches
-        // directly with no runtimeModel (provider credentials) resolution, which is exactly why
-        // setModel cannot move yet (see the setModel note below).
+        // session/setThoughtLevel → v4 switchModelConfig（v4 无独立思考深度命令，
+        // thought 字段承载；provider/model 取当前会话选型，与桌面 v4 工具条同一命令面）。
+        // 同 provider 同 model 直切，不涉及 runtimeModel（provider 凭据）解析——这正是
+        // setModel 尚不能迁移的原因（见下方 setModel 标注）。
         const current = await options.zcodeAgentService.readSession({
           workspacePath: target.workspacePath,
           workspaceIdentity: target.workspaceIdentity,
           sessionId: params.taskId,
         });
         const model = current.settings.model.current;
-        // Unbound sessions may view, but a bare level switch must not guess Provider/Model.
-        if (!model) throw new Error("Select a model before setting the thought level");
+        // 未绑定会话可以查看，但单独切档位不能猜测 Provider/Model。
+        if (!model) throw new Error("请先选择模型，再设置思考档位");
         await sendConfigCasCommandV4(
           target,
           "switchModelConfig",
@@ -3204,16 +2874,16 @@ export function createZCodeTaskServiceAdapter(
     },
 
     async setModel(params): Promise<ZCodeConfigOption[]> {
-      // The replayable facade still needs the Session Snapshot returned by the legacy op;
-      // model-execution truth moved to the target Worker Registry and the host sends only the
-      // Selection. Endgame = the task facade consuming V4 config projection and revision natively.
+      // replayable facade 仍依赖 legacy op 返回的 Session
+      // Snapshot；模型执行事实已经收敛到目标 Worker Registry，Host 只发送 Selection。
+      // 过渡归宿 = task facade 原生消费 V4 config 投影与 revision。
       const target = getTaskTarget(params.taskId);
       await options.zcodeAgentService.setModel({
         workspacePath: target.workspacePath,
         workspaceIdentity: target.workspaceIdentity,
         sessionId: params.taskId,
-        // A replayable/legacy modelId may be just a UI runtime name (e.g. gpt-5.5); with
-        // same-named custom providers, only the structured ModelSelection from the UI is trustworthy.
+        // replayable/legacy facade 的 modelId 可能只是 UI 运行态模型名（如 gpt-5.5）。
+        // 多个自定义 provider 同名时只能信任 UI 传入的结构化 ModelSelection。
         model: params.modelSelection,
       });
       const snapshot = await resumeSnapshot(target);
@@ -3225,10 +2895,9 @@ export function createZCodeTaskServiceAdapter(
       const target = getTaskTarget(params.taskId);
       const model = params.modelSelection;
       const thoughtLevel = params.thoughtLevel?.trim() ?? "";
-      // Automation used to run legacy session/setModel and then a V4 Think. When the target
-      // model's default Think matches, the second step noops without ModelSelected, leaving
-      // the runtime switched but the conversation projection stale. One V4 command updates
-      // both atomically.
+      // automation 过去先走 legacy session/setModel，再发 V4 Think。若目标模型
+      // 已带相同默认 Think，第二步会 noop 且不产 ModelSelected，导致 runtime 已切换但
+      // conversation 投影仍显示旧模型。这里用一条 V4 命令原子更新 runtime 与投影。
       await sendConfigCasCommandV4(
         target,
         "switchModelConfig",
@@ -3240,10 +2909,9 @@ export function createZCodeTaskServiceAdapter(
         `automation session=${params.taskId} model=${model.providerId}/${model.modelId} thought=${thoughtLevel}`,
       );
       if (thoughtLevel) {
-        // Cross-model switchModelConfig adopts the target model's default Think first, avoiding
-        // the source model's level. Automation thought is validated against the target model by
-        // the create/edit form, so once the model event lands, re-converge with a same-model
-        // command: noop on the default, else a second config delta.
+        // 跨模型 switchModelConfig 会先采用目标模型默认 Think，避免误用源模型档位。
+        // automation 的 thought 已由创建/编辑表单按目标模型校验，可在模型事件落地后
+        // 再以同模型命令显式收敛；同默认值时 noop，非默认值时发布第二个 config delta。
         await sendConfigCasCommandV4(
           target,
           "switchModelConfig",
@@ -3273,14 +2941,13 @@ export function createZCodeTaskServiceAdapter(
 
     async getTaskNativeSessionLogFile() {
       const path = resolveZCodeAgentCurrentLogFilePath();
-      // Returns the ZCode Agent structured JSONL log; the per-line sessionId filters to this task.
+      // 返回 ZCode Agent 的结构化日志 JSONL；日志行中的 sessionId 用于按当前任务排查。
       return { provider: GLM_PROVIDER, path, exists: existsSync(path) };
     },
 
     async getModelTrajectory(params) {
-      // The ZCode Agent persists model-io keyed by sessionId = taskId (see the other
-      // sessionId: params.taskId uses in this file); rebuild this task's model calls by
-      // sessionId for the UI sidebar timeline.
+      // ZCode Agent 把 taskId 当作 sessionId 落盘 model-io（见本文件其它 sessionId: params.taskId 用法），
+      // 这里按 sessionId 还原该 task 的模型调用轨迹，供 UI 侧边栏可视化。
       const trajectory = await readModelTrajectory(params.taskId, params.limit);
       logger.info(
         `[ZCodeTaskService] getModelTrajectory taskId=${params.taskId} records=${trajectory.records.length} files=${trajectory.sourceFiles.length} truncated=${trajectory.truncated}`,
@@ -3289,9 +2956,8 @@ export function createZCodeTaskServiceAdapter(
     },
 
     async getTaskTokenUsage(params): Promise<ZCodeTaskTokenUsageResult> {
-      // The usage panel needs the task's cumulative model spend, not usage_update's context
-      // window. Read the model_usage aggregate from agent SQLite via the ZCode Protocol so
-      // desktop and remote share one source of truth.
+      // 摘要面板需要展示 task 的累计模型消耗，不能复用 usage_update 的 context window。
+      // 这里通过 ZCode Protocol 读 agent SQLite 的 model_usage 聚合，保持桌面和远控同一事实源。
       return options.zcodeAgentService.getTaskTokenUsage({
         workspacePath: params.workspacePath,
         workspaceIdentity: params.workspaceIdentity,
@@ -3310,22 +2976,82 @@ export function createZCodeTaskServiceAdapter(
       await options.zcodeAgentService.disposeWorkspace(normalizeWorkspaceParams(params));
     },
 
+    async previewArchivedTaskDeletion(params) {
+      const preview = options.zcodeAgentService.previewSessionDeletion;
+      if (!preview) throw new Error("session-data.unavailable");
+      const archived = await taskIndexRepo.isTaskArchived(params);
+      const result = await preview({
+        sessionId: params.taskId,
+        workspace: normalizeWorkspaceParams(params),
+      });
+      if (!archived && !result.completed && !result.incomplete)
+        return { ...result, blockedReason: "not-archived" as const };
+      return result;
+    },
+
+    async previewArchivedTaskDeletions({ tasks }) {
+      const preview = options.zcodeAgentService.previewSessionDeletions;
+      if (!preview) throw new Error("session-data.unavailable");
+      if (!tasks.length) return { results: [] };
+      const archived = await Promise.all(tasks.map((task) => taskIndexRepo.isTaskArchived(task)));
+      const { results } = await preview({
+        items: tasks.map((task) => ({
+          sessionId: task.taskId,
+          workspace: normalizeWorkspaceParams(task),
+        })),
+      });
+      // 未归档判定与单项预检一致：已在删除或已完成的续删不受归档状态影响。
+      return {
+        results: results.map((result, index) =>
+          "preview" in result &&
+          !archived[index] &&
+          !result.preview.completed &&
+          !result.preview.incomplete
+            ? { preview: { ...result.preview, blockedReason: "not-archived" as const } }
+            : result,
+        ),
+      };
+    },
+
+    async permanentlyDeleteArchivedTask(params) {
+      const execute = options.zcodeAgentService.executeSessionDeletion;
+      if (!execute) throw new Error("session-data.unavailable");
+      if (!(await taskIndexRepo.reservePermanentDeletion(params)))
+        return {
+          sessionId: params.taskId,
+          status: "blocked" as const,
+          sessionIds: [],
+          retainedArtifacts: 0,
+          reason: "not-archived",
+        };
+      // 响应丢失时保留准入；重试向 CLI 查询同一身份的持久结果，不把未知结果当作可恢复会话。
+      const result = await execute({
+        sessionId: params.taskId,
+        workspace: normalizeWorkspaceParams(params),
+        revision: params.revision,
+        operationId: params.operationId,
+      });
+      if (result.status === "deleted") {
+        await taskIndexRepo.completePermanentDeletion(params, result.sessionIds);
+        emitWorkspaceTaskListChanged(params, undefined, "task_deleted");
+      } else if (result.status === "blocked") await taskIndexRepo.releasePermanentDeletion(params);
+      return result;
+    },
+
     async deleteTask(params): Promise<void> {
-      setOverlay(params, { deleted: true });
-      const meta = await updateIndexedTaskState(params, { deleted: true });
-      // task_meta_changed only refetches normal membership and cannot express hard deletion;
-      // sessions-index still returns sessions kept in the CLI. task_deleted makes the UI drop
-      // cached entries and bump the deleted-tombstone generation so tasks do not resurrect
-      // after restart or live upsert. meta rides along so duplicate desktop/remote subscriptions
-      // dedupe the membership bump by event.
-      emitWorkspaceTaskListChanged(params, meta, "task_deleted");
+      await taskIndexSyncer.mutateSessionFacts(
+        { ...params, sessionId: params.taskId },
+        { type: "delete" },
+      );
     },
 
     async deleteArchivedTask(params): Promise<boolean> {
       const meta = await taskIndexRepo.deleteArchivedTask(params);
       if (!meta) return false;
-      // Persist before the overlay, or failures get hidden early by the in-memory deleted flag.
-      setOverlay(params, { deleted: true });
+      await taskIndexSyncer.mutateSessionFacts(
+        { ...params, sessionId: params.taskId },
+        { type: "delete" },
+      );
       emitWorkspaceTaskListChanged(params, meta, "task_deleted");
       return true;
     },
@@ -3346,26 +3072,25 @@ export function createZCodeTaskServiceAdapter(
           taskId,
         };
         try {
-          // Keep per-item transactions and the archived guard: one failure rolls nothing back and hides nothing early.
+          // 保留逐项事务与归档 guard：一项失败不能回滚其它成功项，也不能提前隐藏失败项。
           const meta = await taskIndexRepo.deleteArchivedTask(target);
           if (!meta) {
             result.skippedTaskIds.push(taskId);
             continue;
           }
-          setOverlay(target, { deleted: true });
+          await taskIndexSyncer.mutateSessionFacts(
+            { ...target, sessionId: taskId },
+            { type: "delete" },
+          );
           result.deletedTaskIds.push(taskId);
         } catch (error) {
           result.failedTaskIds.push(taskId);
-          logger.warn(undefined, "[ArchivedTaskDeletion] batch item delete failed", {
-            ...target,
-            error,
-          });
+          logger.warn(undefined, "[ArchivedTaskDeletion] 批次目标删除失败", { ...target, error });
         }
       }
       if (result.deletedTaskIds.length > 0) {
-        // Root cause: per-item calls broadcast each time, driving full re-reads on host and UI.
-        // One workspace event per batch still bumps deleted membership on every observer so
-        // tasks cannot resurrect.
+        // 根因：循环调用单条接口会逐项广播，驱动 Host 与 UI 各自全量重读。
+        // 批次完成只发一次 workspace 事件，仍使所有观察端换代 deleted membership，防止任务复活。
         emitWorkspaceTaskListChanged(params, undefined, "task_deleted");
       }
       logger.info(undefined, "[ArchivedTaskDeletion] batch completed", {
@@ -3380,81 +3105,15 @@ export function createZCodeTaskServiceAdapter(
     },
 
     async renameTask(params): Promise<ZCodeTaskMeta> {
-      const renamedAt = Date.now();
-      logger.info(undefined, "[ZCodeTaskService] renameTask start", {
-        taskId: params.taskId,
-        workspacePath: params.workspacePath,
-        workspaceIdentity: params.workspaceIdentity,
-        workspaceKey: resolveWorkspaceKey(params),
-        titleLength: params.title.length,
-      });
-      try {
-        setOverlay(params, { title: params.title });
-        logger.info(undefined, "[ZCodeTaskService] renameTask overlay set", {
-          taskId: params.taskId,
-          workspaceKey: resolveWorkspaceKey(params),
-        });
-        const meta = await updateIndexedTaskState(params, {
-          title: params.title,
-          // Manual rename is an app-side meta change. The title used to be written without
-          // bumping updatedAt, so optimistic merge treated the old same-timestamp longer title
-          // as stronger meta and the rename waited for task completion.
-          updatedAt: renamedAt,
-          titleOverridden: true,
-        });
-        logger.info(undefined, "[ZCodeTaskService] renameTask index updated", {
-          taskId: params.taskId,
-          workspaceKey: resolveWorkspaceKey(params),
-          updatedAt: meta.updatedAt,
-          titleLength: meta.title.length,
-        });
-        try {
-          const ack = await options.zcodeAgentService.sendConversationCommandV4({
-            workspacePath: params.workspacePath,
-            workspaceIdentity: params.workspaceIdentity,
-            envelope: createHostCommandEnvelope({
-              type: "renameSession",
-              sessionId: params.taskId,
-              payload: { title: params.title },
-            }),
-          });
-          assertV4CommandAckOk("renameSession", ack, `session=${params.taskId}`);
-        } catch (error) {
-          // The legacy sidebar rename wrote only tasks-index, while v4 sessions-index reads
-          // the CLI session store, losing manual titles. Best-effort renameSession sync; never
-          // fail the rename over tasks with no live v4 session.
-          logger.warn(
-            undefined,
-            "Renaming the v4 session store failed; keeping the task-index title",
-            {
-              taskId: params.taskId,
-              workspacePath: params.workspacePath,
-              workspaceIdentity: params.workspaceIdentity,
-              message: error instanceof Error ? error.message : String(error),
-            },
-          );
-        }
-        // A manual rename is a title change, unrelated to pin/archive/unread; use the dedicated reason.
-        emitWorkspaceTaskListChanged(params, meta, "task_title_changed");
-        logger.info(undefined, "[ZCodeTaskService] renameTask event emitted", {
-          taskId: params.taskId,
-          workspaceKey: resolveWorkspaceKey(params),
-        });
-        return meta;
-      } catch (error) {
-        logger.error(undefined, "[ZCodeTaskService] renameTask failed", {
-          taskId: params.taskId,
-          workspacePath: params.workspacePath,
-          workspaceIdentity: params.workspaceIdentity,
-          workspaceKey: resolveWorkspaceKey(params),
-          message: error instanceof Error ? error.message : String(error),
-        });
-        throw error;
-      }
+      const meta = await taskIndexSyncer.mutateSessionFacts(
+        { ...params, sessionId: params.taskId },
+        { type: "rename", title: params.title },
+      );
+      if (!meta) throw new Error("task.not-found");
+      return meta;
     },
 
     async setTaskPinned(params): Promise<ZCodeTaskMeta> {
-      setOverlay(params, { pinned: params.pinned });
       const meta = await updateIndexedTaskState(params, {
         pinned: params.pinned,
       });
@@ -3470,10 +3129,8 @@ export function createZCodeTaskServiceAdapter(
           workspaceIdentity: params.workspaceIdentity,
           expectedUnreadAt: params.expectedUnreadAt,
         });
-        // A stale phone tap can land after a newer terminal unread. On CAS miss, reconcile the
-        // service overlay to current meta instead of optimistically clearing into a renderer-only
-        // read state.
-        setOverlay(params, { unreadAt: result.meta.unreadAt });
+        // Bug 原因：旧手机点击可能晚于新的终态未读到达。CAS 未命中时必须把当前 meta
+        // 广播出去让 renderer 对账，不能先乐观清除后留下 renderer-only 已读状态。
         if (result.cleared) {
           emitWorkspaceTaskListChanged(params, result.meta, "task_meta_changed");
         }
@@ -3481,25 +3138,21 @@ export function createZCodeTaskServiceAdapter(
       }
 
       const unreadAt = params.unread ? Date.now() : undefined;
-      setOverlay(params, { unreadAt });
       const meta = await updateIndexedTaskState(params, { unreadAt });
-      // The repository may bump unreadAt to avoid same-millisecond CAS collisions; reconcile
-      // the overlay to the persisted value or later snapshots keep exposing the old marker.
-      setOverlay(params, { unreadAt: meta.unreadAt });
-      // unread ownership is absent from tasks-index/sessions-index; task_meta_changed must trigger the membership refetch.
+      // Bug 原因：repository 可能为避免同毫秒 CAS 版本碰撞而推进 unreadAt；
+      // 必须把最终持久值广播给 renderer 对账，否则后续 snapshot 会继续暴露旧 marker。
+      // unread 归属在 tasks-index、sessions-index 不携带，必须走 task_meta_changed 触发 membership 重拉。
       emitWorkspaceTaskListChanged(params, meta, "task_meta_changed");
       return meta;
     },
 
     async archiveTask(params): Promise<ZCodeTaskMeta> {
-      setOverlay(params, { archived: true });
       const meta = await updateIndexedTaskState(params, { archived: true });
       emitWorkspaceTaskListChanged(params, meta, "task_archived");
       return meta;
     },
 
     async unarchiveTask(params): Promise<ZCodeTaskMeta> {
-      setOverlay(params, { archived: false });
       const meta = await updateIndexedTaskState(params, { archived: false });
       emitWorkspaceTaskListChanged(params, meta, "task_unarchived");
       return meta;
@@ -3514,9 +3167,8 @@ export function createZCodeTaskServiceAdapter(
     },
 
     onDynamicTaskTerminalOutcome(taskId: string): Event<ZCodeTaskTerminalOutcome> {
-      // Merge migration: the V4 syncer exposes only normalized terminal kinds, no legacy
-      // event payload. Automation needs a stable result, so completed/failed map to the public
-      // outcome here.
+      // 合并迁移：V4 syncer 只暴露归一化后的终态 kind，不再携带旧协议 event payload。
+      // automation 只需要稳定收口运行结果，因此 completed/failed 在此映射为公开 outcome。
       return (listener) =>
         taskIndexSyncer.onSessionTerminalEvent((terminal) => {
           if (terminal.target.sessionId !== taskId) {
@@ -3556,21 +3208,18 @@ export function createZCodeTaskServiceAdapter(
       return (listener) => {
         const localDisposable = getTaskEmitter(target).event(listener);
         if (legacySnapshotTaskKeys.has(taskKey(target))) {
-          // Bugfix: legacy ACP tasks have no zcode-cli sqlite session and restore read-only.
-          // Subscribing them to the ZCode Protocol retriggers Session-not-active log floods;
-          // the local emitter already covers rename/archive metadata events.
+          // Bugfix: legacy ACP task 没有 zcode-cli sqlite session，恢复后只能作为只读历史。
+          // 若继续向 ZCode Protocol 建 desktop-continuous/replayable 订阅，会反复触发
+          // Session is not active 并刷爆日志；本地 emitter 已足够承接 rename/archive 等元数据事件。
           return localDisposable;
         }
-        // M5 3-2 review (2026-07-06): this remains the last consumer of the legacy
-        // session/subscribe vocabulary in services/ (stream projection source for
-        // replayable/bots). Write paths (send/stop/interaction replies) already converged on
-        // v4 commands; read-side consumers are bots handleStreamEvent (10-event vocabulary) and
-        // the host-mirror taskRealtimePort (same ZCodeStreamEvent vocabulary). Moving both to
-        // v4 frames means redoing relay protocol + phone store + bots projection in one wave
-        // (ui/store is owned by a parallel agent this wave; keep clear).
-        // Removal rescheduled to the replayable read-path v4 store wave (wave 3), torn down
-        // together with the host/index.ts mirror, mapStateUpdated/mapServiceEvent, and
-        // agentService.onDynamicSessionEvent.
+        // M5 ③-2 复核（2026-07-06）：这里仍是 services/ 内旧 session/subscribe 词表的
+        // 最后消费点（replayable/bots 的 stream 投影源）。写路径（send/stop/交互回执）
+        // 本波已收敛 v4 命令；读路径消费方是 bots handleStreamEvent（10 种事件词表）与
+        // host 镜像 taskRealtimePort（词表同为 ZCodeStreamEvent），二者换 v4 帧 = relay
+        // 协议 + 手机 store + bots 投影整波重做（且 ui/store 本波由并行 agent 主修，避让）。
+        // 死期改判 = replayable 读路径 v4 store 波次（波次 3），与 host/index.ts 镜像、
+        // mapStateUpdated/mapServiceEvent、agentService.onDynamicSessionEvent 同批摘除。
         const upstreamDisposable = options.zcodeAgentService.onDynamicSessionEvent({
           workspacePath: params.workspacePath,
           workspaceIdentity: params.workspaceIdentity,
@@ -3599,10 +3248,9 @@ export function createZCodeTaskServiceAdapter(
       }
       disposed = true;
       memoryDiagnostics.dispose();
-      // The syncer holds the agentService v4 frame subscriptions (sessions-index and
-      // workspace-config); dispose them before agentService.disposeAll or emitter dispose
-      // callbacks hit a dead syncer. workspaceEmitters moved into the syncer and are reclaimed
-      // by syncer.disposeAll.
+      // syncer 持有 agentService 的 v4 帧订阅（sessions-index/workspace-config），
+      // 必须在 agentService.disposeAll 前释放，否则 emitter dispose 时仍会回调到已失效的 syncer。
+      // workspaceEmitters 已下沉到 syncer，由 syncer.disposeAll 统一回收。
       taskIndexSyncer.disposeAll();
       for (const scope of botConnectionScopes.values()) void scope.dispose();
       botConnectionScopes.clear();
@@ -3615,8 +3263,8 @@ export function createZCodeTaskServiceAdapter(
         return;
       }
       disposed = true;
-      // On app exit, detach the task index syncer before waiting on the agent process tree,
-      // or the host exit takes zcode-cli's SIGKILL fallback timer down with it.
+      // app 退出必须先断开 task index syncer 的订阅，再等待 agent 进程树完成清理；
+      // 否则 host 退出时会把 zcode-cli 的 SIGKILL 兜底 timer 一起带走。
       taskIndexSyncer.disposeAll();
       await Promise.all([...botConnectionScopes.values()].map((scope) => scope.dispose()));
       botConnectionScopes.clear();
@@ -3635,14 +3283,6 @@ function normalizeWorkspaceParams(params: {
   return {
     workspacePath: params.workspacePath,
     workspaceIdentity: params.workspaceIdentity,
-  };
-}
-
-function applyOverlayToMeta(meta: ZCodeTaskMeta, overlay: TaskOverlay): ZCodeTaskMeta {
-  return {
-    ...meta,
-    title: overlay.title ?? meta.title,
-    unreadAt: overlay.unreadAt,
   };
 }
 
@@ -3723,9 +3363,8 @@ function limitTaskSnapshotMessages(
   return {
     ...snapshot,
     messages: history.truncatedBefore ? snapshot.messages.slice(-limit) : snapshot.messages,
-    // The phone replayable first paint takes a tail window for performance.
-    // Returned-count-equals-limit is no longer a has-older-history heuristic: short terminal
-    // snapshots can be truncated windows too.
+    // 手机 replayable 首屏为了性能只拿尾部窗口。
+    // UI 不能再用“返回条数是否等于 limit”猜测是否还有更早历史，因为短尾部终态快照也可能是裁剪窗口。
     history,
   };
 }
@@ -3733,8 +3372,8 @@ function limitTaskSnapshotMessages(
 function parseModelPickerValue(value: string): ModelSelection {
   const customModel = decodeCustomModelValue(value);
   if (customModel?.providerId && customModel.modelName) {
-    // The dropdown's custom:provider:model is display-only; passed verbatim, zcode-cli
-    // truncated at the first colon and sent glm/custom, triggering Unsupported model.
+    // UI 下拉的 custom:provider:model 只是展示态，不能原样传给 zcode-cli。
+    // 旧解析会先按冒号截断成 custom，最终下发 glm/custom，触发 Unsupported model。
     return {
       providerId: customModel.providerId,
       modelId: customModel.modelName,
@@ -3749,8 +3388,8 @@ function toZCodeMode(mode: ZCodeTaskMode | undefined): ZCodeSessionMode | undefi
     case "plan":
       return "plan";
     case "edit":
-      // The automation UI's auto-edit maps to canonical edit; the old mapping missed it and
-      // the caller's ?? build silently downgraded the permission mode to confirm-before-edit.
+      // automation UI 保存的“自动编辑”使用 canonical edit。旧映射漏掉该值，
+      // 调用方的 ?? build 会把权限模式静默降级成“变更前确认”。
       return "edit";
     case "guarded":
       return "guarded";
@@ -3793,8 +3432,8 @@ function addSessionForkSnapshotFallback(
       role: "user",
       content: "",
       timestamp: snapshot.session.createdAt,
-      // Legacy chat-only forks stored no synthetic notice; recover a non-navigable separator
-      // from session.parentSessionId so the fork origin stays visible.
+      // 旧的纯对话 fork 没有落库 synthetic notice，只能从 session.parentSessionId
+      // 恢复一个不可跳转的分割线，避免历史 fork 会话完全看不到来源边界。
       syntheticTimeline: {
         version: 1,
         kind: "synthetic",
@@ -3831,9 +3470,8 @@ function addGoalVerificationTimelineSnapshotFallback(
       role: "assistant",
       content: "",
       timestamp: item.startedAt ?? item.updatedAt,
-      // The goal verifier lifecycle is persistent agent-snapshot state and may have no message
-      // history; the task facade must also backfill dividers by target+iteration and anchor so
-      // restore neither duplicates nor misplaces them.
+      // goal verifier lifecycle 是 agent snapshot 的持久状态，不一定有
+      // 对应 message history；task facade 也要按 target+iteration 和 anchor 补 divider，避免恢复后重复或错位。
       syntheticTimeline: item,
     }));
   if (timelineMessages.length === 0) {
@@ -3891,8 +3529,8 @@ function normalizeGoalVerificationTimelineMessageOrder(
   if (timelineMessages.length === 0) {
     return messages;
   }
-  // Verifier dividers already in agent history can also land after the next user input due to
-  // async arrival; the snapshot must reproject by anchor, not only backfill missing dividers.
+  // agent history 已存在的 verifier divider 也可能因为异步到达排到下一条用户输入后面；
+  // task facade snapshot 必须按 anchor 重新投影，而不是只给缺失 divider 做 fallback。
   return insertGoalVerificationTimelineMessages(
     messages.filter((message) => message.syntheticTimeline?.type !== "goal_verification"),
     timelineMessages,
@@ -3948,35 +3586,37 @@ function toZCodeDeliveryKind(
   return deliveryKind === "replayable" ? "web-remote-replayable" : "desktop-continuous";
 }
 
-function backgroundTaskNotificationToolUpdateFromInput(params: {
+function backgroundTaskNotificationToolUpdatesFromInput(params: {
   input: string | undefined;
   inputId: InputId | undefined;
+  originMeta: unknown;
   taskId: string;
   traceId: TraceId;
-}): Extract<ZCodeStreamEvent, { type: "tool_call_update" }> | null {
-  const parsed = parseZCodeBackgroundTaskNotificationText(params.input);
-  if (!parsed) {
-    return null;
-  }
-  const status = zcodeBackgroundTaskNotificationToolUpdateStatus(parsed.notification.status);
-  return {
-    type: "tool_call_update",
-    taskId: params.taskId,
-    traceId: params.traceId,
-    ...(params.inputId ? { inputId: params.inputId } : {}),
-    toolId: parsed.toolUseId,
-    status,
-    content: parsed.notification.result ?? parsed.notification.summary,
-    // Replayable dynamic events must also surface the notification error as the standard tool
-    // error, or phone remote and desktop continuous diverge on failure details.
-    ...(status === "failed" && parsed.notification.error
-      ? { error: parsed.notification.error }
-      : {}),
-    raw: attachZCodeBackgroundTaskNotificationToRaw(
-      { toolCallId: parsed.toolUseId },
-      parsed.notification,
-    ),
-  };
+}): Extract<ZCodeStreamEvent, { type: "tool_call_update" }>[] {
+  // 终态与失败原文优先取本轮 originMeta 的结构化结果，不解析 summary 文本。
+  // 合并轮的每条通知各自更新自己的工具。
+  return parseZCodeBackgroundTaskNotifications(params.input, params.originMeta).map((parsed) => {
+    const status = zcodeBackgroundTaskNotificationToolUpdateStatus(parsed.notification.status);
+    return {
+      type: "tool_call_update",
+      taskId: params.taskId,
+      traceId: params.traceId,
+      ...(params.inputId ? { inputId: params.inputId } : {}),
+      toolId: parsed.toolUseId,
+      status,
+      content: parsed.notification.result ?? parsed.notification.summary,
+      // replayable 动态事件也必须把 notification error 放到标准 tool error，
+      // 否则手机远控与桌面 continuous 的失败详情会产生分叉。
+      // 修复原因：合并轮没有结构化结果，通知里也没有 <error>，失败详情原来是空的。
+      ...(status === "failed"
+        ? { error: zcodeBackgroundTaskNotificationFailureText(parsed.notification) }
+        : {}),
+      raw: attachZCodeBackgroundTaskNotificationToRaw(
+        { toolCallId: parsed.toolUseId },
+        parsed.notification,
+      ),
+    };
+  });
 }
 
 function mapMessage(
@@ -3991,8 +3631,8 @@ function mapMessage(
   let syntheticTimeline: ZCodeTimelineMeta | undefined;
   for (const part of message.parts) {
     if (part.type === "text") {
-      // Structured synthetic messages (fork notice etc.) carry timeline meta in part.metadata;
-      // persistence drops that field, so hoist a copy onto the message for the UI separator.
+      // fork notice 等结构化 synthetic 消息把 timeline meta 写在 part.metadata 上；
+      // 持久化层不带 metadata 字段，所以提取一份挂到 message 级别供 UI 渲染分隔条。
       if (!syntheticTimeline) {
         const fromText = extractSyntheticTimelineFromTextPart(part);
         if (fromText) {
@@ -4000,8 +3640,8 @@ function mapMessage(
         }
       }
     } else if (part.type === "compaction" && !syntheticTimeline) {
-      // The compact summary/timelineText is agent-internal context, not chat body. Restore
-      // synthesizes only the divider from structured fields; copy comes from UI/TUI i18n.
+      // compact 的模型 summary/timelineText 属于 agent 内部上下文，不能作为正文透出。
+      // 持久化恢复只从结构化字段合成横线，展示文案由 UI/TUI 本地 i18n 决定。
       syntheticTimeline = synthesizeCompactionTimeline(part);
     }
   }
@@ -4021,7 +3661,7 @@ function mapMessage(
     role: message.info.role,
     content: textFromParts(message.parts),
     timestamp: message.info.time.created,
-    // Unbound restores still show full history; never fabricate a model for missing attribution.
+    // 未绑定恢复仍需呈现完整历史，不能为缺失的消息来源补默认模型。
     model: message.info.model ? formatModelPickerValue(message.info.model) : undefined,
     ...(syntheticTimeline ? { syntheticTimeline } : {}),
     ...(attachments ? { attachments } : {}),
@@ -4059,9 +3699,8 @@ function mapPromptAttachmentFromFilePart(
   const dataBase64 = dataBase64FromDataUrl(part.url);
   const localPath = localPathFromAttachmentPart(part.url, metadata);
 
-  // History restore used to treat file parts as model context only, never backfilling the UI
-  // attachments field, so attachment chips vanished. Re-project persisted file parts into
-  // their original sent-attachment shapes here.
+  // 历史恢复链路之前只把 file part 当作模型上下文，不回填 UI 的 attachments 字段。
+  // 用户消息恢复后附件 chip 因此消失；这里从 agent 持久化的 file part 反投影回发送时的附件形态。
   if (mimeType.startsWith("image/")) {
     return {
       kind: "image",
@@ -4172,8 +3811,8 @@ function synthesizeCompactionTimeline(
   const operationId = stringValue(metadata.operationId) ?? part.partId;
   const status = timelineStatusValue(metadata.timelineStatus);
   if (!status && !part.summaryMessageId) {
-    // The compact summary user message also carries compaction metadata, but it is model
-    // context, not a UI timeline; rendering it would add a stray divider on restore.
+    // compact summary user message 也带 compaction metadata，
+    // 但它是模型上下文，不是 UI timeline；否则 snapshot 恢复会多渲染一条横线。
     return undefined;
   }
   const trigger = timelineTriggerValue(metadata.trigger) ?? (part.auto ? "auto" : "manual");
@@ -4216,16 +3855,15 @@ function mapToolPart(
 ): ZCodePersistedToolCall {
   const state = part.state;
   const taskNotification = backgroundTaskNotifications?.get(part.callId);
-  // part.callId is the tool identity shared by the live stream and the terminal snapshot.
-  // Saving metadata alone lost toolCallId, leaving result-only transient tools uncovered by
-  // the terminal snapshot in phone replayable.
+  // ZCode Protocol 的 part.callId 是实时流和终态 snapshot 共同的工具身份。
+  // 以前只保存 metadata 会丢掉 toolCallId，手机 replayable 里 result-only 临时工具就无法被终态快照覆盖。
   const raw = attachZCodeBackgroundTaskNotificationToRaw(
     attachToolCallIdToRaw("metadata" in state ? (state.metadata ?? state) : state, part.callId),
     taskNotification,
   );
   if (state.status === "completed") {
-    // A completed snapshot here is the background-agent launch ACK; the failed notification
-    // must override it during replayable restore without touching stopped and other statuses.
+    // snapshot 里的 completed 是 background Agent launch ACK；failed
+    // notification 必须在 replayable restore 中覆盖它，但不能顺带改变 stopped 等既有语义。
     const notificationStatus = taskNotification?.status
       ? zcodeBackgroundTaskNotificationToolUpdateStatus(taskNotification.status)
       : undefined;
@@ -4237,7 +3875,9 @@ function mapToolPart(
       status: notificationFailed ? "failed" : "completed",
       input: state.input,
       output: state.output,
-      ...(notificationFailed && taskNotification?.error ? { error: taskNotification.error } : {}),
+      ...(notificationFailed && taskNotification
+        ? { error: zcodeBackgroundTaskNotificationFailureText(taskNotification) }
+        : {}),
       raw,
     };
   }
@@ -4422,15 +4062,14 @@ function mapSessionEvent(
   const payload = asRecord(event.payload);
   const inputId = stringValue(payload.inputId);
   const queryId = stringValue(payload.queryId);
-  // The compat layer's traceId means one user input through the end of its reply. The ZCode
-  // Protocol runtime trace is fallback-only when the event has no inputId, so one turn's
-  // chunk/tool/complete stay under a single trace.
+  // 兼容层对外的 traceId 语义是“一次用户输入到本轮回复结束”的轮次标识。
+  // ZCode Protocol runtime trace 只在事件没有 inputId 时兜底，避免同一轮 chunk/tool/complete 被拆成不同 trace。
   const eventInputId = inputId ?? activePromptInputId;
   const traceId = eventInputId ?? protocolTraceId;
   if (eventInputId && eventInputId !== protocolTraceId) {
     logger.debug(
       eventInputId,
-      `Aligned ZCode prompt inputId eventType=${event.type} protocolTrace=${protocolTraceId}`,
+      `对齐 ZCode prompt inputId eventType=${event.type} protocolTrace=${protocolTraceId}`,
     );
   }
   const turnKey = `${resolveWorkspaceKey(params)}:${event.sessionId}:${event.turnId ?? eventInputId ?? traceId}`;
@@ -4447,14 +4086,15 @@ function mapSessionEvent(
       ...(event.turnId ? { turnId: event.turnId } : {}),
       startedAt: event.timestamp,
     };
-    const taskNotificationToolUpdate = backgroundTaskNotificationToolUpdateFromInput({
+    const taskNotificationToolUpdates = backgroundTaskNotificationToolUpdatesFromInput({
       input: stringValue(payload.input),
+      originMeta: payload.originMeta,
       taskId: params.taskId,
       traceId,
       inputId: eventInputId,
     });
-    if (taskNotificationToolUpdate) {
-      return [runStartedEvent, taskNotificationToolUpdate];
+    if (taskNotificationToolUpdates.length > 0) {
+      return [runStartedEvent, ...taskNotificationToolUpdates];
     }
     if (
       stringValue(payload.inputSource) === "goal-continuation" &&
@@ -4521,7 +4161,7 @@ function mapSessionEvent(
   }
 
   if (event.type === "tool.updated") {
-    // The pre-tool preamble is not the final answer; the next model message needs its own received-body check.
+    // 工具调用前的前言不是最终回答；下一条模型消息需要独立核对已接收正文。
     if (payload.kind === "scheduled" && !parentToolUseIdFromToolPayload(payload)) {
       streamedTurnText.delete(turnKey);
     }
@@ -4535,9 +4175,9 @@ function mapSessionEvent(
       toolProjectionMemory?.toolNameById?.set(toolCallId, toolName);
     }
     if (isUserInputBackedPermissionToolName(toolName)) {
-      // For AskUserQuestion/ExitPlanMode, permission.requested is only a core waiting marker;
-      // the real questions arrive via interaction/requestUserInput. Projecting it as a normal
-      // permission shows an Allow/Deny dialog that cannot write answers into tool input.
+      // AskUserQuestion/ExitPlanMode 的 permission.requested 只是 core 的等待态标记；
+      // 真正需要展示的问题会通过 interaction/requestUserInput 到达。继续把它投成普通权限，
+      // UI 会出现 Allow/Deny 弹窗且无法把答案写回工具 input。
       return [];
     }
     return [permissionPayloadToStreamEvent(params.taskId, traceId, eventInputId, payload)];
@@ -4597,9 +4237,8 @@ function mapSessionEvent(
   if (event.type === "turn.completed") {
     const events: ZCodeStreamEvent[] = [];
     const response = stringValue(payload.response);
-    // Bugfix: tracking only saw-text-this-turn lets tool preambles mask the final-answer
-    // fallback. Append the current model message's missing suffix before terminal; skip when
-    // the full body already arrived.
+    // Bugfix: 只记录“本轮收到过文字”会让工具前言屏蔽最终回答兜底。
+    // 在终态之前补齐当前模型消息缺少的后缀；完整正文已到达时不重复投递。
     const streamed = streamedTurnText.get(turnKey)?.text ?? "";
     const missingResponse = response?.startsWith(streamed)
       ? response.slice(streamed.length)
@@ -4641,7 +4280,7 @@ function mapSessionEvent(
       ];
     }
     const attribution = errorAttributionSchema.safeParse(errorPayload.attribution);
-    // Dynamic task events also write the task index; fixing only the snapshot read path still loses live attribution.
+    // dynamic task event 也会写入 task index；只修 snapshot 读路径仍会丢 live 归因。
     return [
       {
         type: "task_error",
@@ -4649,7 +4288,7 @@ function mapSessionEvent(
         traceId,
         ...(eventInputId ? { inputId: eventInputId } : {}),
         error: stringValue(errorPayload.message) ?? "ZCode session failed",
-        // type is the outer classification; code is the real provider/subagent error to display.
+        // type 是外层错误分类，code 才是 provider/subagent 要展示的真实错误码。
         code: stringValue(errorPayload.code) ?? stringValue(errorPayload.type),
         detail: stringValue(errorPayload.detail),
         ...(attribution.success ? { attribution: attribution.data } : {}),
@@ -4678,8 +4317,8 @@ function maybeBuildApiRetryClearOnModelProgress(
   if (!hasActiveApiRetry || !isZCodeModelRetryRecoveryProgressPayload(payload)) {
     return null;
   }
-  // A retry attempt starting is not recovery; clearing immediately flickers the input bar.
-  // Clear the retrying state only once an attempt produces model content.
+  // 重试请求开始不代表恢复成功，立即清会让输入栏闪烁；
+  // 只有 retry attempt 真的产出模型内容，才清掉“重试中”运行态。
   return {
     type: "session_info_update",
     taskId,
@@ -4788,9 +4427,8 @@ function mapToolInputStreaming(
     );
     streamingToolInputById?.set(toolId, state);
     if (!shouldMaterializeZCodeStreamingToolInputPreview(state, { toolName })) {
-      // Perf fix: the compat projection used to parse the accumulated JSON on every delta and
-      // ship the full rawInput inside raw. Keep only a tombstone buffer and emit at budget and
-      // control boundaries, avoiding O(n^2) on host and renderer.
+      // 性能修复：services 兼容投影曾经每个 delta 都解析累计 JSON，并把 rawInput 全量塞进 raw。
+      // 这里先只维护 tombstone buffer，达到预算或控制边界再 emit，避免 host/renderer 双端 O(n²)。
       return null;
     }
     const preview = buildZCodeStreamingToolInputPreview(state.rawInput);
@@ -4849,8 +4487,8 @@ function mapToolInputStreaming(
       title: previewTitle,
       toolName: previewToolName,
       kind: previewTitle,
-      // Perf fix: when tool_input_end is adjacent to the final tool_call, stop re-parsing the
-      // same large JSON; end is a lifecycle marker and tool_call persists/renders the full input once.
+      // 性能修复：tool_input_end 与最终 tool_call 相邻时不再重复解析同一份大 JSON；
+      // end 只作为生命周期边界，完整 input 交给 tool_call 一次性落库/渲染。
       raw: buildRaw(undefined, state.rawInput),
     };
   }
@@ -4873,9 +4511,8 @@ function mapToolInputStreaming(
       finalizeZCodeToolProjectionInput(toolId, preview.input, toolProjectionMemory);
     }
     streamingToolInputById?.set(toolId, {
-      // Perf fix: the final tool_call already holds the full input, so the compat projection
-      // drops the long-lived streaming raw buffer, cutting host memory and serialization cost
-      // on long concurrent tasks.
+      // 性能修复：最终 tool_call 已经持有完整 input，compat projection 不再长期保留
+      // streaming raw buffer，避免并发长任务时 host 侧内存和序列化成本继续放大。
       rawInput: "",
       deltaCount: state?.deltaCount,
       lastPreviewAt: Date.now(),
@@ -4994,8 +4631,8 @@ function mapCompactTimelinePayload(
     traceId,
     ...(inputId ? { inputId } : {}),
     ...(messageId ? { messageId } : {}),
-    // The compact lifecycle is a structured state event, not assistant body; even if upstream
-    // misattaches text, keep internal summary/prompt out of the chat area.
+    // compact lifecycle 是结构化状态事件，不是 assistant 正文。
+    // 即使上游误带 text，也不能把内部 summary/prompt 投影到聊天区。
     content: "",
     zcodeTimeline: timeline,
   };
@@ -5025,8 +4662,8 @@ function mapSyntheticTimelinePartPayload(
     ...(inputId ? { inputId } : {}),
     ...(messageId ? { messageId } : {}),
     content: stringValue(part.text) ?? "",
-    // The fork notice is structured synthetic text in part.upserted, not a body delta; project
-    // it as a timeline divider early or the UI renders it as a plain message and loses the rule.
+    // fork notice 是 part.upserted 里的结构化 synthetic text，不是模型正文 delta。
+    // 这里提前投成 timeline divider，避免 UI 按普通消息渲染后丢掉横线。
     zcodeTimeline: timeline,
   };
 }
@@ -5159,9 +4796,9 @@ function mapToolUpdated(
   }
   if ("result" in payload) {
     const result = asRecord(payload.result);
-    // The ZCode Protocol ToolCallResult carries only toolCallId/result, no toolName. Without
-    // remembering the earlier ToolCallScheduled TodoWrite name, result todos degrade to plain
-    // string output and never become todo/plan events.
+    // ZCode Protocol 的 ToolCallResult 只有 toolCallId/result，不再重复带 toolName。
+    // 去掉 ZCode Agent 后如果不记住前序 ToolCallScheduled 的 TodoWrite 名称，result 里的 todos
+    // 就只能当普通字符串输出，无法继续投射成顶部 todo/plan 事件。
     const toolName = rememberedToolName;
     const content = normalizeToolResultContent(toolName, result);
     const status = toolResultStatus(toolName, result);
@@ -5253,8 +4890,8 @@ function toolResultStatus(
     return "failed";
   }
   if (isBackgroundAgentLaunchResult(toolName, result)) {
-    // The background-agent launch ACK means created, not completed; projecting completed marks
-    // the subagent card done before the real completion.
+    // Agent 后台启动 ACK 只是子 agent 已创建，不代表子 agent 已完成；
+    // 投影成 completed 会让前端在真实 completion 前把 subagent 卡片误标为完成。
     return "in_progress";
   }
   return "completed";
@@ -5287,9 +4924,8 @@ function isBackgroundAgentLaunchResult(
 }
 
 function isBackgroundAgentLaunchAcknowledgement(content: string): boolean {
-  // The model-visible async-launch ACK moved from backgroundTaskId/outputFile wording to
-  // output_file wording; the projection must recognize both or it forwards the launch ack as a
-  // completed result.
+  // subagent async launch 的模型可见 ACK 从 backgroundTaskId/outputFile 文案迁到 output_file 文案；
+  // service projection 需要同时识别新旧格式，否则会把启动确认当成已完成结果发给 UI。
   return (
     isLegacyBackgroundAgentLaunchAcknowledgement(content) ||
     isPreviousBackgroundAgentLaunchAcknowledgement(content) ||
@@ -5328,8 +4964,8 @@ function isSubagentDispatchToolName(toolName: string | undefined): boolean {
 }
 
 function parentToolUseIdFromToolPayload(payload: Record<string, unknown>): string | null {
-  // The ZCode Protocol names the parent field parentToolCallId while the UI stream model
-  // consumes parentToolUseId; normalize once here in the service projection.
+  // ZCode Protocol 发送的父级字段叫 parentToolCallId；
+  // UI stream 模型统一消费 parentToolUseId，必须在服务投影层完成一次性归一。
   return (
     stringValue(payload.parentToolUseId) ??
     stringValue(payload.parentToolCallId) ??
@@ -5371,8 +5007,8 @@ function parseAgentActivityResultContent(
   if (!isAgentResult) {
     return null;
   }
-  // Agent tool results are JSON strings with the final summary in content[].text; convert to
-  // agent_activity in the service layer instead of making every UI render path parse raw JSON.
+  // Agent 工具结果是 JSON 字符串，最终摘要在 content[].text；
+  // 服务层先转成 agent_activity，避免 UI 每条渲染路径都猜原始 JSON。
   const output = agentTextFromContentField(parsed.content);
   if (!output) {
     return null;
@@ -5478,9 +5114,9 @@ function userInputRequestToElicitationStreamEvent(
     ...(firstQuestion?.multiSelect ? { multiSelect: true } : {}),
     ...(questions.length > 0 ? { questions } : {}),
     ...(request.origin ? { origin: request.origin } : {}),
-    // The ExitPlanMode request carries both schema and input; schema ?? input alone drops
-    // input.plan and the approval loses its body. Merge only plan, preserving the data boundary
-    // of plain elicitations and other tool inputs.
+    // ExitPlanMode 的 request 同时携带 schema 和 input；直接取 `schema ?? input`
+    // 会丢掉 input.plan，审批投影因而缺少正文。
+    // 这里只合入 plan，保持普通 elicitation 以及其他工具 input 的数据边界。
     schema: plan ? { ...requestSchema, plan } : (request.schema ?? request.input),
   };
 }
@@ -5562,8 +5198,8 @@ function pendingExitPlanModeToElicitationEvent(
     options: firstQuestion.options,
     questions,
     ...(permission.origin ? { origin: permission.origin } : {}),
-    // The plan-approval projection must show this ExitPlanMode's plan body; project only plan
-    // so other permission input never leaks into the generic elicitation schema.
+    // 计划审批投影必须展示本次 ExitPlanMode 对应的计划正文；
+    // 这里只定向投影 plan，避免把其他 permission input 泄漏到通用 elicitation schema。
     schema: {
       interaction: "plan_approval",
       toolName: permission.toolName,
@@ -5722,8 +5358,8 @@ function permissionResolvedPayloadToStreamEvents(
     return [permissionResponse];
   }
 
-  // Runtime denials (plan mode etc.) emit permission.resolved, possibly without a matching
-  // tool.updated error event; clearing only the permission leaves started tool cards spinning.
+  // Plan mode 等运行时拒绝会先发 permission.resolved，
+  // 但不一定有对应 tool.updated(error) 实时事件；只清权限请求会让已 started 的工具卡一直转。
   return [
     permissionResponse,
     {
@@ -5753,8 +5389,8 @@ function mapSessionInfoLikePayload(
   cacheKey = taskId,
 ): ZCodeStreamEvent[] {
   const events: ZCodeStreamEvent[] = [];
-  // event.taskId is the external session id; the internal cache must keep the workspace-aware
-  // taskKey or the replayable snapshot seed and later live updates split background-job state.
+  // event.taskId 是对外 session id；内部 cache 必须沿用 workspace-aware taskKey，
+  // 否则 replayable snapshot seed 和后续 live update 会分裂成两份 background job 状态。
   const backgroundTaskControlCacheKey = cacheKey;
   const tokenUsageDelta = taskTokenUsageDeltaFromPayload(
     taskId,
@@ -5875,9 +5511,8 @@ function taskTokenUsageDeltaFromPayload(
   }
   const querySource = stringValue(payload.querySource);
   const queryId = stringValue(payload.queryId);
-  // Cumulative tokens must update on every model completion, not wait for the task_complete
-  // rollup; eventId is the stable per-event stream key, so dedup on it keeps foreground and
-  // background monitors from double counting.
+  // 累计 Token 要跟随每次模型完成实时更新，而不是等 task_complete 的整轮汇总；
+  // eventId 是 protocol 流的稳定单事件标识，用它去重可避免前后台 monitor 重复记账。
   const eventKey =
     eventId ??
     `${traceId}:${inputId ?? "no-input"}:${queryId ?? "no-query"}:${querySource ?? "unknown"}:${usage.inputTokens}:` +
@@ -5937,9 +5572,8 @@ function recordAgentModelNetworkTelemetry(event: ZCodeSessionEvent): void {
   try {
     emitNetworkTelemetryObservation(observation);
   } catch (error) {
-    // Fix: agent model-network telemetry is a side-channel metric; sink errors must not
-    // touch the main message stream.
-    logger.warn(undefined, "Agent model network telemetry emit failed", error);
+    // 修复原因：agent 模型网络遥测属于旁路指标，sink 异常不能影响主会话消息流。
+    logger.warn(undefined, "上报 agent 模型网络遥测失败", error);
   }
 }
 
@@ -5951,9 +5585,8 @@ function agentModelNetworkObservationFromEvent(
   if (type !== "model_request_completed" && type !== "model_request_failed") {
     return null;
   }
-  // Fix: a retryable failure is an intermediate attempt of one logical request; the final
-  // completed/failed carries the total attempt. Counting here would inflate success, failure,
-  // and retry rates together.
+  // 修复原因：retryable failed 只是同一次逻辑请求的中间 attempt，最终 completed/failed 会带总 attempt。
+  // 如果这里也计数，会把成功率、失败率和重试率同时放大。
   if (type === "model_request_failed" && booleanValue(payload.retryable) === true) {
     return null;
   }
@@ -6053,8 +5686,8 @@ function contextUsageFromRuntime(
   if (!runtimeUsage || runtimeUsage.size <= 0 || runtimeUsage.used <= 0) {
     return null;
   }
-  // On session resume the protocol projection may not have replayed main-turn usage yet;
-  // runtime.contextUsage comes from persisted assistant token records and wins for restore.
+  // session resume 时 protocol projection 可能还没重放主轮次 usage。
+  // runtime.contextUsage 来自持久化 assistant token 记录，应优先用于恢复旧 task UI。
   return {
     used: runtimeUsage.used,
     size: runtimeUsage.size,
@@ -6073,17 +5706,16 @@ function contextUsageFromPayload(payload: Record<string, unknown>): ContextUsage
   const modelUsageUsed = useModelUsageForContext ? contextUsageTokensFromPayload(usage) : undefined;
   const used =
     modelUsageUsed ??
-    // When the main turn returns usage, the real network tokens win: the context window is
-    // shared by input + output, so the meter can no longer render inputTokens alone.
-    // projection.contextUsed is the runtime estimate/restore fallback, used only when usage
-    // is missing.
+    // 主轮次模型返回 usage 时必须以真实网络 token 统计为准；
+    // context window 是 input + output 共享窗口，不能再只用 inputTokens 渲染 meter。
+    // projection.contextUsed 是 runtime 估算/恢复事实源，只在缺少 usage 时兜底。
     explicitUsed;
   if (size === undefined || size <= 0) {
     return null;
   }
-  // In ZCode Protocol session.updated, contextUsed/contextWindow are the projection truth; the
-  // legacy task stream only knows usage_update, so without this conversion the corner context
-  // meter never receives data. used=0 is init/degenerate fallback, not a renderable meter.
+  // ZCode Protocol 的 session.updated 里 contextUsed/contextWindow 是 projection 事实源；
+  // 旧 task stream 只认识 usage_update，adapter 不转换就会让右下角 context meter 永远拿不到数据。
+  // used=0 只表示初始化或异常兜底，不能渲染成可用的 context meter。
   if (used === undefined || used <= 0) {
     return null;
   }
@@ -6106,8 +5738,8 @@ function optionalContextUsageBreakdownFromPayload(
 function contextUsageTokensFromPayload(usage: Record<string, unknown>): number | undefined {
   const inputTokens = positiveIntegerValue(usage.inputTokens ?? usage.input);
   if (inputTokens !== undefined) {
-    // AI SDK v6 folds Anthropic cache read/write into inputTokens; the adapter adds output
-    // only. Adding cacheReadTokens too would overstate the input-bar context meter.
+    // AI SDK v6 已把 Anthropic cache read/write 并入 inputTokens。
+    // adapter 只需要加 output；再加 cacheReadTokens 会把输入栏 context meter 算大。
     return inputTokens + (nonNegativeIntegerValue(usage.outputTokens ?? usage.output) ?? 0);
   }
 
@@ -6134,8 +5766,8 @@ function optionalContextCacheUsageFromPayload(
 
 function shouldUseModelUsageForContext(payload: Record<string, unknown>): boolean {
   const querySource = stringValue(payload.querySource);
-  // Only main-turn model inputTokens reflect the visible context; sidecar requests (title,
-  // compaction, prompt enhance) must not override the input-bar meter even with a contextWindow.
+  // 只有主会话模型请求的 inputTokens 才代表当前可见上下文。
+  // 标题、压缩、prompt enhance 等 sidecar 请求即使带 contextWindow，也不能覆盖输入栏 context meter。
   return querySource === undefined || querySource === "main_turn";
 }
 
@@ -6189,8 +5821,8 @@ function contextCacheUsageFromPayload(
         : inputTokens > 0
           ? cacheReadTokens / inputTokens
           : null,
-    // The UI shows the hit rate returned by the agent/app protocol; when the provider omits
-    // it, normalize once here from provider usage instead of every UI entry re-parsing tokens.
+    // UI 展示的是 agent/app 协议返回的命中率；provider 没直接给时，
+    // 在 adapter 侧按 provider usage 归一化一次，避免各 UI 入口重复理解 token 字段。
     hitRate:
       explicitHitRate !== undefined
         ? Math.max(0, explicitHitRate)

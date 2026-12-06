@@ -227,7 +227,7 @@ export const GetWorkflowRunOutputSchema = WorkflowRunSummarySchema.extend({
    * Models named by this run's script: verbatim script name -> canonical form, **present only
    * when the script named models**. Same-name bindings AmendWorkflow inherits.
    */
-  modelBindings: z.record(z.string()).optional(),
+  modelBindings: z.record(z.string(), z.string()).optional(),
   /**
    * This run's script file, **already shaped for the model surface** (workspace-relative when
    * under the session cwd, else absolute). **Present only when the run recorded a file** (same

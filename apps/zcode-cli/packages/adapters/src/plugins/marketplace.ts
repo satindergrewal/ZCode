@@ -1,10 +1,15 @@
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import type { PluginDiagnostic, PluginManifest, PluginStoreListing } from "@zcode/contracts";
+import type {
+  PluginDiagnostic,
+  PluginManifest,
+  PluginStoreListing,
+  PluginStoreRegion,
+} from "@zcode/contracts";
 import { isOfficialMarketplaceId, ZCODE_OFFICIAL_PLUGIN_MARKETPLACE } from "@zcode/contracts";
 import { DEFAULT_PLUGIN_MARKETPLACES, sanitizeZCodeRuntimeEnv } from "@zcode/shared";
 import { loadPluginMcpServerDefinitions, resolvePluginMcpServers } from "./mcp.js";
@@ -20,7 +25,7 @@ import {
 import { enumeratePluginComponents, type PluginComponentGroup } from "./plugin-components.js";
 import { applyNetworkEgressEnv } from "../network/subprocess-env.js";
 import { createNodeWebFetchHttpClientAdapter } from "../http/index.js";
-import { writeCdnOfficialMarketplacePartitionSync } from "./official-marketplace.js";
+import { writeCdnOfficialMarketplacePartition } from "./official-marketplace.js";
 import {
   isZipPluginUrlSource,
   readZipPluginSourceSha256,
@@ -29,6 +34,8 @@ import {
 import {
   activateDirectoryAtomically,
   recoverAtomicTargetSync,
+  readStandaloneAtomicFile,
+  resolveAtomicReadPath,
   writeFileAtomically,
   type AtomicDirectoryActivation,
 } from "./atomic-directory.js";
@@ -87,14 +94,14 @@ export interface PluginMarketplaceEntry {
   description?: string;
   version?: string;
   source?: unknown;
-  // Absolute cache dir written when seeding builtin official plugins (source filesystem/sea).
-  // describe/parse locate the on-disk plugin root directly; never parse the source as a path.
+  // 内置 official 插件 seed 时写入的缓存目录绝对路径（source 为 "filesystem"/"sea"）。
+  // describe/解析时据此直接定位已落盘的插件根目录，无需把 source 当路径解析。
   cachePath?: string;
   dependencies?: string[];
   strict?: boolean;
   tags?: string[];
-  // Store listing (displayName/icon/hero/example prompts/links), parsed from the entry raw;
-  // all optional, see contracts PluginStoreListing.
+  // 商店信息（displayName/icon/hero/示例提示词/链接等展示元数据），从条目 raw 解析；
+  // 全部可选，见 contracts PluginStoreListing。
   listing?: PluginStoreListing;
   raw: Record<string, unknown>;
 }
@@ -105,7 +112,7 @@ export interface PluginMarketplaceManifest {
   plugins: PluginMarketplaceEntry[];
   allowCrossMarketplaceDependenciesOn?: string[];
   pluginRoot?: string;
-  // Curated featured list of the store public section (plugin names, ordered); remotely controlled via the catalog's top-level featured field.
+  // 商店「公开」分段 Featured 区的策展名单（插件 name，按序）；由目录 JSON 顶层 featured 字段远程控制。
   featured?: string[];
   raw: Record<string, unknown>;
 }
@@ -119,7 +126,7 @@ export interface KnownMarketplaceRecord {
   lastUpdated?: string;
   lastRefreshFailure?: MarketplaceRefreshFailure;
   pluginCount: number;
-  /** Internal crash-recovery generation; never exposed to protocol/UI projections. */
+  /** 内部崩溃恢复代际；协议/UI 投影不暴露。 */
   cacheTransactionId?: string;
 }
 
@@ -140,7 +147,7 @@ export interface InstalledPluginRecord {
   scope: "user" | "workspace";
   dependencies?: string[];
   source?: unknown;
-  /** Internal crash-recovery generation; never exposed to protocol/UI projections. */
+  /** 内部崩溃恢复代际；协议/UI 投影不暴露。 */
   cacheTransactionId?: string;
 }
 
@@ -169,7 +176,7 @@ export interface PluginValidationDiagnostic {
   severity: PluginDiagnostic["severity"];
 }
 
-// Component enum types live in plugin-components.ts; re-exported here to keep the adapter barrel contract stable.
+// 组件枚举的类型定义在 plugin-components.ts；这里再导出，保持 adapter barrel 的对外契约稳定。
 export type {
   PluginComponentGroup,
   PluginComponentItem,
@@ -179,7 +186,7 @@ export type {
 export interface DescribeMarketplacePluginResult {
   components: PluginComponentGroup[];
   diagnostics: PluginValidationDiagnostic[];
-  // Presentational fallback fields from the plugin bundle's plugin.json (author/homepage/version); detail page fallback when listing data is missing.
+  // 插件包内 plugin.json 的展示性回退字段（作者/主页/版本）；商店信息缺失时详情页信息区用它兜底。
   metadata?: PluginManifestDisplayMetadata;
 }
 
@@ -194,8 +201,8 @@ export function buildMarketplaceGitEnv(
   sourceEnv: NodeJS.ProcessEnv = process.env,
 ): Record<string, string> {
   const env = sanitizeZCodeRuntimeEnv(sourceEnv);
-  // Marketplace installs spawn git; parent-inherited shell proxies do not suffice.
-  // Restore HTTP(S)/NO_PROXY/CA from ZCode's explicit network env, or the install button stalls to protocol timeout.
+  // marketplace 安装会启动 Git 子进程，不能只依赖父进程继承的 shell 代理。
+  // 这里统一从 ZCode 显式网络环境恢复 HTTP(S)/NO_PROXY/CA，避免安装按钮卡到协议超时。
   return applyNetworkEgressEnv(env, { sourceEnv });
 }
 
@@ -223,7 +230,7 @@ interface KnownMarketplaceActivation {
   rollback: () => Promise<void>;
 }
 
-// The Claude official marketplace serves an optional catalog only; when the external network is down, abort the underlying request, never stall other marketplaces.
+// Claude 官方市场只提供可选目录，外部网络不可达时必须中止底层请求，不能拖住其他插件市场。
 function createMarketplaceOperationSignalScope(
   trustedId: string | undefined,
   externalSignal?: AbortSignal,
@@ -341,7 +348,9 @@ export function loadKnownMarketplacesSync(storageRoot: string): KnownMarketplace
   return [];
 }
 
-export function ensureDefaultPluginMarketplaces(storageRoot: string): KnownMarketplaceRecord[] {
+export async function ensureDefaultPluginMarketplaces(
+  storageRoot: string,
+): Promise<KnownMarketplaceRecord[]> {
   const known = loadKnownMarketplacesSync(storageRoot);
   const existingIds = new Set(known.map((record) => record.id));
   const now = new Date().toISOString();
@@ -360,18 +369,26 @@ export function ensureDefaultPluginMarketplaces(storageRoot: string): KnownMarke
   );
   if (missing.length === 0) return known;
   const next = [...known, ...missing];
-  writeKnownMarketplacesSync(storageRoot, next);
+  // 热查询不持锁，首次登记也必须发布完整一代，不能让读者看见半份 JSON。
+  await writeKnownMarketplaces(storageRoot, next);
   return next;
 }
 
 export async function ensureMarketplaceManifestAvailable(input: {
   marketplace: string;
+  pluginName?: string;
   signal?: AbortSignal;
   storageRoot: string;
 }): Promise<KnownMarketplaceRecord | null> {
   throwIfPluginOperationAborted(input.signal);
-  ensureDefaultPluginMarketplaces(input.storageRoot);
-  if (loadMarketplaceManifestSync(input.storageRoot, input.marketplace)) {
+  await ensureDefaultPluginMarketplaces(input.storageRoot);
+  const manifest = loadMarketplaceManifestSync(input.storageRoot, input.marketplace);
+  // 内置分片也会生成目录文件；安装前须确认目标条目存在，否则按已登记来源补齐目录。
+  if (
+    manifest &&
+    (input.pluginName === undefined ||
+      manifest.plugins.some((entry) => entry.name === input.pluginName))
+  ) {
     return (
       loadKnownMarketplacesSync(input.storageRoot).find(
         (record) => record.id === input.marketplace,
@@ -382,8 +399,8 @@ export async function ensureMarketplaceManifestAvailable(input: {
     (item) => item.id === input.marketplace,
   );
   if (!record) return null;
-  // Trusted internal lazy-load: fetch via the known record's canonical source with record.id as trustedId,
-  // so an official id can only be refreshed by a record that already is that id.
+  // 受信任的内部懒加载：用 known record 的规范 source 拉取，并以 record.id 作为 trustedId，
+  // 使官方 id 只能由本来就是该官方 id 的记录刷新得到。
   return await addMarketplace({
     signal: input.signal,
     source: record.source,
@@ -397,16 +414,16 @@ export async function addMarketplace(input: {
   signal?: AbortSignal;
   source: MarketplaceSource;
   storageRoot: string;
-  // Trusted refreshes pass the canonical id of the record being refreshed. The guard rejects only when the manifest
-  // claims an official id different from this refresh's trustedId, preventing rename squatting mid-refresh:
-  //   user-added (no trustedId) claiming an official id -> reject;
-  //   a third-party market later renaming its manifest to an official id -> mismatch, reject;
-  //   non-official manifest names are unconstrained, behavior unchanged.
+  // 受信任的内部刷新传入正在刷新的 known record 规范 id。守卫只在 manifest 声明了官方 id
+  // 且该 id 不等于本次刷新的 trustedId 时拒绝，避免来源在刷新过程中被改名冒用：
+  //   - 用户侧新增（trustedId 缺失）声明官方 id → 拒绝；
+  //   - 非官方市场日后把 manifest 改名成官方 id，刷新时 trustedId 不匹配 → 拒绝；
+  // 非官方 manifest 名不受此约束，保持既有行为。
   trustedId?: string;
 }): Promise<KnownMarketplaceRecord> {
-  // persist:false parses the manifest only, no disk writes: otherwise marketplace activation would
-  // target the untrusted manifest.name, rm the local official dir before cp, and the official manifest
-  // would be polluted by the time the guard throws; persist only after the guard passes.
+  // persist:false 先只解析 manifest，不落盘——否则 marketplace 目录激活会用
+  // 不可信 manifest.name 作为 target，先 rm 掉本地官方目录再 cp，等守卫抛错时
+  // 官方 manifest 已被污染；守卫通过后才持久化。
   throwIfPluginOperationAborted(input.signal);
   const operationScope = createMarketplaceOperationSignalScope(input.trustedId, input.signal);
   const operationSignal = operationScope.signal;
@@ -414,7 +431,7 @@ export async function addMarketplace(input: {
   let knownMarketplaceActivation: KnownMarketplaceActivation | undefined;
   let marketplaceActivation: AtomicDirectoryActivation | undefined;
   try {
-    // Official catalog and icon map fetch in parallel; icons are display candy whose failure falls back to cache or an empty map.
+    // Claude 官方目录与图标映射并行获取；图标只是展示增强，失败时会回退本地缓存或空映射。
     const iconSourcesPromise =
       input.trustedId === CLAUDE_OFFICIAL_MARKETPLACE
         ? loadClaudePluginIconSources(input.storageRoot, operationSignal)
@@ -451,14 +468,14 @@ export async function addMarketplace(input: {
     const persistedManifest =
       loaded.manifest.name === ZCODE_OFFICIAL_PLUGIN_MARKETPLACE
         ? parseRequiredMarketplaceManifest(
-            writeCdnOfficialMarketplacePartitionSync({
+            await writeCdnOfficialMarketplacePartition({
               manifest: loaded.manifest.raw,
               storageRoot: input.storageRoot,
             }),
           )
         : enrichedManifest;
-    // Why: the old flow deleted the marketplace target before copying source, so a failed refresh lost the last good snapshot.
-    // source tree and canonical manifest prepare in one staging dir, activated by a single rename.
+    // 修复原因：旧流程先删 marketplace target 再复制 source，刷新失败会丢失最后成功快照。
+    // source tree 与规范 manifest 在同一 staging 目录准备完毕后一次 rename 激活。
     if (loaded.sourceRoot) {
       marketplaceActivation = await stageMarketplaceDirectoryPlugins(
         loaded.sourceRoot,
@@ -491,8 +508,8 @@ export async function addMarketplace(input: {
     if (marketplaceActivation) {
       throwIfPluginOperationAborted(operationSignal);
     }
-    // Enter the uncancelable commit tail only after authority state is durable and the deadline check passed;
-    // clear the timer before cleanup, else slow cleanup re-judges a committed transaction as timed out.
+    // authority state 已落盘且 deadline 检查通过后才进入不可取消的提交尾声；
+    // 先解除 timer，再清理 backup/marker，避免清理耗时把已提交事务反判成超时。
     operationScope.cleanup();
     await marketplaceActivation?.finalize();
     knownMarketplaceActivation.finalize();
@@ -508,7 +525,7 @@ export async function addMarketplace(input: {
       if (rollbackError === undefined) {
         await marketplaceActivation?.rollback();
       } else {
-        // When authority cannot be restored keep the new manifest it points to, avoiding another cross-generation state.
+        // authority 无法恢复时保留其指向的新 manifest，避免再次制造跨代状态。
         await marketplaceActivation?.finalize();
       }
     } catch (currentRollbackError) {
@@ -582,17 +599,17 @@ export async function enrichCachedClaudeMarketplaceIcons(
   try {
     const iconSources = await loadClaudePluginIconSources(storageRoot);
     await withWriteLock(async () => {
-      // Never hold the plugin storage lock across network requests; re-read after acquiring, or a concurrent marketplace update gets overwritten.
+      // 网络请求期间不持 plugin storage 锁；获得锁后必须重读，避免覆盖并发 marketplace 更新。
       const latest = loadMarketplaceManifestSync(storageRoot, CLAUDE_OFFICIAL_MARKETPLACE);
       if (!latest) return;
       const enriched = applyClaudePluginIcons(latest.raw, iconSources);
       if (enriched === latest.raw) return;
-      // Bugfix: a catalog that already had lastUpdated never triggered the UI auto-refresh, so new icons stayed invisible forever.
-      // Write back display-only fields; no marketplace re-pull, no change to the update-detected timestamp.
+      // Bugfix：升级前已有 lastUpdated 的 catalog 不会触发 UI 自动刷新，导致新图标功能永远不可见。
+      // 这里只回写展示增强字段，不重拉 marketplace，也不改变更新检测时间。
       await writeMarketplaceManifest(storageRoot, CLAUDE_OFFICIAL_MARKETPLACE, enriched);
     });
   } catch {
-    // Legacy-icon migration is best-effort; failure never breaks plugins/overview, and the next agent start retries.
+    // 存量图标迁移是 best-effort；失败不能让 plugins/overview 不可用，下次 Agent 启动可重试。
   }
 }
 
@@ -622,7 +639,7 @@ async function loadClaudePluginIconSources(
     const value = response;
     const parsed = parsePluginIconSources(value);
     if (parsed.size === 0) return cached();
-    // The cache keeps only product-needed fields, never provenance such as source-machine paths.
+    // 缓存只保留产品需要的字段，不落盘素材源机器路径等 provenance 信息。
     const sanitized: PluginIconSourceRecord[] = [...parsed.entries()].map(([name, iconUrl]) => ({
       name,
       icon: new URL(iconUrl).pathname.slice(new URL(PLUGIN_ICON_ASSETS_BASE_URL).pathname.length),
@@ -631,7 +648,7 @@ async function loadClaudePluginIconSources(
     try {
       await writeJsonFile(cachePath, sanitized);
     } catch {
-      // A icon-cache write failure never blocks this marketplace refresh.
+      // 图标缓存写入失败不影响本次 marketplace 主数据刷新。
     }
     return parsed;
   } catch {
@@ -671,8 +688,8 @@ async function requestMarketplaceJson(
         throw new Error(`Marketplace redirect is missing Location header: ${currentUrl}`);
       }
       const redirectUrl = new URL(location, currentUrl);
-      // The proxy/custom-CA branch's http.request never follows redirects;
-      // bound-follow here and clear marketplace headers cross-origin so credentials never leak to the CDN.
+      // 代理/自定义 CA 分支的 http.request 不会执行 redirect:follow；
+      // 这里统一有界跟随，并在跨 origin 时清理市场自定义 header，避免凭据泄露给 CDN。
       if (redirectUrl.origin !== new URL(currentUrl).origin) {
         currentHeaders = undefined;
       }
@@ -696,7 +713,7 @@ export async function updateMarketplace(input: {
   signal?: AbortSignal;
   storageRoot: string;
 }): Promise<KnownMarketplaceRecord[]> {
-  ensureDefaultPluginMarketplaces(input.storageRoot);
+  await ensureDefaultPluginMarketplaces(input.storageRoot);
   const known = loadKnownMarketplacesSync(input.storageRoot);
   const selected = input.marketplace
     ? known.filter((record) => record.id === input.marketplace)
@@ -708,8 +725,8 @@ export async function updateMarketplace(input: {
   for (const record of selected) {
     throwIfPluginOperationAborted(input.signal);
 
-    // Trusted refreshes re-fetch the known marketplace's own source; record.id is the trustedId so
-    // an official id can only be refreshed by the record that already is it.
+    // 受信任的刷新会重新拉取已知 marketplace 自带的 source；record.id 作为 trustedId，
+    // 使官方 id 只能由原本就是该 id 的记录刷新得到。
     try {
       updated.push(
         await addMarketplace({
@@ -720,8 +737,8 @@ export async function updateMarketplace(input: {
         }),
       );
     } catch (error) {
-      // Cancellation is this operation's control flow, not marketplace health; never persist an
-      // AbortError as refresh failure or ordinary store pages report an official-source outage.
+      // 取消是当前 operation 的控制流，不是 Marketplace 健康状态；不得把 AbortError
+      // 持久化成 refresh failure，避免后续普通商店页面误报官方源故障。
       if (input.signal?.aborted) throw error;
       const diagnostic = toValidationDiagnostic(error, record.id);
       await persistMarketplaceRefreshFailure(input.storageRoot, record.id, {
@@ -749,8 +766,8 @@ export function loadMarketplaceManifestSync(
   marketplace: string,
 ): PluginMarketplaceManifest | null {
   const manifestPath = getMarketplaceManifestPath(storageRoot, marketplace);
-  // Recover crash residue first; while a writer is active read backup before the authority state lands,
-  // and the new target afterwards, so overview never sees cross-generation manifest/summary.
+  // 崩溃残留先恢复；若 writer 仍活跃，则在权威 known state 落盘前读 backup，
+  // 落盘后读新 target，避免 overview 看见跨代 manifest/summary。
   const readableDirectory = recoverAtomicTargetSync(dirname(manifestPath));
   const parsed = readJsonFileSync(join(readableDirectory, basename(manifestPath)));
   return parseMarketplaceManifest(parsed);
@@ -772,14 +789,26 @@ export function listInstalledPluginRecords(storageRoot: string): InstalledPlugin
   return loadInstalledPluginsSync(storageRoot).plugins;
 }
 
+/** 安装记录对应的插件根目录：记录没有 installPath 时按缓存目录规则推出。启动与实时清单共用。 */
+export function installedPluginPath(storageRoot: string, record: InstalledPluginRecord): string {
+  return (
+    record.installPath ||
+    getPluginCacheDir(storageRoot, record.marketplace, record.name, record.version)
+  );
+}
+
 export function resolveInstalledPluginRoot(
   storageRoot: string,
   record: InstalledPluginRecord,
 ): string {
-  const root =
-    record.installPath ||
-    getPluginCacheDir(storageRoot, record.marketplace, record.name, record.version);
-  return recoverAtomicTargetSync(root);
+  return recoverAtomicTargetSync(installedPluginPath(storageRoot, record));
+}
+
+export async function resolveInstalledPluginRootAsync(
+  storageRoot: string,
+  record: InstalledPluginRecord,
+): Promise<string> {
+  return resolveAtomicReadPath(installedPluginPath(storageRoot, record));
 }
 
 export async function installMarketplacePlugin(input: {
@@ -792,6 +821,7 @@ export async function installMarketplacePlugin(input: {
 }): Promise<MarketplaceInstallResult> {
   await ensureMarketplaceManifestAvailable({
     marketplace: input.marketplace,
+    pluginName: input.name,
     signal: input.signal,
     storageRoot: input.storageRoot,
   });
@@ -847,7 +877,7 @@ export async function uninstallMarketplacePlugin(input: {
   pluginId: string;
   storageRoot: string;
   removeCache?: boolean;
-  /** zcode plugins uninstall --keep-data: remove the install cache, keep the data/<plugin-id> user dir. */
+  /** `zcode plugins uninstall --keep-data`：删安装缓存但保留 data/<plugin-id> 用户数据目录。 */
   keepData?: boolean;
 }): Promise<InstalledPluginRecord | null> {
   const state = loadInstalledPluginsSync(input.storageRoot);
@@ -857,8 +887,8 @@ export async function uninstallMarketplacePlugin(input: {
   await saveInstalledPlugins(input.storageRoot, state);
   if (removed && input.removeCache === true) {
     await rm(removed.installPath, { force: true, recursive: true });
-    // Full uninstall: data/<plugin-id> is durable per-plugin (incl. materialized generated-commands).
-    // Deleted together with the last install, so reinstalls start clean.
+    // 彻底卸载：data/<plugin-id> 是持久化的 per-plugin 目录（含 materialize 的 generated-commands）。
+    // 按「卸载最后一份安装时一并删除」语义，保证重装是干净的。
 
     if (input.keepData !== true) {
       await rm(getPluginDataDir(input.storageRoot, removed.id), { force: true, recursive: true });
@@ -918,12 +948,12 @@ export async function validateMarketplacePlugin(input: {
       storageRoot: input.storageRoot,
     });
     diagnostics.push(
-      ...validatePluginRoot({
+      ...(await validatePluginRoot({
         entry: plugin,
         marketplace: input.marketplace,
         rootPath: resolved.path,
         storageRoot: input.storageRoot,
-      }),
+      })),
     );
   } catch (error) {
     diagnostics.push(toValidationDiagnostic(error, `${input.name}@${input.marketplace}`));
@@ -934,29 +964,31 @@ export async function validateMarketplacePlugin(input: {
 }
 
 /**
- * Enumerate one plugin's component names+descriptions on demand for the marketplace detail UI.
- * - installed: read the local cache/install dir, offline and fast;
- * - candidates: parse and temporarily clone the source as needed (finally cleans up), like validateMarketplacePlugin.
- * Names/descriptions come from component frontmatter (command/agent .md, skill SKILL.md) and the
- * manifest (hook event names, mcpServers names, object-form commands/agents).
- * Any component read failure degrades to best-effort plus diagnostics, never aborting the detail view.
+ * 按需枚举单个插件的组件「名称 + 描述」，供 marketplace 详情 UI 使用。
+ * - 已安装插件：直接读本地缓存/安装目录，无需联网。
+ * - 未安装候选：解析并按需临时 clone 插件源（finally 清理临时目录），参照 validateMarketplacePlugin。
+ * 组件名称与描述来自组件目录的 frontmatter（command/agent 的 .md、skill 的 SKILL.md）、
+ * 以及 manifest（hooks 事件名、mcpServers 名称、object 形式声明的 commands/agents）。
+ * 任何一类组件读取失败都降级为「能拿到多少返回多少」+ 诊断，不抛断整个详情。
  */
 export async function describeMarketplacePlugin(input: {
   marketplace: string;
   name: string;
   storageRoot: string;
+  /** 只包住会写 known/manifest 的懒加载分支；其余只读路径不进锁。 */
+  withWriteLock?: <T>(write: () => Promise<T>) => Promise<T>;
 }): Promise<DescribeMarketplacePluginResult> {
   const diagnostics: PluginValidationDiagnostic[] = [];
   const pluginId = `${input.name}@${input.marketplace}`;
 
-  // Installed first: local dirs need no clone, faster and offline-capable.
+  // 已安装优先：本地目录无需 clone，速度快且离线可用。
   const installedRecord = loadInstalledPluginsSync(input.storageRoot).plugins.find(
     (record) => record.marketplace === input.marketplace && record.name === input.name,
   );
   if (installedRecord) {
     const rootPath = resolveInstalledPluginRoot(input.storageRoot, installedRecord);
     if (directoryExists(rootPath)) {
-      const read = readComponentsAtRoot({
+      const read = await readComponentsAtRoot({
         diagnostics,
         marketplace: input.marketplace,
         rootPath,
@@ -967,16 +999,24 @@ export async function describeMarketplacePlugin(input: {
         ...(read.metadata ? { metadata: read.metadata } : {}),
       };
     }
-    // Install record present but cache gone (cleaned): fall through to source parsing instead of failing.
+    // 安装记录存在但缓存缺失（被清理）——继续走源解析兜底，而不是直接报错。
   }
 
   let manifest: PluginMarketplaceManifest | null = null;
   try {
-    await ensureMarketplaceManifestAvailable({
-      marketplace: input.marketplace,
-      storageRoot: input.storageRoot,
-    });
     manifest = loadMarketplaceManifestSync(input.storageRoot, input.marketplace);
+    if (!manifest) {
+      // Bugfix：describe 曾整体持 storage lock，安装下载期间所有详情都排在锁后。
+      // 只有 manifest 缺失时才写 known/manifest，此时必须与安装、市场刷新串行。
+      const withWriteLock = input.withWriteLock ?? ((write) => write());
+      await withWriteLock(() =>
+        ensureMarketplaceManifestAvailable({
+          marketplace: input.marketplace,
+          storageRoot: input.storageRoot,
+        }),
+      );
+      manifest = loadMarketplaceManifestSync(input.storageRoot, input.marketplace);
+    }
   } catch (error) {
     diagnostics.push(toValidationDiagnostic(error, pluginId));
     return { components: [], diagnostics };
@@ -1008,7 +1048,7 @@ export async function describeMarketplacePlugin(input: {
       marketplace: input.marketplace,
       storageRoot: input.storageRoot,
     });
-    const read = readComponentsAtRoot({
+    const read = await readComponentsAtRoot({
       diagnostics,
       entry,
       marketplace: input.marketplace,
@@ -1027,13 +1067,13 @@ export async function describeMarketplacePlugin(input: {
   }
 }
 
-/** Read the root manifest (null on failure), then let the pure enumerator list names+descriptions. */
-function readComponentsAtRoot(input: {
+/** 读插件根目录的 manifest（失败按 null 降级），再交给纯枚举器列出组件名称+描述。 */
+async function readComponentsAtRoot(input: {
   diagnostics: PluginValidationDiagnostic[];
   entry?: PluginMarketplaceEntry;
   marketplace: string;
   rootPath: string;
-}): { components: PluginComponentGroup[]; metadata?: PluginManifestDisplayMetadata } {
+}): Promise<{ components: PluginComponentGroup[]; metadata?: PluginManifestDisplayMetadata }> {
   let loadedManifest: { manifest: PluginManifest; manifestPath?: string } | null = null;
   try {
     loadedManifest = readPluginManifestFromRoot(
@@ -1041,7 +1081,7 @@ function readComponentsAtRoot(input: {
       input.entry ?? { name: "__describe__", raw: {} },
     );
   } catch {
-    // Manifest parse failure is not fatal: still scan by default dir conventions.
+    // manifest 解析失败不致命：仍可按默认目录约定扫描组件。
     loadedManifest = null;
   }
   const loaded = loadedManifest
@@ -1054,15 +1094,19 @@ function readComponentsAtRoot(input: {
         source: "cache" as const,
       }
     : undefined;
-  const components = enumeratePluginComponents(input.rootPath, loadedManifest?.manifest ?? null, {
-    diagnostics: input.diagnostics as PluginDiagnostic[],
-    ...(loaded ? { loaded } : {}),
-  });
+  const components = await enumeratePluginComponents(
+    input.rootPath,
+    loadedManifest?.manifest ?? null,
+    {
+      diagnostics: input.diagnostics as PluginDiagnostic[],
+      ...(loaded ? { loaded } : {}),
+    },
+  );
   const metadata = loadedManifest ? toManifestDisplayMetadata(loadedManifest.manifest) : undefined;
   return { components, ...(metadata ? { metadata } : {}) };
 }
 
-/** Extract presentable fallback fields from plugin.json; undefined when there are none. */
+/** 抽取 plugin.json 里可展示的回退字段；一个都没有时返回 undefined。 */
 function toManifestDisplayMetadata(
   manifest: PluginManifest,
 ): PluginManifestDisplayMetadata | undefined {
@@ -1158,17 +1202,17 @@ export async function validateMarketplaceSource(input: {
           storageRoot: input.storageRoot,
         });
         diagnostics.push(
-          ...validatePluginRoot({
+          ...(await validatePluginRoot({
             entry,
             marketplace: loaded.manifest.name,
             rootPath: resolved.path,
             storageRoot: input.storageRoot,
-          }),
+          })),
         );
       } catch (error) {
         diagnostics.push(toValidationDiagnostic(error, `${entry.name}@${loaded.manifest.name}`));
-        // validate is a dry-run, but declared capability risks must still reach the UI.
-        // While a remote/relative source is temporarily unresolvable, emit diagnostic-only capability notes from the entry as-is.
+        // validate source 是 dry-run, 但也必须给 UI 展示 marketplace 条目里声明的能力风险。
+        // 当远端/相对 plugin source 暂时不可解析时, 仍基于 entry 原文输出 diagnostic-only 能力诊断。
         pushEntryCompatibilityDiagnostics({
           diagnostics,
           entry,
@@ -1187,8 +1231,8 @@ export async function validateMarketplaceSource(input: {
 }
 
 /**
- * Validate a local plugin or marketplace path: read-only manifest parse with structured diagnostics, no storage writes.
- * Input may be a dir or manifest file; dirs prefer marketplace interpretation, plugin root second.
+ * 校验本地插件或 marketplace 路径，只读解析 manifest 并返回结构化诊断，不写入 storage。
+ * 输入可以是目录或 manifest 文件；目录按 marketplace 优先、插件根目录其次的顺序识别。
  */
 export async function validateLocalPluginPath(input: {
   path: string;
@@ -1210,7 +1254,7 @@ export async function validateLocalPluginPath(input: {
     ? resolved
     : resolveManifestRootFromFile(resolved);
   if (findMarketplaceManifestPath(rootPath)) {
-    return validateMarketplaceSource({
+    return await validateMarketplaceSource({
       signal: input.signal,
       source: { source: "directory", path: rootPath },
       storageRoot: input.storageRoot,
@@ -1241,9 +1285,9 @@ export async function validateLocalPluginPath(input: {
       },
     ];
   }
-  // No marketplace entry for a local dir: synthesize a strict entry from the manifest name so
-  // validatePluginRoot runs the exact installed-plugin manifest/MCP validation.
-  return validatePluginRoot({
+  // 本地目录没有 marketplace 条目：用 manifest 自己的 name 合成一个 strict 条目，
+  // 让 validatePluginRoot 走与已安装插件完全相同的 manifest/MCP 校验。
+  return await validatePluginRoot({
     entry: { name: name || basename(rootPath), raw: {} },
     marketplace: "inline",
     rootPath,
@@ -1251,7 +1295,7 @@ export async function validateLocalPluginPath(input: {
   });
 }
 
-/** Given a manifest file, walk back to its plugin root. */
+/** 用户传入 manifest 文件时，回推对应的插件根目录。 */
 function resolveManifestRootFromFile(filePath: string): string {
   const dir = dirname(filePath);
   const dirName = basename(dir);
@@ -1320,21 +1364,21 @@ async function cacheMarketplacePlugin(input: {
   let target: string;
   let activation: AtomicDirectoryActivation | undefined;
   try {
-    // Without an explicit path, multi-root ZIPs resolve to the extract root; the old flow never validated the
-    // manifest before deleting the old cache, still wrote installed and enabled by default, and runtime
-    // discovery failed. ZIP sources must prove a valid plugin root first; strict:false reuses the synthetic manifest.
+    // 多顶层 ZIP 未显式 path 时 resolver 会回退到 extract root，
+    // 原安装流程未在删除旧 cache 前校验 manifest，仍会写 installed record 并默认启用，最终 runtime
+    // 无法 discover。ZIP 源必须先确认根目录可形成合法插件；strict:false 继续复用 synthetic manifest。
     if (isZipPluginUrlSource(input.entry.source)) {
       assertZipPluginInstallRoot(sourceRoot.path, input.entry, input.marketplace);
     }
-    // Cache version segments and install records must not take the marketplace entry's
-    // version: git/url entries usually lack it and the fallback 0.0.0 would land the root at .../<name>/0.0.0, while
-    // the UI reads the real version from the plugin's own plugin.json, the two diverging. Parse the real
-    // version from the cloned/copied source root by the loader's rule (resolveInstalledPluginVersion), keeping
-    // cache path, record and UI in agreement.
+    // 缓存目录的版本段与安装记录的 version 不能取自 marketplace 条目的
+    // version 字段：git/url 源插件的条目通常不带 version，取了也只会兜底成
+    // "0.0.0"，导致 Root path 落到 .../<name>/0.0.0；而 UI 展示读的是插件自带 plugin.json 里的
+    // 真实版本，两者割裂。因此在 clone/拷贝后的源根目录上按加载器同样的规则解析真实
+    // 版本（详见 resolveInstalledPluginVersion），让缓存路径段与安装记录、UI 展示版本一致。
     version = resolveInstalledPluginVersion(sourceRoot.path, input.entry);
     target = getPluginCacheDir(input.storageRoot, input.marketplace, input.entry.name, version);
-    // For builtin filesystem/sea plugins the cachePath is the cache dir itself and may equal the source root;
-    // do not rm-then-copy-self, that deletes the source.
+    // 内置 filesystem/sea 插件的 cachePath 即缓存目录本身，源根目录可能与 target 相同；
+    // 此时无需（也不能）先 rm 再自我拷贝，否则会把源删掉。
     if (resolve(sourceRoot.path) !== resolve(target)) {
       throwIfPluginOperationAborted(input.signal);
       activation = await activateDirectoryAtomically({
@@ -1351,7 +1395,7 @@ async function cacheMarketplacePlugin(input: {
       await ensureMarketplaceEntryManifest({ entry: input.entry, target });
     }
   } finally {
-    // Once the cache is copied, temp cleanup failure must not block the installed record.
+    // cache 已复制成功后，临时目录 cleanup 失败不能阻断 installed record 落盘。
     await cleanupPluginSourceBestEffort(sourceRoot.cleanup);
   }
 
@@ -1399,11 +1443,11 @@ async function resolvePluginSourceRoot(input: {
   const manifest =
     input.manifest ?? loadMarketplaceManifestSync(input.storageRoot, input.marketplace);
   const pluginBaseDir = resolveMarketplacePluginBaseDir(marketplaceDir, manifest);
-  // Builtin official seeds write a bare kind string into marketplace.json source:
-  // filesystem/sea (see bootstrap/app/bundled-plugins.ts writeOfficialMarketplace). The old code fell into the
-  // typeof source === string branch, parsed filesystem as a relative path and threw
-  // Unsupported or missing plugin source: filesystem, so detail pages enumerated no components for builtins.
-  // Such plugins already live at cachePath (fallback cache/<marketplace>/<name>/<version>); locate directly.
+  // 内置 official 插件 seed 到 marketplace.json 时 source 写的是裸 kind 字符串
+  // "filesystem"/"sea"（见 bootstrap/app/bundled-plugins.ts writeOfficialMarketplace），
+  // 原逻辑落到下面的 `typeof source === "string"` 分支，把 "filesystem" 当相对路径解析后抛
+  // "Unsupported or missing plugin source: filesystem"，导致市场详情页对内置插件枚举不出组件。
+  // 这类插件已落盘在 cachePath（缺失时按 cache/<marketplace>/<name>/<version> 兜底），直接定位即可。
   if (source === "filesystem" || source === "sea") {
     const cachePath = input.entry.cachePath;
     if (cachePath && directoryExists(cachePath)) return { path: cachePath };
@@ -1488,7 +1532,7 @@ async function resolvePluginSourceRoot(input: {
     if (sourceKind === "npm" || sourceKind === "pip") {
       throw new UnsupportedPluginSourceError(sourceKind);
     }
-    // A misconfigured explicit object source must not degrade to a same-named dir in the marketplace, or the wrong source installs.
+    // 显式 object source 配置错误时不能降级到 marketplace 内同名目录，否则会安装错误来源。
     throw new Error(
       `Plugin source is invalid or unsupported for ${input.entry.name}@${input.marketplace}: ${sourceKind || "missing kind"}`,
     );
@@ -1508,7 +1552,7 @@ export function readPluginSourceIdentityPin(source: unknown): string | undefined
   if (zipSha256) return zipSha256;
   if (typeof source.sha === "string") return source.sha;
 
-  // Compat with legacy and third-party source identity spellings.
+  // 兼容旧版及第三方 marketplace 的 source identity 写法。
   if (typeof source.commit === "string") return source.commit;
   return undefined;
 }
@@ -1684,8 +1728,8 @@ function createManifestFromMarketplaceEntry(
   delete raw.category;
   delete raw.tags;
   delete raw.strict;
-  // Store listing data is catalog-level presentation, not plugin manifest;
-  // strip it when synthesizing a manifest (author/homepage are legal manifest fields, keep them).
+  // 商店信息（Store Listing）是目录层展示元数据，不属于插件 manifest；
+  // 合成 manifest 时剔除，避免污染 plugin.json 语义（author/homepage 是合法 manifest 字段，保留）。
   delete raw.displayName;
   delete raw.displayName_i18n;
   delete raw.description_i18n;
@@ -1696,6 +1740,9 @@ function createManifestFromMarketplaceEntry(
   delete raw.examplePrompts;
   delete raw.examplePrompts_i18n;
   delete raw.requiresPaidPlan;
+  delete raw.regions;
+  // 扩展摘要也是目录层的信息（docs/plugins/plugin-publishing.md §4.2），不是清单的 extension 键。
+  delete raw.extensionSummary;
   return {
     ...raw,
     name: entry.name,
@@ -1813,9 +1860,9 @@ async function resolveRepositoryMarketplaceSource(
   sparsePaths: string[] | undefined,
   signal?: AbortSignal,
 ): Promise<ResolvedPluginSourceRoot> {
-  // sparsePaths is an existing MarketplaceSource field. Archives download whole repos,
-  // pushing large sparse-cloneable repos over download limits; until Archives implement equivalent projection,
-  // keep routing sparse checkouts to system git.
+  // sparsePaths 是既有 MarketplaceSource 契约。Archive 需要先下载整仓，
+  // 会让原本能 sparse clone 的大仓库因下载上限失败；在 Archive 尚未实现等价投影前，
+  // 显式保留系统 Git 的 sparse checkout 路由。
   if (!sparsePaths?.length) {
     try {
       return await resolveGitHubArchiveSource({ pin: ref, signal, url });
@@ -1877,8 +1924,8 @@ async function execGitCloneWithRetry(
       if (attempt >= GIT_CLONE_MAX_ATTEMPTS || !isRetryableGitCloneError(error)) {
         throw error;
       }
-      // Sporadic GitHub RPC/recv timeouts used to fail official marketplace add.
-      // Short-retry only clear network-class clone errors; permission, path and missing-repo failures stay deterministic.
+      // GitHub 偶发 RPC/recv timeout 会让官方 marketplace add 失败。
+      // 仅对明确的网络型 clone 错误做短重试，避免掩盖权限、路径或仓库不存在等确定性错误。
       await delay(GIT_CLONE_RETRY_DELAY_MS * attempt, signal);
     }
   }
@@ -1888,8 +1935,8 @@ async function execGitCloneWithRetry(
 async function execGitCommand(args: string[], signal?: AbortSignal): Promise<void> {
   throwIfPluginOperationAborted(signal);
   try {
-    // Explicit binary overrides support nonstandard git locations and let cross-process E2E point git at a
-    // nonexistent absolute path, proving the archive path never needs a locally present git.
+    // 显式二进制覆盖既支持非标准 Git 安装位置，也让跨进程 E2E 能把 Git 指向不存在的
+    // 绝对路径，真实证明 Archive 主链路不依赖开发机上偶然存在的 Git。
     const gitBinary = process.env.ZCODE_GIT_BINARY?.trim() || "git";
     await execFileAsync(gitBinary, args, {
       env: buildMarketplaceGitEnv(),
@@ -1982,9 +2029,9 @@ async function stageMarketplaceManifest(
   signal?: AbortSignal,
 ): Promise<AtomicDirectoryActivation> {
   const targetDir = dirname(getMarketplaceManifestPath(storageRoot, marketplace));
-  // URL/settings sources have no sourceRoot; overwriting the manifest directly cannot roll back once
-  // the deadline hits or the known state write fails. Prepare-only activation commits manifest and
-  // known_marketplaces.json under one transactionId, reading the previous generation on failure.
+  // URL/settings source 没有 sourceRoot；直接覆盖 manifest 时若写入期间
+  // deadline 到达或 known state 落盘失败就无法回滚。prepare-only activation 让 manifest
+  // 与 known_marketplaces.json 使用同一个 transactionId 提交，失败时继续读取上一代快照。
   return activateDirectoryAtomically({
     authorityPath: join(storageRoot, KNOWN_MARKETPLACES_FILE),
     prepare: async (stagedPath) => {
@@ -2077,26 +2124,6 @@ async function writeKnownMarketplaces(
   });
 }
 
-function writeKnownMarketplacesSync(
-  storageRoot: string,
-  marketplaces: KnownMarketplaceRecord[],
-): void {
-  const path = join(storageRoot, KNOWN_MARKETPLACES_FILE);
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(
-    path,
-    `${JSON.stringify(
-      {
-        version: 1,
-        marketplaces,
-      },
-      null,
-      2,
-    )}\n`,
-    "utf8",
-  );
-}
-
 function defaultMarketplaceSourceFromString(source: string): MarketplaceSource {
   const trimmed = source.trim();
   if (/^[^/]+\/[^/]+(?:[#@].+)?$/u.test(trimmed) && !trimmed.includes(":")) {
@@ -2109,7 +2136,7 @@ function defaultMarketplaceSourceFromString(source: string): MarketplaceSource {
   return { source: "url", url: trimmed };
 }
 
-function normalizeInstalledPluginsState(value: unknown): InstalledPluginsState {
+export function normalizeInstalledPluginsState(value: unknown): InstalledPluginsState {
   if (!isRecord(value)) return { version: 1, plugins: [] };
   const rawPlugins = value.plugins;
   if (isRecord(rawPlugins)) {
@@ -2227,7 +2254,7 @@ function normalizeMarketplaceManifest(
         (item): item is string => typeof item === "string",
       )
     : undefined;
-  // Top-level featured curation list: only non-empty string arrays, blanks dropped.
+  // 目录顶层的 Featured 策展名单：仅接受非空字符串数组，去掉空白项。
   const featured = Array.isArray(value.featured)
     ? value.featured.filter(
         (item): item is string => typeof item === "string" && item.trim().length > 0,
@@ -2249,8 +2276,8 @@ function normalizeMarketplaceManifest(
 }
 
 /**
- * Parse optional store listing from a catalog entry; tolerates string/object author, i18n maps and multi-values;
- * undefined when nothing valid, so entries never carry empty objects.
+ * 从目录条目解析可选的商店展示信息。兼容字符串或对象形式的 author、i18n map 和多值字段；
+ * 解析不到有效内容时返回 undefined，避免给每个条目挂空对象。
  */
 export function parseEntryStoreListing(
   entry: Record<string, unknown>,
@@ -2281,6 +2308,9 @@ export function parseEntryStoreListing(
   };
 
   const listing: PluginStoreListing = {};
+  if (entry.publisherType === "official" || entry.publisherType === "community") {
+    listing.publisherType = entry.publisherType;
+  }
   const displayName = readString("displayName");
   if (displayName) listing.displayName = displayName;
   const displayNameI18n = readStringMap("displayName_i18n");
@@ -2309,13 +2339,51 @@ export function parseEntryStoreListing(
   if (examplePrompts && examplePrompts.length > 0) listing.examplePrompts = examplePrompts;
   const examplePromptsI18n = readStringListMap("examplePrompts_i18n");
   if (examplePromptsI18n) listing.examplePromptsI18n = examplePromptsI18n;
-  // Paid-plan hints require literal true; string true, 1 and friends count as free,
-  // so a catalog typo cannot badge a free plugin as paid.
+  // 付费套餐提示只认显式布尔 true；字符串 "true"、1 等歧义写法一律按无需套餐处理，
+  // 避免目录写错就给免费插件挂上付费提示。
   if (entry.requiresPaidPlan === true) listing.requiresPaidPlan = true;
+  const regions = readStoreRegions(entry.regions);
+  if (regions) listing.regions = regions;
   return Object.keys(listing).length > 0 ? listing : undefined;
 }
 
-/** author accepts string or {name,url} (shared by plugin.json and catalog entries). */
+const STORE_REGIONS: readonly PluginStoreRegion[] = ["cn", "global"];
+
+/**
+ * 读目录条目的可见区域：只保留认识的 `cn` / `global` 并去重。
+ * 未知值直接忽略、不报错：协议 schema 是 strict 的，将来目录加新区域值时，
+ * 透传未知值会让 App 整页解析失败。缺省、非数组或过滤后为空都返回 undefined，表示全部区域可见。
+ */
+function readStoreRegions(value: unknown): PluginStoreRegion[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const regions = STORE_REGIONS.filter((region) => value.includes(region));
+  return regions.length > 0 ? regions : undefined;
+}
+
+/** 目录条目的扩展摘要（docs/plugins/plugin-publishing.md §4.2）。CLI 只透传，不判断兼容。 */
+export interface PluginExtensionSummary {
+  engines: { zcode: string };
+  grants: string[];
+}
+
+/**
+ * 从目录条目读扩展摘要：只认 engines.zcode 是非空字符串的条目，grants 只留字符串，其余键丢掉。
+ * 协议字段是 strict 的，丢掉未知键才不会让 App 解析失败。范围格式不检查，由 App 判断。
+ */
+export function parseEntryExtensionSummary(
+  entry: Record<string, unknown>,
+): PluginExtensionSummary | undefined {
+  const summary = entry.extensionSummary;
+  if (!isRecord(summary) || !isRecord(summary.engines)) return undefined;
+  const range = summary.engines.zcode;
+  if (typeof range !== "string" || range.trim().length === 0) return undefined;
+  const grants = Array.isArray(summary.grants)
+    ? summary.grants.filter((grant): grant is string => typeof grant === "string")
+    : [];
+  return { engines: { zcode: range }, grants };
+}
+
+/** author 字段兼容 string 与 {name,url}（plugin.json 与目录条目共用此规则）。 */
 export function normalizeAuthorValue(value: unknown): { name?: string; url?: string } | undefined {
   if (typeof value === "string") {
     const name = value.trim();
@@ -2361,9 +2429,9 @@ function findPluginManifestPath(rootPath: string): string | null {
   return null;
 }
 
-// Version source for cache path segments and install records: prefer the real version from the
-// on-disk plugin.json (same source as the loader's display version), then the marketplace entry's,
-// finally DEFAULT_VERSION. Read failures degrade loosely; validation is validateMarketplacePlugin's job.
+// 缓存路径段与安装记录的版本来源。优先取插件落盘 plugin.json 里的真实
+// version（与加载器 readPluginManifestFromRoot/index.ts 展示版本同源），缺失时才回退到 marketplace
+// 条目的 version，最后兜底 DEFAULT_VERSION。读取失败保持宽松回退，校验交给 validateMarketplacePlugin。
 function resolveInstalledPluginVersion(rootPath: string, entry: PluginMarketplaceEntry): string {
   const manifestPath = findPluginManifestPath(rootPath);
   if (manifestPath) {
@@ -2377,7 +2445,7 @@ function resolveInstalledPluginVersion(rootPath: string, entry: PluginMarketplac
         return parsed.version;
       }
     } catch {
-      // Fall through to the fallback: an unreadable/invalid manifest must not abort the install;
+      // 落到下方回退：manifest 不可读/非法时不应中断安装，版本以条目或默认值兜底。
     }
   }
   return entry.version ?? DEFAULT_VERSION;
@@ -2411,12 +2479,12 @@ function readPluginManifestFromRoot(
   return null;
 }
 
-function validatePluginRoot(input: {
+async function validatePluginRoot(input: {
   entry: PluginMarketplaceEntry;
   marketplace: string;
   rootPath: string;
   storageRoot: string;
-}): PluginValidationDiagnostic[] {
+}): Promise<PluginValidationDiagnostic[]> {
   const diagnostics: PluginValidationDiagnostic[] = [];
   const pluginId = `${input.entry.name}@${input.marketplace}`;
   let loadedManifest: { manifest: PluginManifest; manifestPath?: string } | null = null;
@@ -2461,7 +2529,7 @@ function validatePluginRoot(input: {
     pluginId,
     source: "cache",
   });
-  pushMcpValidationDiagnostics({
+  await pushMcpValidationDiagnostics({
     diagnostics,
     manifest: loadedManifest.manifest,
     manifestPath,
@@ -2513,7 +2581,7 @@ function pushManifestCompatibilityDiagnostics(input: {
   }
 }
 
-function pushMcpValidationDiagnostics(input: {
+async function pushMcpValidationDiagnostics(input: {
   diagnostics: PluginValidationDiagnostic[];
   manifest: PluginManifest;
   manifestPath: string;
@@ -2521,7 +2589,7 @@ function pushMcpValidationDiagnostics(input: {
   pluginId: string;
   rootPath: string;
   storageRoot: string;
-}): void {
+}): Promise<void> {
   const diagnostics = input.diagnostics as PluginDiagnostic[];
   const loaded = {
     id: input.pluginId,
@@ -2531,7 +2599,7 @@ function pushMcpValidationDiagnostics(input: {
     rootPath: input.rootPath,
     source: "cache" as const,
   };
-  const definitions = loadPluginMcpServerDefinitions({ diagnostics, loaded });
+  const definitions = await loadPluginMcpServerDefinitions({ diagnostics, loaded });
   resolvePluginMcpServers({
     dataPath: join(input.storageRoot, "data", sanitizePluginId(input.pluginId)),
     definitions,
@@ -2647,8 +2715,8 @@ function getMarketplaceSourceValidationDeferral(
   return {
     code: "plugin_validation_deferred",
 
-    // Aggregate markets may list many external git sources; market-level validate does not clone each;
-    // deep-scan the target root only on per-plugin install/validate, keeping the page off protocol-timeout network waits.
+    // 聚合市场可能包含大量外部 git source；市场级 validate 不逐个 clone，单插件安装或校验时
+    // 再深扫目标 root，避免设置页被网络操作拖到协议超时。
     message: `Remote plugin source validation is deferred until install or single-plugin validate: ${sourceLabel}`,
     pluginId,
     severity: "warning",
@@ -2848,7 +2916,7 @@ function getPluginCacheDir(
 }
 
 export function getPluginDataDir(storageRoot: string, pluginId: string): string {
-  // Keep in sync with NodePluginAdapter.discoverPluginsSync dataPath: <storageRoot>/data/<sanitized-id>.
+  // 与 NodePluginAdapter.discoverPlugins 的 dataPath 解析保持一致：<storageRoot>/data/<sanitized-id>。
   return join(storageRoot, "data", sanitizePluginId(pluginId));
 }
 
@@ -2927,4 +2995,16 @@ function tryParseUrl(input: string): URL | null {
   } catch {
     return null;
   }
+}
+
+export async function listInstalledPluginRecordsAsync(
+  storageRoot: string,
+): Promise<InstalledPluginRecord[]> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await readStandaloneAtomicFile(join(storageRoot, INSTALLED_PLUGINS_FILE)));
+  } catch {
+    parsed = undefined;
+  }
+  return normalizeInstalledPluginsState(parsed).plugins;
 }

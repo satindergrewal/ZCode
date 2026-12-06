@@ -4,16 +4,19 @@ import { applySubmissionExecutionState, sameModelSelection } from "./turn-model.
 import { rebuildContextPrefix } from "./context-refresh.js";
 import { appendTurnRequestEntries } from "./turn-output-token-continuation.js";
 import { applyRuntimeExecutionState } from "../execution-state.js";
+import { throwIfTurnAborted } from "../helpers/turn-errors.js";
 
 /**
- * Consume at most one guide at a legal model-step boundary; prepare the next provider request.
- * SendMessage can arrive mid child request; if that step closes
- * text-only, waiting for a tool batch parks the input in a never-woken queue.
+ * 在合法的 model-step 边界按 FIFO 一次消费全部已等待的 guide，并准备下一次 provider request。
+ * SendMessage 可能在 child 的 model request 进行中到达；若该 step 正常
+ * text-only 收口，等待未来 tool batch 会把 coordinator input 永久留在无人唤醒的 queue。
  */
 export async function drainInlineGuideForNextRequest(
   runtime: AgentRuntimeInternal,
   state: RegularTurnLoopState,
 ): Promise<boolean> {
+  // 已停止的轮次不再消费挂起输入，直接结束；guide 由取消路径退回队列。
+  throwIfTurnAborted(state.turnAbortSignal);
   const activeTurn = state.activeTurn;
   if (!activeTurn || !runtime.hasInlineGuidePendingInput(activeTurn)) return false;
 
@@ -26,7 +29,7 @@ export async function drainInlineGuideForNextRequest(
 
   state.drainedSteerForNextRequest = drained;
   appendTurnRequestEntries(state.turnRequestState, drained.runtimeEntries ?? []);
-  // A pinned model forbids switching only; it keeps Guide permission/Plan intent.
+  // 固定执行模型只禁止切模，不应连带丢弃 Guide 的权限／Plan 意图。
   if (state.modelSelectionScope === "execution" && drained.intent) {
     await applyRuntimeExecutionState(runtime, drained.intent, {
       source: "command",
@@ -38,7 +41,7 @@ export async function drainInlineGuideForNextRequest(
       ? undefined
       : await applySubmissionExecutionState(runtime, drained?.intent, state.turnTraceContext);
   if (guideModel) {
-    // A config reparse is no switch; compare the Loop execution choice, not the maybe-updated Session.
+    // 配置重新解析不等于切模；比较 Loop 的执行选择，而不是可能已被外部更新的 Session。
     const selectionChanged = !sameModelSelection(state.model, guideModel);
     state.model = guideModel;
     if (selectionChanged) {
@@ -49,13 +52,15 @@ export async function drainInlineGuideForNextRequest(
     }
   }
   state.currentUserMessageId = drained?.latestMessageId ?? state.currentUserMessageId;
-  const nextQueryId = drained?.queryIds?.[0];
+  const nextQueryId = drained?.queryIds?.at(-1);
   if (nextQueryId) {
-    // The guide continues the active turn as user role; later requests attribute to its query.
+    // guide 以 user role 续上当前 active turn；后续请求归因到最后一条输入的 query。
     state.turnTraceContext = { ...state.turnTraceContext, queryId: nextQueryId };
   }
+  // 旧端的 guide 合入同一轮不能借用原附件能力；一批多个输入取交集。
+  state.pluginDiscoveryUi = state.pluginDiscoveryUi && drained.pluginDiscoveryUi === true;
   if ((drained.toolDisallowlist?.length ?? 0) > 0) {
-    // An automation guide never restarts the turn; merge its limits into loop state.
+    // automation guide 不会重新 start turn，必须把限制合并到当前 loop state。
     state.toolDisallowlist = [
       ...new Set([...(state.toolDisallowlist ?? []), ...(drained.toolDisallowlist ?? [])]),
     ];

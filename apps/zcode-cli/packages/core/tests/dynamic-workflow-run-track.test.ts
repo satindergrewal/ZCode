@@ -601,7 +601,6 @@ describe("终态通知的 manifest 载荷", () => {
       title: "orphan",
       workId: "dwfrun-lost",
     });
-    expect(terminalMetaOf(notifications[0])).toBeUndefined();
   });
 
   // 用户面产物的 chips 载荷（docs/dynamic-workflow/authoring.md「How the user sees them」）。这是通知行 chips
@@ -916,9 +915,6 @@ describe("终态通知的 manifest 载荷", () => {
       title: "wait",
       workId: "bash-bg",
     });
-    expect(
-      (notifications[0]!.originMeta as { workflowNotification?: unknown }).workflowNotification,
-    ).toBeUndefined();
   });
 });
 
@@ -929,13 +925,13 @@ describe("trackResumedDynamicWorkflowRun 终态残留复位（v4 路径回归）
   it("cancel 结算后再重臂同 runId：两轮终态各送达一次通知且内容可分辨", async () => {
     const { runtime, events, terminal } = makeRuntime("dwf-track-relive");
     const recorded: string[] = [];
-    const notifySpy = vi
-      .spyOn(runtime, "enqueueBackgroundTaskNotification")
-      .mockImplementation((notification: { text: string }) => {
+    vi.spyOn(runtime, "enqueueBackgroundTaskNotification").mockImplementation(
+      (notification: { text: string }) => {
         // 只记录不真正入队：入队会经 runtime 命令队列启动模型轮次（task-notification →
         // executeTurnCommand），测试没有模型；本用例钉的是「通知是否被 claim 吞掉」。
         recorded.push(notification.text);
-      });
+      },
+    );
 
     await runtime.trackResumedDynamicWorkflowRun({ runId: "dwfrun-1", toolCallId: "call-origin" });
     terminal.resolve({
@@ -971,7 +967,6 @@ describe("trackResumedDynamicWorkflowRun 终态残留复位（v4 路径回归）
       (event) => event.type === SessionEventType.BackgroundTaskCompleted,
     );
     expect(completions).toHaveLength(2);
-    expect(notifySpy).toHaveBeenCalled();
   });
 });
 

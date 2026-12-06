@@ -1,4 +1,10 @@
-import { SessionEventType, createPartId, createToolCallId, type MessageId } from "../deps.js";
+import {
+  BROWSER_TURN_SCREENSHOT_SOURCE,
+  SessionEventType,
+  createPartId,
+  createToolCallId,
+  type MessageId,
+} from "../deps.js";
 import type { AgentRuntimeInternal } from "../internal.js";
 import { consumeBrowserTurnState } from "../../repl/browser-turn-state.js";
 import {
@@ -13,12 +19,15 @@ const BROWSER_TURN_SCREENSHOT_MAX_RAW_BYTES = Math.floor(
   (MAX_NODE_REPL_DISPLAY_IMAGE_BASE64_BYTES * 3) / 4,
 );
 
-function createBrowserTurnScreenshotDisplay(image: { base64: string; mimeType: string }) {
+function createBrowserTurnScreenshotDisplay(image: {
+  base64: string;
+  mimeType: string;
+}) {
   const display = createToolResultDisplay(BROWSER_TURN_SCREENSHOT_TOOL_NAME, {
     images: [image],
   });
   if (display?.kind !== "node_repl_images") return undefined;
-  return { ...display, source: "browser_turn_end" };
+  return { ...display, source: BROWSER_TURN_SCREENSHOT_SOURCE };
 }
 
 async function appendScreenshotEvent(
@@ -39,8 +48,8 @@ export async function appendBrowserTurnScreenshot(
 ): Promise<void> {
   const turnState = consumeBrowserTurnState(runtime.sessionId, state.turnId);
   if (!turnState?.candidate) return;
-  // An explicit emitImage only proves a mid-tool image; it cannot replace the end-of-turn active-tab
-  // final state shot; skipping such turns leaves real Browser use like open-and-screenshot without a closing shot.
+  // 显式 emitImage 只代表工具执行过程已产出图片，不能替代轮次结束时 active tab 的
+  // 最终状态截图；据此整轮跳过会让“打开页面并截图”这类真实 Browser 使用没有轮尾图。
   const port = runtime.browserControlPort;
   if (!port) return;
 
@@ -55,13 +64,18 @@ export async function appendBrowserTurnScreenshot(
       traceContext: state.turnTraceContext,
       signal: state.turnAbortSignal,
     });
-    const activeTab = listed.ok ? listed.tabs?.find((tab) => tab.active === true) : undefined;
+    const activeTab = listed.ok
+      ? listed.tabs?.find((tab) => tab.active === true)
+      : undefined;
     if (!activeTab) {
-      runtime.logger?.debug("Browser turn screenshot skipped because no active tab is available", {
-        event: "browser.turn_screenshot.skipped_no_active_tab",
-        module: "core.runtime",
-        turnId: String(state.turnId),
-      });
+      runtime.logger?.debug(
+        "Browser turn screenshot skipped because no active tab is available",
+        {
+          event: "browser.turn_screenshot.skipped_no_active_tab",
+          module: "core.runtime",
+          turnId: String(state.turnId),
+        },
+      );
       return;
     }
 
@@ -78,12 +92,13 @@ export async function appendBrowserTurnScreenshot(
     if (
       captured.ok &&
       displayImage &&
-      Buffer.byteLength(displayImage.base64, "utf8") > MAX_NODE_REPL_DISPLAY_IMAGE_BASE64_BYTES &&
+      Buffer.byteLength(displayImage.base64, "utf8") >
+        MAX_NODE_REPL_DISPLAY_IMAGE_BASE64_BYTES &&
       runtime.imageProcessorPort
     ) {
-      // Complex-page raw PNGs often exceed the Node REPL 200 KiB display budget; handed
-      // straight to the display builder they vanish — first turn fine, later complex turns shotless.
-      // Run the shared image-pipeline compression; neither widen the persistence budget nor feed images back to the model.
+      // 复杂页面的原始 PNG 经常超过 Node REPL 的 200 KiB 展示预算；直接
+      // 交给 display 构造器后被静默丢弃，表现为第一轮能显示、后续复杂页面轮次没有截图。
+      // 这里复用统一图片处理端压缩，不放宽持久化预算，也不把图片回灌模型上下文。
       const prepared = await runtime.imageProcessorPort.prepareForModel(
         {
           data: Buffer.from(displayImage.base64, "base64"),
@@ -101,21 +116,26 @@ export async function appendBrowserTurnScreenshot(
       };
     }
     const display =
-      captured.ok && displayImage ? createBrowserTurnScreenshotDisplay(displayImage) : undefined;
+      captured.ok && displayImage
+        ? createBrowserTurnScreenshotDisplay(displayImage)
+        : undefined;
     if (!display) {
-      runtime.logger?.warn("Browser turn screenshot capture returned no displayable image", {
-        errorCode: captured.error?.code,
-        event: "browser.turn_screenshot.capture_failed",
-        module: "core.runtime",
-        turnId: String(state.turnId),
-      });
+      runtime.logger?.warn(
+        "Browser turn screenshot capture returned no displayable image",
+        {
+          errorCode: captured.error?.code,
+          event: "browser.turn_screenshot.capture_failed",
+          module: "core.runtime",
+          turnId: String(state.turnId),
+        },
+      );
       return;
     }
 
     const toolCallId = createToolCallId();
     const partId = createPartId();
     const timestamp = Date.now();
-    const input = { source: "browser_turn_end" };
+    const input = { source: BROWSER_TURN_SCREENSHOT_SOURCE };
     await runtime.persistPart(
       {
         id: partId,
@@ -136,35 +156,50 @@ export async function appendBrowserTurnScreenshot(
       state.turnTraceContext,
     );
 
-    await appendScreenshotEvent(runtime, state, SessionEventType.ToolCallScheduled, {
-      toolCallId,
-      assistantMessageId,
-      toolName: BROWSER_TURN_SCREENSHOT_TOOL_NAME,
-      input,
-      dependencies: [],
-      canRunParallel: false,
-      schedule: {
-        parallelGroups: [[toolCallId]],
-        executionOrder: [toolCallId],
+    await appendScreenshotEvent(
+      runtime,
+      state,
+      SessionEventType.ToolCallScheduled,
+      {
+        toolCallId,
+        assistantMessageId,
+        toolName: BROWSER_TURN_SCREENSHOT_TOOL_NAME,
+        input,
+        dependencies: [],
+        canRunParallel: false,
+        schedule: {
+          parallelGroups: [[toolCallId]],
+          executionOrder: [toolCallId],
+        },
       },
-    });
-    await appendScreenshotEvent(runtime, state, SessionEventType.ToolCallStarted, {
-      toolCallId,
-      toolName: BROWSER_TURN_SCREENSHOT_TOOL_NAME,
-      startedAt: new Date(timestamp),
-    });
-    await appendScreenshotEvent(runtime, state, SessionEventType.ToolCallResult, {
-      toolCallId,
-      result: { success: true, content: "", display },
-      duration: 0,
-    });
+    );
+    await appendScreenshotEvent(
+      runtime,
+      state,
+      SessionEventType.ToolCallStarted,
+      {
+        toolCallId,
+        toolName: BROWSER_TURN_SCREENSHOT_TOOL_NAME,
+        startedAt: new Date(timestamp),
+      },
+    );
+    await appendScreenshotEvent(
+      runtime,
+      state,
+      SessionEventType.ToolCallResult,
+      {
+        toolCallId,
+        result: { success: true, content: "", display },
+        duration: 0,
+      },
+    );
     runtime.logger?.debug("Browser turn screenshot appended", {
       event: "browser.turn_screenshot.appended",
       module: "core.runtime",
       turnId: String(state.turnId),
     });
   } catch (error) {
-    // Auto-screenshots are display sugar; their failure must not override a completed model turn.
+    // 自动截图是展示增强，失败不能覆盖已经成功完成的模型轮次。
     runtime.logger?.warn("Browser turn screenshot failed", {
       error: error instanceof Error ? error.message : String(error),
       event: "browser.turn_screenshot.failed",

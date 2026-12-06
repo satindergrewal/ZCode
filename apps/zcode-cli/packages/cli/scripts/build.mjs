@@ -2,6 +2,7 @@ import { chmod, readFile, rm } from "node:fs/promises";
 import { basename, dirname, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { build } from "esbuild";
+import sharedPackage from "../../../../../packages/shared/package.json" with { type: "json" };
 import { stageBuiltinProviderConfig } from "../../../../../scripts/builtin-provider-config.mjs";
 import { stageThirdPartyNotices } from "../../../../../scripts/third-party-notices.mjs";
 
@@ -11,7 +12,12 @@ const executableFileMode = 0o755;
 const packageJsonFile = "package.json";
 const rootPackageVersionError = "Root package.json must define a non-empty string version.";
 const desktopAgentBuildFlag = "--desktop-agent";
-export const resolveBuildExternal = () => ["@zcode/tui", "playwright-core", "koffi"];
+export const resolveBuildExternal = () => [
+  "@zcode/tui",
+  "playwright-core",
+  "koffi",
+  "@napi-rs/keyring",
+];
 
 export const readZodBuildVersion = async () => {
   const sharedPackage = JSON.parse(
@@ -77,8 +83,8 @@ export function createZodDedupePlugin({ expectedV4Version }) {
     setup(builder) {
       const packages = new Map();
       const cache = new Map();
-      // A hoisted install can leave several consumers with byte-identical Zods at different paths.
-      // Resolve version and exports per original consumer first, then merge install roots; never alias v3 to v4.
+      // hoisted 安装可能给多个消费者留下字节相同、路径不同的 Zod。
+      // 必须先按原消费者解析版本和 exports，再归并安装根，不能把 v3 alias 成 v4。
       builder.onResolve({ filter: /^zod(?:\/|$)/ }, async (args) => {
         if (args.pluginData?.zcodeZodResolving) return;
         const resolved = await builder.resolve(args.path, {
@@ -94,7 +100,7 @@ export function createZodDedupePlugin({ expectedV4Version }) {
         if (!packages.has(pkg.version)) packages.set(pkg.version, pkg.root);
         return {
           ...resolved,
-          // Keep the subentry selected by exports and its .js/.cjs; do not rewrite conditions via require.resolve.
+          // 保留 exports 已选出的子入口和 .js/.cjs，不能再用 require.resolve 改写条件。
           path: resolve(packages.get(pkg.version), relative(pkg.root, resolved.path)),
           pluginData: args.pluginData,
         };
@@ -125,8 +131,8 @@ export const resolveBuildOptions = (args = [], env = process.env) => {
   const e2eCoverage = env.ZCODE_E2E_COVERAGE === "1";
 
   return {
-    // The normal desktop-agent release stays minified without maps; the E2E coverage
-    // build must keep original symbols and source maps so c8 can map back to each package's TS sources.
+    // desktop-agent 正常发布仍需压缩且不携带 map；E2E coverage
+    // 专用构建必须保留原始符号和 source map，c8 才能回映到各 package 的 TS 源码。
     minify: desktopAgent && !e2eCoverage,
     sourcemap: e2eCoverage || !desktopAgent,
   };
@@ -137,74 +143,16 @@ export const resolveBuildAliases = ({
   rootDirectory = projectRoot,
 } = {}) => ({
   "@zcode/shared-types": resolve(cliDirectory, "../shared-types/dist/index.js"),
-  // plugin-host startup needs only these isolated entries; the shared root entry must not be re-evaluated via the generic alias.
-  "@zcode/shared/runtime-env": resolve(rootDirectory, "../../packages/shared/src/runtimeEnv.ts"),
-  "@zcode/shared/mcp": resolve(rootDirectory, "../../packages/shared/src/mcp.ts"),
-  "@zcode/shared/runtime-tool-runtime": resolve(
-    rootDirectory,
-    "../../packages/shared/src/runtime-tool-runtime.ts",
+  // esbuild 会按前缀改写。曾多次漏加新子路径，导致入口文件被误当成目录；
+  // 直接从包的公开 exports 派生，并将通用入口放在最后，避免两份清单漂移。
+  ...Object.fromEntries(
+    Object.entries(sharedPackage.exports)
+      .sort(([a], [b]) => Number(a === ".") - Number(b === "."))
+      .map(([subpath, target]) => [
+        subpath === "." ? "@zcode/shared" : `@zcode/shared/${subpath.slice(2)}`,
+        resolve(rootDirectory, "../../packages/shared", target),
+      ]),
   ),
-  // esbuild aliases rewrite import paths by prefix. Every shared subpath must be declared exactly, before the generic entry,
-  // otherwise it resolves wrongly to `src/index.ts/<subpath>` and breaks the Desktop agent/SEA bundle.
-  "@zcode/shared/zcode-protocol-v4": resolve(
-    rootDirectory,
-    "../../packages/shared/src/zcode-protocol-v4/index.ts",
-  ),
-  // Added when the ModelSelection schema moved to shared as the single source of truth.
-  // esbuild aliases rewrite by prefix; without an exact declaration before the generic entry, this gets wrongly appended to
-  // `src/index.ts/model-selection` and breaks the Desktop agent bundle.
-  "@zcode/shared/model-selection": resolve(
-    rootDirectory,
-    "../../packages/shared/src/model-selection.ts",
-  ),
-  // The shared model-schema subpath must not be appended to index.ts by the generic alias.
-  "@zcode/shared/model-config": resolve(rootDirectory, "../../packages/shared/src/model-config.ts"),
-  // The process crash boundary uses this lightweight contract before bootstrap; it must not fall under shared's generic prefix alias.
-  "@zcode/shared/process-diagnostic": resolve(
-    rootDirectory,
-    "../../packages/shared/src/process-diagnostic.ts",
-  ),
-  "@zcode/shared/config-schema": resolve(
-    rootDirectory,
-    "../../packages/shared/src/config-schema.ts",
-  ),
-  "@zcode/shared/workspace-hook-discovery": resolve(
-    rootDirectory,
-    "../../packages/shared/src/workspace-hook-discovery.ts",
-  ),
-  // The review controller imports WorkspaceHookMutationError directly and needs this exact
-  // alias (same esbuild prefix-rewrite rule as above; a missing declaration breaks the Desktop agent/SEA bundle).
-  "@zcode/shared/workspace-hook-mutation": resolve(
-    rootDirectory,
-    "../../packages/shared/src/workspace-hook-mutation.ts",
-  ),
-  // The verdict direct import needs this exact alias; a missing declaration lets the generic
-  // "@zcode/shared" prefix rewrite append `src/index.ts/workspace-hook-review-monotonicity`,
-  // and the Desktop agent/SEA bundle fails outright.
-  "@zcode/shared/workspace-hook-review-monotonicity": resolve(
-    rootDirectory,
-    "../../packages/shared/src/workspace-hook-review-monotonicity.ts",
-  ),
-  // New subpath after the trust-store file schema moved to its single source; a missing declaration lets the generic
-  // "@zcode/shared" prefix rewrite append `src/index.ts/workspace-hook-trust-store-file`,
-  // and the Desktop agent/SEA bundle fails (same as the two rules above).
-  "@zcode/shared/workspace-hook-trust-store-file": resolve(
-    rootDirectory,
-    "../../packages/shared/src/workspace-hook-trust-store-file.ts",
-  ),
-  "@zcode/shared/zcodeEndpoint": resolve(
-    rootDirectory,
-    "../../packages/shared/src/zcodeEndpoint.ts",
-  ),
-  // Plugin UI (MCP Apps) protocol subpath: referenced by the dist of adapters/core/contracts; declare it before the generic entry too.
-  "@zcode/shared/mcp-apps": resolve(rootDirectory, "../../packages/shared/src/mcp-apps/index.ts"),
-  "@zcode/shared/node": resolve(rootDirectory, "../../packages/shared/src/node.ts"),
-  // The generic alias would append the subentry to index.ts; the published implementation must resolve independently.
-  "@zcode/shared/request-security": resolve(
-    rootDirectory,
-    "../../packages/shared/src/request-security-edition/index.ts",
-  ),
-  "@zcode/shared": resolve(rootDirectory, "../../packages/shared/src/index.ts"),
   "@zcode/core": resolve(cliDirectory, "../core/dist/index.js"),
 });
 
@@ -239,16 +187,16 @@ export const buildCli = async ({
     entryPoints: [resolve(cliDirectory, "src/main.ts")],
     // Ink 7 and yoga-layout use top-level await, so the CJS CLI bundle loads the TUI
     // through Node's native dynamic import path instead of forcing esbuild to lower it.
-    // playwright-core depends on runtime package assets and require.resolve, so it must stay external instead of being inlined.
-    // The managed headless adapter lazy-loads only with explicit --browser-use=headless; app-server and the plain CLI are unaffected.
-    // koffi dynamically requires native `.node` files per platform; inlining makes esbuild walk every
-    // platform artifact and fail with "No loader is configured for .node". At runtime it still loads from the dependency package,
-    // and SEA assets are handled separately by build-sea's native asset collection.
+    // playwright-core 依赖运行时 package assets 与 require.resolve，相比内联 bundle 必须保持外置。
+    // managed headless adapter 只在显式 --browser-use=headless 时延迟加载，不影响 app-server/普通 CLI。
+    // koffi 会按当前平台动态 require 原生 `.node` 文件；内联会让 esbuild 遍历所有
+    // 平台产物并直接报 "No loader is configured for .node"。运行时仍从依赖包加载，
+    // SEA 资源由 build-sea 的 native asset 收集阶段单独处理。
     external: resolveBuildExternal(),
     format: "cjs",
-    // Desktop app integration embeds only zcode.cjs; the legacy desktop-agent build reuses the CLI debug artifact,
-    // which is unminified and leaves sourcemap references that are not shipped. Desktop agent mode minifies the JS but keeps
-    // function/class names so diagnostics and registration that rely on names survive esbuild identifier mangling.
+    // 桌面 app 集成只内置 zcode.cjs，旧 desktop-agent 构建复用 CLI 调试产物，
+    // 未压缩且会留下指向未随包复制的 sourcemap。桌面 agent 模式压缩 JS，同时保留
+    // 函数/类名，避免依赖 name 的诊断与注册逻辑被 esbuild 标识符压缩影响。
     keepNames: minify,
     legalComments: "none",
     logLevel: "info",
@@ -258,9 +206,9 @@ export const buildCli = async ({
     outfile,
     platform: "node",
     sourcemap,
-    // target is the lowest Node across all host runtimes: desktop uses Electron's bundled Node 24,
-    // remote SSH reuses a deployed standalone Node v22.16 to run the same zcode.cjs. node22 guarantees the artifact
-    // uses no syntax/features unsupported by either host runtime.
+    // target 取所有承载运行时里最低的 Node 版本：桌面用 Electron 内置 Node 24，
+    // 远端 SSH 复用已部署的独立 Node v22.16 跑同一份 zcode.cjs。降到 node22 保证这份产物
+    // 在两端都不会用到目标运行时不支持的语法/特性。
     target: "node22",
     alias: resolveBuildAliases({ cliDirectory, rootDirectory }),
   });
@@ -270,7 +218,7 @@ export const buildCli = async ({
   }
 
   await chmod(outfile, executableFileMode);
-  // zcode.cjs inlines third-party code; the sidecar declaration next to dist is copied by the release CLI and the unified distribution package (build-zcode).
+  // zcode.cjs 内联了第三方代码；dist 旁的伴随声明供发行 CLI 与统一分发包（build-zcode）复制。
   await stageThirdPartyNotices(resolve(cliDirectory, "dist"), resolve(rootDirectory, "../.."));
 };
 

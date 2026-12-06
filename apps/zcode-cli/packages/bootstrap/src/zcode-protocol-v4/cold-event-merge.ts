@@ -10,6 +10,10 @@ import {
 } from "@zcode/contracts";
 import type { ConversationSnapshot } from "@zcode/shared/zcode-protocol-v4";
 import {
+  HOOK_LIFECYCLE_EVENT_TYPES,
+  LIVE_ONLY_EVENT_TYPES,
+  MEMORY_ONLY_EVENT_TYPES,
+  TRANSCRIPT_DERIVED_EVENT_TYPES,
   goalVerificationEntriesFromSessionEntries,
   synthesizeEventsFromMessages,
   type HydratedGoalVerificationEntry,
@@ -19,9 +23,9 @@ export interface ConversationMaterializationSource {
   goalVerificationEntries: HydratedGoalVerificationEntry[];
   memoryEvents: SessionEvent[];
   messages: MessageWithParts[];
-  /** shared_context bodies remain provider-only; only redacted handover metadata goes out here. */
+  /** shared_context 正文仍是 provider-only；这里只下发脱敏的 handover metadata。 */
   sharedContextImport?: ConversationSnapshot["sharedContextImport"];
-  /** Exists only once the session_target read succeeded; an explicit null is durable authority too. */
+  /** 只有成功读取 session_target 后才存在；显式 null 也是持久 authority。 */
   target?: SessionGoal | null;
 }
 
@@ -47,11 +51,11 @@ interface PersistedConversationMaterializationStore {
 }
 
 /**
- * The single durable-fact entrance of cold materialization.
+ * cold materialization 的单一持久事实入口。
  *
- * The legacy bridge read only full message/part, never session.revert to trim
- * rolled-back branches, nor session_target; so runtime resume / stable fork already used the
- * active branch while the refreshed projection revived old ones and reset the goal to null.
+ * 旧 bridge 只读取全量 message/part，既没有读取 session.revert 来裁掉
+ * 已回滚分支，也没有读取 session_target；结果 runtime resume / stable fork 已经使用
+ * active branch，而刷新 projection 却会复活旧分支并把 goal 恢复成 null。
  */
 export async function loadPersistedConversationMaterialization(input: {
   memoryEvents: readonly SessionEvent[];
@@ -60,8 +64,8 @@ export async function loadPersistedConversationMaterialization(input: {
   store?: PersistedConversationMaterializationStore;
 }): Promise<ConversationMaterializationSource> {
   if (!input.store) {
-    // Without a sessionStore the legacy bridge hand-filled target:null, misreading "not read" as
-    // "explicitly cleared", suppressing the only in-memory TargetChanged and forcing synthesized.
+    // 无 sessionStore 时旧 bridge 人工填 target:null，把“没有读取”误当成
+    // “持久层明确清空”，进而压掉唯一的内存 TargetChanged 并强制 synthesized。
     return {
       goalVerificationEntries: [],
       memoryEvents: [...input.memoryEvents],
@@ -148,64 +152,6 @@ interface MergeInput {
   target?: SessionGoal | null;
 }
 
-const LIVE_ONLY_EVENT_TYPES = new Set<string>([
-  SessionEventType.PluginUiResourceUpdated,
-  SessionEventType.PluginUiResourceListChanged,
-  SessionEventType.PluginUiAppToolCallRequested,
-  SessionEventType.PluginUiInstanceClosed,
-]);
-
-const MEMORY_ONLY_EVENT_TYPES = new Set<string>([
-  SessionEventType.SessionResumed,
-  SessionEventType.SessionTitleUpdated,
-  SessionEventType.SessionModeChanged,
-  SessionEventType.PermissionRequested,
-  SessionEventType.PermissionResolved,
-  SessionEventType.PermissionDenied,
-  SessionEventType.UserInputAutoResolutionUpdated,
-  SessionEventType.BackgroundTaskStarted,
-  SessionEventType.BackgroundTaskUpdated,
-  SessionEventType.BackgroundTaskCompleted,
-  // Workflow run progress: authority lives in the dwf_event journal and memory events; the durable transcript (message/part)
-  // never synthesizes it, so it is BackgroundTask-like -- memory-only authority. Not classifying it loses no events
-  // (the fallback keeps them); it just logs one unclassified diagnostic per cold restore, drowning the
-  // "the vocabulary really is missing" signal.
-  SessionEventType.DynamicWorkflowRunProgress,
-  SessionEventType.TargetChanged,
-  SessionEventType.RewindTriggered,
-  SessionEventType.TurnExecutionModelFallback,
-]);
-
-const TRANSCRIPT_DERIVED_EVENT_TYPES = new Set<string>([
-  SessionEventType.SessionCreated,
-  SessionEventType.TurnStarted,
-  SessionEventType.ModelSelected,
-  SessionEventType.ModelStreaming,
-  SessionEventType.ModelComplete,
-  SessionEventType.ToolCallScheduled,
-  SessionEventType.ToolCallStarted,
-  SessionEventType.ToolCallResult,
-  SessionEventType.ToolCallError,
-  SessionEventType.TurnComplete,
-  SessionEventType.TurnError,
-  SessionEventType.CompactStarted,
-  SessionEventType.CompactCompleted,
-  SessionEventType.CompactFailed,
-  SessionEventType.TargetCompletionVerification,
-  SessionEventType.SessionForked,
-  SessionEventType.SubagentSpawned,
-  SessionEventType.SubagentMessage,
-  SessionEventType.SubagentStopped,
-]);
-
-const HOOK_LIFECYCLE_EVENT_TYPES = new Set<string>([
-  SessionEventType.HookRunStarted,
-  SessionEventType.HookRunProgress,
-  SessionEventType.HookRunCompleted,
-  SessionEventType.HookRunFailed,
-  SessionEventType.HookRunBlocked,
-]);
-
 function hookInvocationTurnIds(events: readonly SessionEvent[]): Map<string, string> {
   const resolved = new Map<string, string>();
   const pending = new Set<string>();
@@ -215,8 +161,8 @@ function hookInvocationTurnIds(events: readonly SessionEvent[]): Map<string, str
       if (!invocationId) continue;
       const eventName = stringField(event.payload, "hookEventName");
       if (eventName === "SessionStart") {
-        // The startup SessionStart may carry a not-yet-mapped runtime turnId; only a later real
-        // TurnStarted yields the durable product turn. A resolved async terminal keeps its answer.
+        // startup SessionStart 可能已经携带尚未映射的 runtime turnId；只有后续真实
+        // TurnStarted 才能给出 durable product turn。async terminal 若已解析则沿用。
         if (!resolved.has(invocationId)) pending.add(invocationId);
         continue;
       }
@@ -231,11 +177,11 @@ function hookInvocationTurnIds(events: readonly SessionEvent[]): Map<string, str
     if (event.type !== SessionEventType.TurnStarted || !event.turnId || pending.size === 0) {
       continue;
     }
-    // Model-only maintenance turns (manual /compact, goal continuation) must not carry
-    // the SessionStart summary; a resume SessionStart waits for the next user-visible real turn.
+    // model-only 维护 turn（manual /compact、goal continuation）没有资格承载
+    // SessionStart 摘要；resume SessionStart 必须等下一条 user-visible 真实 turn 归位。
     if (stringField(event.payload, "inputVisibility") === "model-only") continue;
-    // In the Runtime the resume SessionStart precedes the next real TurnStarted; cold merge must build attribution
-    // along the same event order -- never append it at history's end nor let the renderer guess the latest round.
+    // resume SessionStart 在 Runtime 中先于下一条真实 TurnStarted；cold merge 必须沿
+    // 同一事件顺序建立归属，不能把它追加到历史末尾或由 Renderer 猜最近一轮。
     for (const invocationId of pending) resolved.set(invocationId, String(event.turnId));
     pending.clear();
   }
@@ -337,59 +283,52 @@ function resumedSubagentLifecycleEventIndexes(events: readonly SessionEvent[]): 
 function queueStateEventIndexes(events: readonly SessionEvent[]): Set<number> {
   const queuedLifecycleById = new Map<string, number[]>();
   const latestDispatchById = new Map<string, number>();
+  // 编辑锁与 dispatch 同为进程内状态：仍在队列中的项只需最近一次锁变化。
+  const latestEditLockById = new Map<string, number>();
   const latestDeliveryChangeById = new Map<string, number>();
   const pendingIds = new Set<string>();
   let latestReorder: number | null = null;
   let latestAutoDrain: number | null = null;
   let latestFollowupMode: number | null = null;
 
+  // dispatch / 编辑锁 / delivery 都只需每个 id 最近一次变化。
+  const latestByType = new Map<string, Map<string, number>>([
+    [SessionEventType.TurnSteerDispatchChanged, latestDispatchById],
+    [SessionEventType.TurnSteerEditLockChanged, latestEditLockById],
+    [SessionEventType.TurnSteerDeliveryChanged, latestDeliveryChangeById],
+  ]);
+  // 出队（drain/discard/promote）后该 id 的全部队列事实都不再需要保留。
+  const forget = (id: string) => {
+    pendingIds.delete(id);
+    queuedLifecycleById.delete(id);
+    for (const byId of latestByType.values()) byId.delete(id);
+  };
+
   events.forEach((event, index) => {
     if (event.type === SessionEventType.TurnSteerQueued) {
       const id = stringField(event.payload, "pendingInputId");
       if (id) {
         pendingIds.add(id);
-        const lifecycle = queuedLifecycleById.get(id) ?? [];
-        lifecycle.push(index);
-        queuedLifecycleById.set(id, lifecycle);
+        queuedLifecycleById.set(id, [...(queuedLifecycleById.get(id) ?? []), index]);
       }
       return;
     }
-    if (event.type === SessionEventType.TurnSteerDispatchChanged) {
+    const latestById = latestByType.get(event.type);
+    if (latestById) {
       const id = stringField(event.payload, "pendingInputId");
-      if (id) latestDispatchById.set(id, index);
+      if (id) latestById.set(id, index);
       return;
     }
-    if (event.type === SessionEventType.TurnSteerDeliveryChanged) {
-      const id = stringField(event.payload, "pendingInputId");
-      if (id) latestDeliveryChangeById.set(id, index);
-      return;
-    }
-    if (event.type === SessionEventType.TurnSteerDrained) {
-      for (const id of stringArrayField(event.payload, "pendingInputIds")) {
-        pendingIds.delete(id);
-        queuedLifecycleById.delete(id);
-        latestDispatchById.delete(id);
-        latestDeliveryChangeById.delete(id);
-      }
-      return;
-    }
-    if (event.type === SessionEventType.TurnSteerDiscarded) {
-      for (const id of stringArrayField(event.payload, "pendingInputIds")) {
-        pendingIds.delete(id);
-        queuedLifecycleById.delete(id);
-        latestDispatchById.delete(id);
-        latestDeliveryChangeById.delete(id);
-      }
+    if (
+      event.type === SessionEventType.TurnSteerDrained ||
+      event.type === SessionEventType.TurnSteerDiscarded
+    ) {
+      for (const id of stringArrayField(event.payload, "pendingInputIds")) forget(id);
       return;
     }
     if (event.type === SessionEventType.SessionInputPromoted) {
       const id = stringField(event.payload, "pendingInputId");
-      if (id) {
-        pendingIds.delete(id);
-        queuedLifecycleById.delete(id);
-        latestDispatchById.delete(id);
-        latestDeliveryChangeById.delete(id);
-      }
+      if (id) forget(id);
       return;
     }
     if (event.type === SessionEventType.TurnSteerReordered) latestReorder = index;
@@ -402,12 +341,14 @@ function queueStateEventIndexes(events: readonly SessionEvent[]): Set<number> {
     const queuedLifecycle = queuedLifecycleById.get(id) ?? [];
     const dispatch = latestDispatchById.get(id);
     const deliveryChange = latestDeliveryChangeById.get(id);
-    // In legacy events editQueueItem may resend only the new text; the full intent/attachments/source
-    // still live only on the first queued event. Cold replay from an empty projection must keep this id's
-    // whole queued lifetime since its last admission, letting the reducer merge fields in place.
+    // editQueueItem 在旧事件里可能只重发新 text，完整 intent/附件/来源
+    // 仍只在首次 queued 事件。从空投影 cold replay 时必须保留该 id
+    // 自最近一次 admission 起的全部 queued 生命周期，让 reducer 原地合并字段。
     for (const queued of queuedLifecycle) keep.add(queued);
     const latestQueued = queuedLifecycle.at(-1) ?? -1;
     if (dispatch !== undefined && dispatch > latestQueued) keep.add(dispatch);
+    const editLock = latestEditLockById.get(id);
+    if (editLock !== undefined) keep.add(editLock);
     if (deliveryChange !== undefined && deliveryChange > latestQueued) keep.add(deliveryChange);
   }
   if (latestReorder !== null && pendingIds.size > 0) keep.add(latestReorder);
@@ -525,9 +466,9 @@ function eventMessageIds(event: SessionEvent): string[] {
 }
 
 /**
- * The transcript message -> hydration turn map builds on durable entity ids only.
- * An assistant without text parts may not directly yield assistantMessageId, so durable
- * parentID / anchor.turnId propagate instead; never guess turn membership by text or time proximity.
+ * 只靠持久实体 ID 建立 transcript message → hydration turn 映射。
+ * assistant 没有 text part 时可能不直接产 assistantMessageId，因此再用持久的
+ * parentID / anchor.turnId 传播；禁止用文本或时间邻近猜测轮归属。
  */
 function durableTurnByMessageId(
   messages: readonly MessageWithParts[],
@@ -570,10 +511,10 @@ function durableTurnByMessageId(
 }
 
 /**
- * Hook lifecycles carry only the runtime turnId, no persistent messageId, while the cold transcript
- * regenerates hydrate-turn-*. Build the unambiguous identity map from durable message anchors only;
- * never guess by text or time proximity. If one runtime anchor maps to several hydration turns, prefer
- * keeping the event for an explicit restore boundary over hanging the Hook on the wrong turn.
+ * Hook lifecycle 只携带 runtime turnId，没有持久 messageId；cold transcript 则会
+ * 重新生成 hydrate-turn-*。这里只使用持久 message anchor 建立无歧义身份映射，
+ * 禁止按文本或时间邻近猜测。若同一 runtime anchor 指向多个 hydration turn，宁可
+ * 保留原事件等待显式恢复边界，也不能把 Hook 错挂到另一轮。
  */
 function durableTurnByRuntimeAnchor(
   messages: readonly MessageWithParts[],
@@ -599,9 +540,9 @@ function durableTurnByRuntimeAnchor(
 }
 
 /**
- * One queue drain can split several product turns inside a single runtime turn; the Hook still carries only
- * the runtime turnId, so follow the durable message boundary in event order. Once the first lifecycle
- * resolves, freeze the invocation attribution -- no re-hanging after a background terminal crosses the boundary.
+ * queue drain 可在同一 runtime turn 内切出多个 product turn；Hook 仍只携带
+ * runtime turnId，因此必须按事件顺序跟随持久 message boundary。首次 lifecycle
+ * 一旦解析成功就冻结 invocation 归属，避免后台 terminal 跨 boundary 后改挂。
  */
 function durableHookTurnByInvocationId(
   events: readonly SessionEvent[],
@@ -723,8 +664,8 @@ function resequence(events: readonly SessionEvent[]): SessionEvent[] {
 }
 
 /**
- * The three-source cold merge: message/part is the completed-body authority; session_entry supplements legacy goals only;
- * memory events supplement unfinished turns and current state lacking a transcript form.
+ * 冷恢复三源合并：message/part 是已完成正文权威；session_entry 只补 legacy goal；
+ * 内存事件只补未完成 turn 与没有 transcript 形态的当前状态。
  */
 export function mergeColdConversationEvents(input: MergeInput): ColdEventMergeResult {
   const diagnostics = new Map<ColdEventMergeDiagnostic["code"], ColdEventMergeDiagnostic>();
@@ -732,9 +673,9 @@ export function mergeColdConversationEvents(input: MergeInput): ColdEventMergeRe
   const authorityTurns = memoryAuthorityTurnIds(input.memoryEvents, input.messages);
   const authorityTurnIds = authorityTurns.turnIds;
   for (const event of authorityTurns.ambiguousLegacyStarts) {
-    // A legacy TurnStarted with no messageId and no same-turn anchor in the transcript:
-    // never guess entity identity from input text/time. Equal text can be two real submissions;
-    // keep the memory turn with an explicit diagnostic rather than deleting unpersisted in-flight as a duplicate.
+    // 旧 TurnStarted 既没有 messageId，transcript 也没有同 turn anchor 时，
+    // 禁止用 input 文本/时间猜测实体同一性。相同文本可以是两次真实提交；
+    // 宁可保留该内存 turn 并显式诊断，也不能把未持久 in-flight 误当重复删掉。
     recordDiagnostic(diagnostics, "cold_merge.ambiguous_legacy_turn_preserved", event);
   }
   const durableMessages = input.messages.filter(
@@ -790,9 +731,9 @@ export function mergeColdConversationEvents(input: MergeInput): ColdEventMergeRe
   input.memoryEvents.forEach((event, index) => {
     if (HOOK_LIFECYCLE_EVENT_TYPES.has(event.type)) {
       const invocationId = stringField(event.payload, "hookInvocationId");
-      // The invocation scan corrects the startup/resume SessionStart's provisional runtime turn to the
-      // later real TurnStarted, so it outranks a turnId without product mapping on the
-      // single event. Ordinary prompt/tool invocations keep the same runtime turn.
+      // invocation 扫描会把 startup/resume SessionStart 的临时 runtime turn 修正为
+      // 后续真实 TurnStarted；因此它必须优先于单条事件上尚未建立 product mapping
+      // 的 turnId。普通 prompt/tool invocation 得到的仍是同一个 runtime turn。
       const resolvedTurnId = invocationId
         ? (hookTurnIdByInvocationId.get(invocationId) ??
           (event.turnId ? String(event.turnId) : undefined))
@@ -810,15 +751,15 @@ export function mergeColdConversationEvents(input: MergeInput): ColdEventMergeRe
         const eventName = stringField(event.payload, "hookEventName");
         const target = eventName === "SessionStart" ? prefixEventsByTurnId : boundaryEventsByTurnId;
         const events = target.get(durableTurnId) ?? [];
-        // Memory Hooks keep the runtime turnId while transcript synthesis uses
-        // hydrate-turn-*; comparing them directly turns a completed Hook into an orphan row
-        // and leaves SessionStart pending. After the rewrite to the hydration turn, the existing
-        // ProductProjection TurnStarted mapping converges on the stable message product turn.
+        // memory Hook 保留 runtime turnId，而 transcript synthesis 使用
+        // hydrate-turn-*；直接比较两者会让 completed Hook 变成 orphan row，
+        // SessionStart 也会残留 pending。先改写到 hydration turn 后，既有
+        // ProductProjection TurnStarted 映射会继续收敛到稳定 message product turn。
         events.push({ ...event, turnId: durableTurnId as TurnId });
         target.set(durableTurnId, events);
       } else {
-        // A resume SessionStart with history opened but no next real turn stays projection-pending;
-        // no synthetic turn for it -- a later live TurnStarted completes the placement.
+        // 只打开历史而尚无下一真实 turn 的 resume SessionStart 继续留作 projection
+        // pending，不为它制造 synthetic turn；后续 live TurnStarted 会完成归位。
         supplements.push(event);
       }
       return;
@@ -829,21 +770,21 @@ export function mergeColdConversationEvents(input: MergeInput): ColdEventMergeRe
         recordDiagnostic(diagnostics, "cold_merge.durable_event_suppressed", event);
         return;
       }
-      // When the durable boundary fails to write part/session_entry, the memory event is the only fact left.
-      // The boundary's durable entity anchor outranks the active runtime turn at arrival time;
-      // else a late boundary is misleft at an unfinished turn's tail.
+      // durable boundary 写 part/session_entry 失败时，内存事件是唯一剩余事实。
+      // boundary 的持久实体 anchor 优先于事件到达时所在的 active runtime turn；
+      // 否则迟到 boundary 会被误留在 unfinished turn 末尾。
       const anchorMessageId = boundaryAnchorMessageId(event);
       const durableTurnId = anchorMessageId ? turnByMessageId.get(anchorMessageId) : undefined;
       if (durableTurnId) {
         const events = boundaryEventsByTurnId.get(durableTurnId) ?? [];
-        // durableEvents + supplements must not be concatenated: even with a durable message anchor the boundary
-        // would be dragged to the transcript's end. Rewrite to the hydration product turn and insert at that turn's tail --
-        // identity and physical order aligned in one pass.
+        // durableEvents + supplements 不能直接拼接：即使 boundary
+        // 带持久 message anchor，也会被挪到整个 transcript 末尾。这里同时改写为
+        // hydration product turn 并插入该轮 tail，身份和物理顺序一次对齐。
         events.push({ ...event, turnId: durableTurnId as TurnId });
         boundaryEventsByTurnId.set(durableTurnId, events);
       } else {
-        // Legacy without an explicit/parsable anchor: place after the last known host per the frozen fallback;
-        // the memory_boundary_preserved diagnostic keeps the degradation observable.
+        // legacy 无显式/可解析 anchor：按冻结 fallback 放最后一个已知宿主之后；
+        // memory_boundary_preserved diagnostic 让这次降级保持可观测。
         supplements.push(event);
       }
       recordDiagnostic(diagnostics, "cold_merge.memory_boundary_preserved", event);
@@ -862,6 +803,7 @@ export function mergeColdConversationEvents(input: MergeInput): ColdEventMergeRe
       event.type === SessionEventType.TurnSteerQueued ||
       event.type === SessionEventType.TurnSteerDeliveryChanged ||
       event.type === SessionEventType.TurnSteerDispatchChanged ||
+      event.type === SessionEventType.TurnSteerEditLockChanged ||
       event.type === SessionEventType.TurnSteerDrained ||
       event.type === SessionEventType.TurnSteerDiscarded ||
       event.type === SessionEventType.SessionInputPromoted ||
@@ -873,13 +815,13 @@ export function mergeColdConversationEvents(input: MergeInput): ColdEventMergeRe
       return;
     }
     if (event.type === SessionEventType.TargetChanged && hasPersistedTargetAuthority) {
-      // session_target is durable authority, yet the legacy merge appended in-memory TargetChanged as
-      // an ephemeral tail, letting cold-restore terminal state be overridden by the old goal; an explicit null must override too.
+      // session_target 已是持久权威，旧 merge 却把内存 TargetChanged 当
+      // ephemeral 尾事件追加，冷恢复终态会被旧 goal 覆盖；显式 null 也必须压掉旧事件。
       recordDiagnostic(diagnostics, "cold_merge.durable_event_suppressed", event);
       return;
     }
     if (LIVE_ONLY_EVENT_TYPES.has(event.type)) {
-      // Plugin-UI resource notices matter only to the sandbox instance alive at that moment; cold restore always drops them.
+      // 插件 UI 资源通知只对当时活着的沙箱实例有意义，冷恢复一律丢弃。
       recordDiagnostic(diagnostics, "cold_merge.non_product_event_suppressed", event);
       return;
     }
@@ -888,8 +830,8 @@ export function mergeColdConversationEvents(input: MergeInput): ColdEventMergeRe
       return;
     }
     if (resumedSubagentIndexes.has(index)) {
-      // The SendMessage tool transcript does not synthesize the child lifecycle it restored; deduping it like ordinary
-      // transcript-derived Subagent* loses the running row and Stop control on replayable reconnect.
+      // SendMessage tool transcript 不会合成它恢复的 child lifecycle；若按普通
+      // transcript-derived Subagent* 去重，replayable 重连会丢失正在运行的 row 和 Stop 控制。
       supplements.push(event);
       return;
     }
@@ -897,8 +839,8 @@ export function mergeColdConversationEvents(input: MergeInput): ColdEventMergeRe
       recordDiagnostic(diagnostics, "cold_merge.durable_event_suppressed", event);
       return;
     }
-    // ProductProjection may ignore such events today, but the reader must not silently drop unknown legacy facts;
-    // keep the event and aggregate diagnostics, so the next normalizer vocabulary extension has input to trace.
+    // ProductProjection 当前可能忽略这类事件，但读取层不能把未知老事实静默删掉；
+    // 保留原事件并聚合诊断，后续 normalizer 扩词表时仍有输入可追溯。
     supplements.push(event);
     recordDiagnostic(diagnostics, "cold_merge.unclassified_event_preserved", event);
   });

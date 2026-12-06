@@ -13,8 +13,9 @@ import type {
   CommandResult,
 } from "@zcode/shared/zcode-protocol-v4";
 import type { SteerTurnOptions, SubmitPromptOptions } from "../../../app/types.js";
-import { runWithSessionResidencyFinalization } from "../../../zcode-protocol/session-residency.js";
+import { runWithSessionResidencyFinalization } from "../../../session-execution/index.js";
 import { inputIntentMetadata } from "../input-intent.js";
+import { MODEL_UNAVAILABLE_REASON_CODE, resolveModelUnavailableMessage } from "../prompt-turn.js";
 import { requireRecord } from "../record-access.js";
 import type { V4CommandCoreHost, V4SessionRecordView } from "../types.js";
 import {
@@ -32,7 +33,8 @@ export class V4GoalCompactRejectedError extends Error {
       | "compactOperationLock"
       | "restoreWarning"
       | "guard.planGoalMutuallyExclusive"
-      | "emptyObjective",
+      | "emptyObjective"
+      | typeof MODEL_UNAVAILABLE_REASON_CODE,
     message: string,
   ) {
     super(message);
@@ -46,7 +48,8 @@ export class V4GoalCompactRejectedError extends Error {
 const manualCompactControllers = new WeakSet<AbortController>();
 
 /**
- * compact: manual context compaction (the v4 payload is the empty object; no instructions variant).
+ * compact: manual context compaction; the model selection is pinned at the command-admission
+ * boundary, no instructions variant (the v4 payload is the empty object).
  *
  * Barrier semantics:
  * 1. running / goal verifier / goal continuation / tool work -> typed compact intent into the FIFO.
@@ -80,12 +83,19 @@ async function compact(
     throw new V4GoalCompactRejectedError("restoreWarning", record.restoreWarning.message);
   }
 
+  // 旧 compact 没有携带选择，导致菜单 B 被忽略；旧客户端也在此固定会话选择，
+  // 不能等模型就绪或排队结束后再读可变 Session。只取模型，不消费草稿模式/Plan。
+  const payload = envelope.payload as CommandPayloadMap["compact"];
+  const modelSelection = structuredClone(
+    resolveSubmittedExecutionState(record, payload).modelSelection,
+  );
   const routingMode = host.getInputRoutingMode?.(record.app.sessionId) ?? null;
   const busy = Boolean(record.activeAbortController) || Boolean(activeTurn);
   if (busy || routingMode === "enqueue" || routingMode === "guide" || routingMode === "choice") {
     const intent = inputIntentMetadata(envelope, {
       requestedDelivery: "queue",
       text: "/compact",
+      modelSelection,
     });
     const queueOptions = {
       commandKind: "compact" as const,
@@ -113,7 +123,14 @@ async function compact(
     return undefined;
   }
 
-  await startManualCompact(host, record, envelope.commandId);
+  await startManualCompact(host, record, {
+    inputId: envelope.commandId,
+    intent: inputIntentMetadata(envelope, {
+      requestedDelivery: "startNow",
+      text: "/compact",
+      modelSelection,
+    }),
+  });
   return undefined;
 }
 
@@ -121,15 +138,20 @@ async function compact(
 export async function startManualCompact(
   host: V4CommandCoreHost,
   record: V4SessionRecordView,
-  inputId: string,
-  foregroundPromotionLeaseId?: string,
+  params: {
+    inputId: string;
+    intent: NonNullable<SubmitPromptOptions["intent"]>;
+    foregroundPromotionLeaseId?: string;
+  },
 ): Promise<void> {
   if (record.restoreWarning) {
     throw new V4GoalCompactRejectedError("restoreWarning", record.restoreWarning.message);
   }
-  // After cold restore the user may trigger /compact directly (no sendText first); compact's background model request
-  // needs the model-ready check too -- via the hook (see types.ts).
-  await host.ensureModelReady?.(record);
+  // After cold restore the user may trigger /compact directly (no sendText first), and a queued
+  // compact promotion no longer passes sendText's preflight either; share sendText's model
+  // admission and reject before admission when the model is missing from the Registry, so a
+  // compact never dies on Core's internal registry error text.
+  rejectUnavailableModel(record, params.intent.modelSelection);
   const abortController = new AbortController();
   // The real model request runs in the background, but Stop still
   // interrupts via record.activeAbortController. Without registering the controller, the compaction request runs to natural completion.
@@ -137,9 +159,8 @@ export async function startManualCompact(
   manualCompactControllers.add(abortController);
   void runWithSessionResidencyFinalization(record, () =>
     runCompactTurnInBackground(host, record, {
+      ...params,
       abortController,
-      foregroundPromotionLeaseId,
-      inputId,
     }),
   ).catch(() => {
     // Background compact errors degrade through the event stream (CompactStarted / terminal markers); this backstop prevents unhandled rejections.
@@ -153,6 +174,7 @@ async function runCompactTurnInBackground(
     abortController: AbortController;
     foregroundPromotionLeaseId?: string;
     inputId: string;
+    intent: NonNullable<SubmitPromptOptions["intent"]>;
   },
 ): Promise<void> {
   const startedAt = Date.now();
@@ -167,6 +189,7 @@ async function runCompactTurnInBackground(
     await record.app.submitPrompt("/compact", {
       abortSignal: params.abortController.signal,
       inputId: params.inputId,
+      intent: params.intent,
     });
   } catch (error) {
     lifecycleStatus = params.abortController.signal.aborted ? "cancelled" : "failed";
@@ -316,6 +339,12 @@ export async function applyGoalCommand(
     intent?: SteerTurnOptions["intent"];
   },
 ): Promise<void> {
+  // A goal write immediately continues in the background; model admission must precede the
+  // held-queue verdict and setTarget so the goal never changes just to be rejected after.
+  rejectUnavailableModel(
+    record,
+    params.intent?.modelSelection ?? record.app.runtime?.getSessionModelSelection?.(),
+  );
   // The held-choice verdict (as in sendText; sendGoalCommand).
   await applyHeldQueueDisposition(
     host,
@@ -411,6 +440,8 @@ async function resumeGoal(
       "Plan and Goal cannot be active at the same time.",
     );
   }
+  // 恢复目标后会用会话常驻模型续跑；同样先于状态写入做模型准入。
+  rejectUnavailableModel(record, record.app.runtime?.getSessionModelSelection?.());
   const target = await record.app.updateTargetStatus("active");
   if (!target) {
     host.logger?.info?.("v4 resumeGoal without target, noop", {
@@ -426,10 +457,20 @@ async function resumeGoal(
   return undefined;
 }
 
+/** goal/compact 组内统一的模型准入拒绝；判定本体在 prompt-turn 的模型准入，与 sendText 完全一致。 */
+function rejectUnavailableModel(
+  record: V4SessionRecordView,
+  selection: Parameters<typeof resolveModelUnavailableMessage>[1],
+): void {
+  const message = resolveModelUnavailableMessage(record, selection);
+  if (message) throw new V4GoalCompactRejectedError(MODEL_UNAVAILABLE_REASON_CODE, message);
+}
+
 /**
  * The post-goal-change continuation (legacy continueGoalAfterChange; shared by set/resume):
  * no continuation in plan mode or with an active turn (persist the goal; the user drives later);
- * otherwise model-ready check -> lock -> background continueActiveTarget.
+ * otherwise lock -> background continueActiveTarget. Model admission already happened before
+ * the goal was written.
  */
 async function continueGoalAfterChange(
   host: V4CommandCoreHost,
@@ -445,7 +486,6 @@ async function continueGoalAfterChange(
   // continueActiveTarget is a required App capability; continuation depends only on the mode and any active turn.
   const canContinue = !isPlanMode && !record.activeAbortController;
   if (canContinue) {
-    await host.ensureModelReady?.(record);
     const abortController = new AbortController();
     record.activeAbortController = abortController;
     void runWithSessionResidencyFinalization(record, () =>

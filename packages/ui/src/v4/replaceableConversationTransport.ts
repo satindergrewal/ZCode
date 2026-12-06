@@ -1,3 +1,4 @@
+import type { SessionLifecycleSnapshot } from "@zcode/shared";
 import { logger } from "@/logger.js";
 import type { ConversationTransport } from "@/v4/transport.js";
 
@@ -16,7 +17,7 @@ async function unsubscribeIgnoringFailure(
     await transport.unsubscribe(subscriptionId);
   } catch (error) {
     logger.warn(
-      `[v4-conversation] unsubscribe ${subscriptionId} failed (ignored): ${
+      `[v4-conversation] unsubscribe ${subscriptionId} 失败（忽略）: ${
         error instanceof Error ? error.message : String(error)
       }`,
     );
@@ -24,26 +25,63 @@ async function unsubscribeIgnoringFailure(
 }
 
 /**
- * Keeps the renderer-side transport identity stable across remote service proxy generations.
+ * 远程 service proxy 换代期间保持 renderer 侧 transport 身份稳定。
  *
- * Existing panes of the same workspace keep holding this object; after replace, commands and subscriptions forward
- * to the newest proxy, and old-proxy listeners release synchronously first, so old/new stores never race for one topic.
+ * 同一 workspace 的存量 pane 会继续持有本对象；replace 后命令与订阅统一转发到
+ * 最新 proxy，旧 proxy 的监听先同步解除，避免新旧 Store 竞争同一 topic ownership。
  */
 export class ReplaceableConversationTransport implements ConversationTransport {
   private readonly frameListeners = new Set<FrameListener>();
   private readonly assemblyFaultListeners = new Set<AssemblyFaultListener>();
   private readonly runtimeRestartListeners = new Set<RuntimeRestartListener>();
   private readonly runtimeLifecycleListeners = new Set<RuntimeLifecycleListener>();
-  private readonly transportBySubscriptionId = new Map<string, ConversationTransport>();
+  private readonly transportBySubscriptionId = new Map<
+    string,
+    { owner: ConversationTransport; topic: string }
+  >();
+  private readonly sessionLifecycleListeners = new Set<
+    (snapshot: SessionLifecycleSnapshot) => void
+  >();
+  private offSessionLifecycle: (() => void) | null = null;
+  getSessionLifecycle(sessionId: string): Promise<SessionLifecycleSnapshot | null> {
+    if (!this.current.getSessionLifecycle) return Promise.resolve(null);
+    return this.current.getSessionLifecycle(sessionId);
+  }
+  onSessionLifecycle(listener: (snapshot: SessionLifecycleSnapshot) => void): () => void {
+    this.sessionLifecycleListeners.add(listener);
+    this.bindSessionLifecycleListener();
+    return () => {
+      this.sessionLifecycleListeners.delete(listener);
+      if (this.sessionLifecycleListeners.size === 0) {
+        this.offSessionLifecycle?.();
+        this.offSessionLifecycle = null;
+      }
+    };
+  }
+  private bindSessionLifecycleListener(): void {
+    if (this.offSessionLifecycle || this.sessionLifecycleListeners.size === 0) return;
+    this.offSessionLifecycle =
+      this.current.onSessionLifecycle?.((snapshot) => {
+        if (snapshot.state === "stopping") {
+          // 单任务重启已经废弃旧 publisher；Store 会丢弃旧订阅，代理也必须释放对应引用。
+          for (const [subscriptionId, subscription] of this.transportBySubscriptionId) {
+            if (subscription.topic === `conversation/${snapshot.sessionId}`) {
+              this.transportBySubscriptionId.delete(subscriptionId);
+            }
+          }
+        }
+        for (const listener of this.sessionLifecycleListeners) listener(snapshot);
+      }) ?? null;
+  }
   private offFrame: (() => void) | null = null;
   private offAssemblyFault: (() => void) | null = null;
   private offRuntimeRestart: (() => void) | null = null;
   private offRuntimeLifecycle: (() => void) | null = null;
 
   /**
-   * Without carrier runtime lifecycle, this method is erased at construction and consumers fall back to onRuntimeRestart.
-   * Capability follows the construction-time current: later transports of the same workspace all come from
-   * createAgentConversationTransport, so support tracks agentService and never flips on generation.
+   * 承载方不支持 runtime lifecycle 时本方法在构造期被抹掉，消费方据此回落 onRuntimeRestart。
+   * 能力按构造时的 current 判定：同一 workspace 的后续 transport 均由
+   * createAgentConversationTransport 产出，支持性只取决于 agentService，换代不会翻转。
    */
   onRuntimeLifecycle?: (listener: RuntimeLifecycleListener) => () => void = (listener) => {
     this.runtimeLifecycleListeners.add(listener);
@@ -68,9 +106,9 @@ export class ReplaceableConversationTransport implements ConversationTransport {
 
     const previous = this.current;
     this.detachCurrentListeners();
-    // Active subscriptions on the old proxy must release, but a disconnected RPC may pend
-    // forever; cleanup stays best-effort and never blocks the new-proxy takeover.
-    for (const [subscriptionId, owner] of this.transportBySubscriptionId) {
+    // 旧 proxy 上的 active subscription 必须先释放，但断线 RPC 可能永久
+    // pending；cleanup 只做 best-effort，不能阻塞新 proxy 的重订阅接管。
+    for (const [subscriptionId, { owner }] of this.transportBySubscriptionId) {
       if (owner !== previous) continue;
       this.transportBySubscriptionId.delete(subscriptionId);
       void unsubscribeIgnoringFailure(previous, subscriptionId);
@@ -78,8 +116,8 @@ export class ReplaceableConversationTransport implements ConversationTransport {
 
     this.current = transport;
     this.bindCurrentListeners();
-    // A proxy generation change only invalidates connection ownership; CLI runtime/logEpoch may continue.
-    // Carry the reason so the store fresh-subscribes at its watermark; the server decides resume/snapshot.
+    // proxy 换代只会让 connection ownership 失效，CLI runtime/logEpoch 仍可能连续；
+    // 显式携带原因，让 Store 用当前水位 fresh subscribe，由服务端裁决 resume/snapshot。
     for (const listener of this.runtimeRestartListeners) listener("transportReplaced");
   }
 
@@ -89,36 +127,39 @@ export class ReplaceableConversationTransport implements ConversationTransport {
     const owner = this.current;
     const result = await owner.subscribe(params);
     if (owner !== this.current) {
-      // A late ACK issued before the generation change must not re-write the stable transport ownership map.
+      // 换代前发起的迟到 ACK 不能重新写入稳定 transport 的 ownership 映射。
       void unsubscribeIgnoringFailure(owner, result.ack.subscriptionId);
       throw new Error("fault.subscription.transportReplaced");
     }
-    this.transportBySubscriptionId.set(result.ack.subscriptionId, owner);
+    this.transportBySubscriptionId.set(result.ack.subscriptionId, { owner, topic: params.topic });
     return result;
   }
 
   activate(subscriptionId: string): void {
-    (this.transportBySubscriptionId.get(subscriptionId) ?? this.current).activate(subscriptionId);
+    (this.transportBySubscriptionId.get(subscriptionId)?.owner ?? this.current).activate(
+      subscriptionId,
+    );
   }
 
   resync(
     params: Parameters<ConversationTransport["resync"]>[0],
   ): ReturnType<ConversationTransport["resync"]> {
-    return (this.transportBySubscriptionId.get(params.subscriptionId) ?? this.current).resync(
-      params,
-    );
+    return (
+      this.transportBySubscriptionId.get(params.subscriptionId)?.owner ?? this.current
+    ).resync(params);
   }
 
   unsubscribe(subscriptionId: string): ReturnType<ConversationTransport["unsubscribe"]> {
-    const owner = this.transportBySubscriptionId.get(subscriptionId) ?? this.current;
+    const owner = this.transportBySubscriptionId.get(subscriptionId)?.owner ?? this.current;
     this.transportBySubscriptionId.delete(subscriptionId);
     return owner.unsubscribe(subscriptionId);
   }
 
   sendCommand(
-    envelope: Parameters<ConversationTransport["sendCommand"]>[0],
+    ...params: Parameters<ConversationTransport["sendCommand"]>
   ): ReturnType<ConversationTransport["sendCommand"]> {
-    return this.current.sendCommand(envelope);
+    // Bug 原因：旧代理只转发 envelope，丢失 projectId，远端任务因而被预留成空归属。
+    return this.current.sendCommand(...params);
   }
 
   queryCommands(
@@ -139,25 +180,25 @@ export class ReplaceableConversationTransport implements ConversationTransport {
     return this.current.plans(params);
   }
 
-  // workflowRunEvents joined ConversationTransport later (the run event-log RPC) and landed
-  // only on concrete transports, missing this stable identity; panes hold exactly this object, so on service
-  // proxies `transport.workflowRunEvents` was undefined - the run-details event log silently detached, throwing on open.
-  // Any new interface member must grow a forward here in sync.
+  // workflowRunEvents 是后来（workflow run 事件日志的 RPC）加进 ConversationTransport
+  // 的成员，加的时候只落到了具体传输实现上，这个稳定身份漏掉了转发。而 pane 持的正是本对象，
+  // 于是走 service proxy 的 pane 上 `transport.workflowRunEvents` 是 undefined——run 详情页
+  // 的事件日志被静默解除，一打开就抛。接口新增成员时这里必须同步长出一条转发。
   workflowRunEvents(
     params: Parameters<ConversationTransport["workflowRunEvents"]>[0],
   ): ReturnType<ConversationTransport["workflowRunEvents"]> {
     return this.current.workflowRunEvents(params);
   }
 
-  // Preventing the same miss: any new interface member must grow a forward here in sync.
+  // 同一类漏接的预防：接口新增成员时，这个稳定身份必须同步长出一条转发。
   workflowRuns(
     params: Parameters<ConversationTransport["workflowRuns"]>[0],
   ): ReturnType<ConversationTransport["workflowRuns"]> {
     return this.current.workflowRuns(params);
   }
 
-  // The three workflow user-artifact read interfaces must forward here; a miss leaves them
-  // undefined on service proxies and side-pane calls throw.
+  // workflow 用户面产物的三条读接口必须在此转发；遗漏时 service proxy 上的方法为
+  // undefined，侧板调用就会抛错。
   workflowRunArtifacts(
     params: Parameters<ConversationTransport["workflowRunArtifacts"]>[0],
   ): ReturnType<ConversationTransport["workflowRunArtifacts"]> {
@@ -176,7 +217,7 @@ export class ReplaceableConversationTransport implements ConversationTransport {
     return this.current.workflowRunArtifactRead(params);
   }
 
-  // The two read surfaces of the dwf script transcript.
+  // dwf 脚本 transcript 的两条读面。
   workflowRunWorkspace(
     params: Parameters<ConversationTransport["workflowRunWorkspace"]>[0],
   ): ReturnType<ConversationTransport["workflowRunWorkspace"]> {
@@ -257,6 +298,7 @@ export class ReplaceableConversationTransport implements ConversationTransport {
   }
 
   private bindCurrentListeners(): void {
+    this.bindSessionLifecycleListener();
     this.bindFrameListener();
     this.bindAssemblyFaultListener();
     this.bindRuntimeRestartListener();
@@ -282,7 +324,7 @@ export class ReplaceableConversationTransport implements ConversationTransport {
     const owner = this.current;
     this.offRuntimeRestart = owner.onRuntimeRestart(() => {
       for (const [subscriptionId, subscriptionOwner] of this.transportBySubscriptionId) {
-        if (subscriptionOwner === owner) {
+        if (subscriptionOwner.owner === owner) {
           this.transportBySubscriptionId.delete(subscriptionId);
         }
       }
@@ -299,6 +341,8 @@ export class ReplaceableConversationTransport implements ConversationTransport {
   }
 
   private detachCurrentListeners(): void {
+    this.offSessionLifecycle?.();
+    this.offSessionLifecycle = null;
     this.offFrame?.();
     this.offFrame = null;
     this.offAssemblyFault?.();

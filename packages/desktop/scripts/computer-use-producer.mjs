@@ -2,21 +2,18 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 
 /**
- * Detect whether the installed `@zcode/zcode-cua` is the closed-source real producer or the OSS
- * placeholder package.
+ * 判定当前安装的 `@zcode/zcode-cua` 是闭源真实 producer 还是开源占位包。
  *
- * Closed-source builds depend on the private-repo producer; the OSS export swaps in the
- * `packages/zcode-cua` placeholder, which declares `zcodeCuaPlaceholder: true` in package.json and
- * fails every capability closed. Every dev/build/package step serving only real Computer Use
- * (Helper build, native dep staging, Windows helper assets, post-pack verification) gates on this
- * check and skips when no real producer is found, so missing private artifacts never break OSS
- * entrypoints. Spec: docs/desktop/computer-use-producer-detection.md.
+ * 闭源构建使用 workspace 内 `packages/zcode-cua` 的真实 producer；开源导出把该目录整体换成占位包，
+ * 占位包在 package.json 声明 `zcodeCuaPlaceholder: true`，所有能力 fail-closed。
+ * 开发、构建与打包里只服务于真实 Computer Use 的步骤（构建 Helper、暂存插件原生依赖、
+ * Windows Helper 资源、打包后的 Helper 校验）都以本判定为门，检测不到真实 producer 时跳过，
+ * 不能因为缺少私有产物让开源树的入口失败。规范见 docs/desktop/computer-use-producer-detection.md。
  *
- * Build config (electron-builder, tsup) evaluates synchronously; one small sync read here.
+ * 构建配置（electron-builder、tsup）同步求值，这里只做一次小文件同步读取。
  */
 export function readComputerUseProducer({ desktopPackageRoot }) {
-  // Search upward from the desktop package for the nearest install: the closed-source hoisted
-  // layout resolves at the repo root; the OSS placeholder links under the desktop package.
+  // 从桌面包向上查找最近的安装：闭源 hoisted 布局在仓库根，开源占位包链接在桌面包下。
   for (let dir = resolve(desktopPackageRoot); ; dir = dirname(dir)) {
     const manifestPath = resolve(dir, "node_modules", "@zcode", "zcode-cua", "package.json");
     if (existsSync(manifestPath)) {

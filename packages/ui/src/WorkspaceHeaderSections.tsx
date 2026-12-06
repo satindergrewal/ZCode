@@ -1,21 +1,34 @@
+import { useSessionRuntimeRestart } from "@/app-shell/useWorkspaceSessionReload.js";
+import { useOptionalProjectSelectionDirectory } from "@/project-sidebar/index.js";
+import { resolveWorkspaceRemoteSessionId } from "@/lib/workspaceServiceResolver.js";
+import { RemoteConnectionStateIcon } from "@/remote-connection/RemoteConnectionStateIcon.js";
+import { useRemoteProjectPresentationFacts } from "@/hooks/RemoteProjectPresentationContext.js";
+import { useRemoteWorkspaceSessionStore } from "@/store/remoteWorkspaceSessionStore.js";
+import {
+  formatRemoteDeviceName,
+  resolveRemoteConnectionPresentation,
+} from "@/lib/remoteConnectionPresentation.js";
 import { WorkspaceContextPath } from "@/WorkspaceHeaderSections/WorkspaceContextPath.js";
 import { WorkspaceLastActivity } from "@/WorkspaceHeaderSections/WorkspaceLastActivity.js";
-/* eslint-disable max-lines -- the header title hosts the task menu, path context, and workspace status; single file until the menu chain settles. */
+/* eslint-disable max-lines -- Header 标题区当前同时承载 task 菜单、路径上下文和 workspace 级状态提示，先保持单文件收口，避免菜单链路迁移时再引入回归。 */
+import {
+  parseRemoteWorkspaceIdentity,
+  remoteHostIdFromWorkspaceIdentity,
+  type ZCodeTaskMeta,
+} from "@zcode/shared";
 import {
   TID_WORKSPACE_MORE_BUTTON,
   TID_WORKSPACE_PATH,
   TID_WORKSPACE_TITLE,
-  type RemoteTarget,
-  type ZCodeTaskMeta,
-} from "@zcode/shared";
+} from "@zcode/shared/test-ids";
 import { useMemo, useRef, useState } from "react";
 import { ControlHintTooltip } from "@/ControlHintTooltip.js";
 import { cn } from "@/components/lib/utils.js";
 import { Button } from "@/components/ui/button.js";
-import { Cloud, Ellipsis, Folder, GitBranch, LoaderIcon } from "lucide-react";
-import { useConfirmDialog } from "@/hooks/useConfirmDialog.js";
+import { Ellipsis, Folder, FolderGit2, GitBranch, LoaderCircle } from "lucide-react";
+import { formatWorktreeLabel } from "@/managed-worktrees/index.js";
 import { useGlobalTaskList } from "@/hooks/useGlobalTaskList.js";
-import { useBaseWorkspaceServices, useWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
+import { useWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
 import { useTaskListItemContextActions } from "@/useTaskListItemContextActions.js";
 import { TaskActionMenuContent } from "@/TaskActionMenuContent.js";
 import {
@@ -42,33 +55,21 @@ import type {
 } from "@/WorkspaceHeaderSections/shared.js";
 import { applyTaskQueryCacheMutation } from "@/store/taskQueryCacheStore.js";
 import { useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
-import { useRemotePinnedTaskStore } from "@/store/remotePinnedTaskStore.js";
-import { useRemoteTimelineTaskStore } from "@/store/remoteTimelineTaskStore.js";
 import { TaskRenameDialog } from "@/TaskRenameDialog.js";
 import {
-  RemoteSyncDialogs,
-  RemoteSyncMenuItems,
-  shouldShowRemoteSyncActions,
-} from "@/settings/RemoteSyncActions.js";
-import { invalidateDeferredDraftSessionForSkillChange } from "@/lib/zcodeDraftSkillInvalidation.js";
-import { refreshSharedSkillStoreForWorkspace } from "@/lib/skillStoreRefresh.js";
-import { refreshWorkspacePluginCapabilitiesAfterRemoteSync } from "@/lib/remotePluginSyncRefresh.js";
-import { useMcpStore } from "@/store/mcpStore.js";
+  DataSyncEntryMenuItems,
+  resolveDataSyncEntrySourceServerId,
+  useDataSyncDeviceOnline,
+  useDataSyncEntry,
+} from "@/data-sync/index.js";
+import { useSourceServerDisplayNames } from "@/hooks/useSourceServerDisplayNames.js";
+import { useRemoteDevicePresentationInput } from "@/hooks/useSourceServerStatuses.js";
 
 export type { WorkspaceHeaderState, WorkspaceHeaderTitleSectionProps };
 export {
   WorkspaceHeaderActionSection,
   type WorkspaceHeaderActionSectionProps,
 } from "@/WorkspaceHeaderSections/WorkspaceHeaderActionSection.js";
-
-export function shouldShowRemoteSkillSyncAction(params: {
-  remoteSessionId?: string | null;
-  remoteTarget?: RemoteTarget | null;
-  clientMode?: "desktop-continuous" | "web-remote-replayable";
-  hasLocalSourceService?: boolean;
-}): boolean {
-  return shouldShowRemoteSyncActions(params);
-}
 
 export function WorkspaceHeaderTitleSection({
   variant,
@@ -102,17 +103,20 @@ export function WorkspaceHeaderTitleSection({
   isMacDesktop: _isMacDesktop,
   isMacFullscreen: _isMacFullscreen,
   isWindowsDesktop: _isWindowsDesktop,
-  isWebRemoteControl = false,
+  isWebRemoteControl: _isWebRemoteControl = false,
   selectedEditor: _selectedEditor,
   simplifyForNarrowRemote = false,
   compact = false,
 }: WorkspaceHeaderTitleSectionProps) {
   const { intl } = useZCodeIntl();
   const openFeedbackSubmit = useFeedbackStore((state) => state.openSubmit);
-  const confirmDialog = useConfirmDialog();
   const services = useWorkspaceServices(workspaceAbsPath, remoteSessionId, workspaceIdentity);
-  const baseServices = useBaseWorkspaceServices();
-  const removeTaskState = useZCodeSessionStore((state) => state.removeTaskState);
+  const taskRestart = useSessionRuntimeRestart(
+    workspaceAbsPath,
+    activeSessionId,
+    remoteSessionId,
+    workspaceIdentity,
+  );
   const upsertOptimisticTaskListItem = useZCodeSessionStore(
     (state) => state.upsertOptimisticTaskListItem,
   );
@@ -124,9 +128,6 @@ export function WorkspaceHeaderTitleSection({
   const [workspaceContextOpen, setWorkspaceContextOpen] = useState(false);
   const [renamingTaskId, setRenamingTaskId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
-  const [remoteSkillSyncOpen, setRemoteSkillSyncOpen] = useState(false);
-  const [remoteMcpSyncOpen, setRemoteMcpSyncOpen] = useState(false);
-  const [remotePluginSyncOpen, setRemotePluginSyncOpen] = useState(false);
   const renameInputRef = useRef<HTMLInputElement | null>(null);
   const headerWorkspaceTabs = useMemo(
     () => [
@@ -143,9 +144,9 @@ export function WorkspaceHeaderTitleSection({
   );
   const headerPinnedTaskList = useGlobalTaskList({
     kind: "pinned",
-    // The header always renders; pin copy used to fetch a pinned list at startup.
-    // Only the more-menu needs it: defer it, trimming first-paint listTaskList
-    // and reusing useGlobalTaskList's shared subscription.
+    // Header 常驻渲染，以前为了菜单里的 pin/unpin 文案会在启动时额外拉一份
+    // pinned task 列表。只有打开更多菜单时才需要这个成员状态，延迟查询可以减少首屏
+    // listTaskList 数量，并通过 useGlobalTaskList 的共享订阅复用 workspace 事件源。
     workspaceTabs: taskMenuOpen && activeTaskId ? headerWorkspaceTabs : [],
     sortBy: "updated",
     searchQuery: "",
@@ -158,9 +159,9 @@ export function WorkspaceHeaderTitleSection({
     activeTaskId && pinnedTasks.some((task) => task.taskId === activeTaskId),
   );
   const resolvedTaskActionTaskId = activeTaskMeta?.taskId ?? activeTaskId;
-  // A new task has no stable taskId before its first DB write.
-  // The menu looked clickable while the empty-id guard no-oped,
-  // reading as dead; disable task-bound actions, keep workspace entries.
+  // 新建任务在第一次写入数据库前没有稳定 taskId。
+  // 之前 Header 更多菜单虽然点击后会被回调里的空 id guard 拦住，但 UI 仍显示为可点，
+  // 用户会感知成“菜单无响应”；这里只禁用依赖已落库 task 的动作，保留 workspace 级入口。
   const disableTaskTargetActions = !resolvedTaskActionTaskId;
   const taskMenuMembershipLoading =
     taskMenuOpen && Boolean(resolvedTaskActionTaskId) && headerPinnedTaskList.loading;
@@ -182,20 +183,55 @@ export function WorkspaceHeaderTitleSection({
     remoteSessionId,
     workspaceIdentity,
     taskId: activeTaskId ?? "",
-    // Log queries share the header's active provider.
+    // 任务日志查询与 Header 当前展示态使用同一个 provider。
     provider: menuTaskProvider,
     intl,
   });
   const remoteWorkspaceHostLabel = remoteTarget
     ? formatRemoteWorkspaceHeaderHostLabel(remoteTarget)
     : null;
-  const workspaceDisplayLabel = formatRemoteWorkspaceDisplayLabel(projectName, remoteTarget);
-  const showRemoteWorkspaceHostLabel = Boolean(
-    remoteWorkspaceHostLabel && workspaceDisplayLabel === projectName,
+  const sourceServerDisplayNames = useSourceServerDisplayNames();
+  const sourceServerId = parseRemoteWorkspaceIdentity(workspaceIdentity ?? "")?.sourceServerId;
+  const sourceServerDisplayName = sourceServerId
+    ? sourceServerDisplayNames.get(sourceServerId)?.trim()
+    : undefined;
+  const deviceInput = useRemoteDevicePresentationInput(sourceServerId);
+  // 远控 tab 只携带身份，bridge 已在身份索引登记；直接读 tab sessionId 会误报断线。
+  const attached = useRemoteWorkspaceSessionStore((state) => {
+    const sessionId = resolveWorkspaceRemoteSessionId(
+      { workspacePath: workspaceAbsPath, workspaceIdentity, remoteSessionId, remoteTarget },
+      state,
+    );
+    return Boolean(sessionId && state.sessionsById[sessionId]?.services);
+  });
+  // 远控没有 Source 管理服务，设备名称复用窗口目录；精确 Host 身份避免同路径串设备。
+  const projectDirectory = useOptionalProjectSelectionDirectory();
+  const hostId = remoteHostIdFromWorkspaceIdentity(workspaceIdentity ?? "");
+  const directoryTarget = projectDirectory?.directory.hosts.find(
+    (host) => host.id === hostId,
+  )?.target;
+  const projectFacts = useRemoteProjectPresentationFacts(
+    workspaceIdentity?.trim() || workspaceAbsPath,
   );
-  const workspaceContextLabel = showRemoteWorkspaceHostLabel
-    ? `${workspaceDisplayLabel} @ ${remoteWorkspaceHostLabel}`
-    : workspaceDisplayLabel;
+  const presentation = resolveRemoteConnectionPresentation({
+    ...deviceInput,
+    attached,
+    ...projectFacts,
+  });
+  const remoteStatusLabel = presentation.recovery
+    ? intl.formatMessage({ id: presentation.recovery.messageId }, presentation.recovery.values)
+    : intl.formatMessage({ id: presentation.shortMessageId });
+  const workspaceDisplayLabel = formatRemoteWorkspaceDisplayLabel(projectName, remoteTarget);
+  const remoteDeviceName =
+    formatRemoteDeviceName(remoteTarget ?? directoryTarget ?? undefined, sourceServerDisplayName) ??
+    intl.formatMessage({ id: "workspaceSidebar.remoteProject" });
+  // worktree 任务的头部标识只读当前任务的 worktree 根目录（docs/git/worktree.md §3.7）。
+  const managedWorktreeLabel =
+    activeTaskMeta?.taskId === activeTaskId
+      ? formatWorktreeLabel(intl, activeTaskMeta?.worktreeRoot)
+      : null;
+  const managedWorktree = managedWorktreeLabel !== null;
+  const workspaceContextLabel = managedWorktreeLabel ?? workspaceDisplayLabel;
   const workspaceBranchLabel = gitSummary.isRepository
     ? resolveGitBranchTriggerLabel({
         headRefType: gitSummary.headRefType,
@@ -207,22 +243,21 @@ export function WorkspaceHeaderTitleSection({
   const isRemoteWorkspace = Boolean(
     remoteWorkspaceHostLabel || workspaceIdentity?.trim() || remoteSessionId,
   );
-  const showRemoteSkillSyncAction = shouldShowRemoteSkillSyncAction({
-    remoteSessionId,
+  // 同步入口打开数据同步弹窗：设备取自 tab 的 workspace identity，MCP 按当前项目做 workspace 映射。
+  const dataSync = useDataSyncEntry();
+  const dataSyncSourceServerId = resolveDataSyncEntrySourceServerId({
+    workspacePath: workspaceAbsPath,
+    workspaceIdentity,
     remoteTarget,
-    clientMode: isWebRemoteControl ? "web-remote-replayable" : "desktop-continuous",
-    hasLocalSourceService: Boolean(
-      baseServices.skillSyncService &&
-      baseServices.mcpSyncService &&
-      baseServices.pluginSyncService,
-    ),
   });
+  const dataSyncDeviceOnline = useDataSyncDeviceOnline(dataSyncSourceServerId);
+  const showDataSyncEntry = dataSync.available && Boolean(dataSyncSourceServerId);
   const workspaceActionLoading = reloadSessionPending;
   const workspaceActionLoadingTitle = intl.formatMessage({
     id: "appHeader.workspaceSessionActionLoading",
   });
-  // Drafts have no task scope; workspace/branch would fight the headline.
-  // Drafts hide them; tasks tuck them into icon tooltips before the name.
+  // 新任务草稿还没有稳定 task 作用域，header 再展示 workspace/分支会和空态主文案重复抢焦点。
+  // 草稿态继续隐藏上下文入口；已有 task 将工作区与分支收进名称前的图标提示。
   const isDraftNewTask = variant ? variant === "draft" : activeTaskId === null;
 
   const handleOpenTaskFeedback = async () => {
@@ -231,8 +266,8 @@ export function WorkspaceHeaderTitleSection({
       intl.formatMessage({
         id: activeTaskMeta?.forkedFromTaskId ? "taskList.forkedUntitled" : "taskList.untitled",
       });
-    // No feedback entry: users copied logs and filed by hand.
-    // Prefill title/path/log clues; screenshots and diagnostics stay opt-in.
+    // Header 更多菜单缺少当前任务的反馈入口，用户只能复制日志再手动新建反馈。
+    // 这里打开反馈表单时预填任务标题、路径和日志线索，截图和诊断日志由用户主动选择。
     openFeedbackSubmit({
       title: intl
         .formatMessage(
@@ -309,13 +344,6 @@ export function WorkspaceHeaderTitleSection({
         ...(workspaceIdentity ? { workspaceIdentity } : {}),
       });
       upsertOptimisticTaskListItem(workspaceAbsPath, renamedTask, workspaceIdentity);
-      if (workspaceIdentity) {
-        if (isPinned) {
-          useRemotePinnedTaskStore.getState().upsertTask(renamedTask);
-        } else {
-          useRemoteTimelineTaskStore.getState().upsertTask(renamedTask);
-        }
-      }
       applyTaskQueryCacheMutation({
         previousTask: buildHeaderTaskSnapshot(renamedTask, {
           title: currentTitle,
@@ -330,64 +358,11 @@ export function WorkspaceHeaderTitleSection({
     }
   };
 
-  const handleArchiveTask = async () => {
-    if (!resolvedTaskActionTaskId) {
-      return;
-    }
-
-    // One-click archive disagreed with the sidebar's confirm habit;
-    // exploring users archived by accident.
-    // Reuse ConfirmDialog, then the normal archive path.
-    const confirmed = await confirmDialog({
-      title: intl.formatMessage({ id: "confirmDialog.taskArchiveTitle" }),
-      description: intl.formatMessage(
-        { id: "confirmDialog.taskArchiveDescription" },
-        {
-          taskTitle:
-            activeTaskMeta?.title?.trim() ||
-            activeTaskTitle?.trim() ||
-            intl.formatMessage({ id: "taskList.untitled" }),
-        },
-      ),
-      confirmLabel: intl.formatMessage({ id: "taskList.archive" }),
-    });
-    if (!confirmed) {
-      return;
-    }
-
-    handleCancelRenameTask();
-    void services.zcodeTaskService
-      .archiveTask({
-        taskId: resolvedTaskActionTaskId,
-        workspacePath: workspaceAbsPath,
-        ...(workspaceIdentity ? { workspaceIdentity } : {}),
-      })
-      .then((meta) => {
-        // zcodeTaskMetaMerge alone leaves stale lists post-archive;
-        // clear runtime+sqlite cache like the sidebar, or lists stick.
-        removeTaskState(workspaceAbsPath, resolvedTaskActionTaskId, workspaceIdentity);
-        if (workspaceIdentity) {
-          useRemotePinnedTaskStore
-            .getState()
-            .removeTask(workspaceAbsPath, resolvedTaskActionTaskId, workspaceIdentity);
-          useRemoteTimelineTaskStore
-            .getState()
-            .removeTask(workspaceAbsPath, resolvedTaskActionTaskId, workspaceIdentity);
-        }
-        applyTaskQueryCacheMutation({
-          previousTask: buildHeaderTaskSnapshot(meta),
-          nextTask: meta,
-          previousState: { pinned: isPinned, archived: false },
-          nextState: { pinned: false, archived: true },
-        });
-      });
-  };
-
   return (
     <div
       className={cn(
-        // Size to content, no flex-1: the header is a drag region;
-        // a full-width no-drag title kills dragging on mac/Windows.
+        // 标题区必须按内容占宽，不能 flex-1 铺满整条 header。
+        // 父级 header 是 drag 区域；如果 no-drag 的标题区铺满剩余空间，mac/Windows 标题栏空白处会无法拖动窗口。
         "flex min-w-0 items-center gap-2 overflow-hidden [app-region:no-drag]",
         simplifyForNarrowRemote && "max-md:gap-1",
       )}
@@ -408,7 +383,7 @@ export function WorkspaceHeaderTitleSection({
           void handleSubmitRenameTask();
         }}
       />
-      {!isDraftNewTask ? (
+      {!isDraftNewTask || isRemoteWorkspace ? (
         <ControlHintTooltip
           open={workspaceContextOpen}
           onOpenChange={setWorkspaceContextOpen}
@@ -422,7 +397,9 @@ export function WorkspaceHeaderTitleSection({
             >
               <span className="flex min-w-0 items-start gap-2">
                 {isRemoteWorkspace ? (
-                  <Cloud className="size-4 shrink-0" />
+                  <RemoteConnectionStateIcon presentation={presentation} project />
+                ) : managedWorktree ? (
+                  <FolderGit2 className="size-4 shrink-0" />
                 ) : (
                   <Folder className="size-4 shrink-0" />
                 )}
@@ -430,9 +407,37 @@ export function WorkspaceHeaderTitleSection({
                   <span className="min-w-0 break-words [overflow-wrap:anywhere]">
                     {workspaceContextLabel}
                   </span>
-                  {workspaceContextOpen ? (
+                  {isRemoteWorkspace ? (
+                    <span className="inline-flex w-fit min-w-0 max-w-full items-center gap-1 rounded-full bg-surface py-px pl-1.5 pr-2 text-ui-sm font-normal text-foreground-subtle">
+                      <span className={cn("size-1.5 shrink-0 rounded-full", presentation.dot)} />
+                      <span className="truncate">{remoteDeviceName}</span>
+                      {presentation.status !== "online" ? (
+                        <span>
+                          {presentation.recovery
+                            ? intl.formatMessage(
+                                { id: presentation.recovery.messageId },
+                                presentation.recovery.values,
+                              )
+                            : intl.formatMessage({ id: presentation.shortMessageId })}
+                        </span>
+                      ) : null}
+                    </span>
+                  ) : null}
+                  {workspaceContextOpen && isRemoteWorkspace ? (
+                    <span
+                      data-workspace-context-path=""
+                      className="break-all font-mono text-ui-sm text-foreground-subtle"
+                    >
+                      {workspaceAbsPath}
+                    </span>
+                  ) : workspaceContextOpen ? (
                     <WorkspaceContextPath
-                      workspacePath={workspaceAbsPath}
+                      // worktree 任务显示自己的 cwd，而不是项目主目录（§3.7）。
+                      workspacePath={
+                        (activeTaskMeta?.taskId === activeTaskId
+                          ? activeTaskMeta?.cwd
+                          : undefined) ?? workspaceAbsPath
+                      }
                       workspaceIdentity={workspaceIdentity}
                       remoteSessionId={remoteSessionId}
                     />
@@ -458,30 +463,48 @@ export function WorkspaceHeaderTitleSection({
           <Button
             type="button"
             variant="ghost"
-            size={compact ? "icon-sm" : "icon-md"}
+            size={isRemoteWorkspace ? "sm" : compact ? "icon-sm" : "icon-md"}
+            className={
+              isRemoteWorkspace
+                ? "min-w-0 max-w-40 gap-1.5 px-1.5 text-foreground-subtle"
+                : undefined
+            }
             data-testid={TID_WORKSPACE_PATH}
+            // 上下文信息改为 tooltip 承载后，这个按钮不再有 DOM title；工作区绝对路径
+            // 是 e2e 判定“header 属于哪个工作区”的唯一锚点（aria-label 只有显示名），
+            // 因此单独用数据属性暴露，避免和 tooltip 争抢原生提示。
+            data-workspace-abs-path={workspaceAbsPath}
+            aria-description={isRemoteWorkspace ? remoteStatusLabel : undefined}
             aria-label={[workspaceContextLabel, workspaceBranchLabel].filter(Boolean).join(" · ")}
             onClick={() => setWorkspaceContextOpen(true)}
           >
             {isRemoteWorkspace ? (
-              <Cloud className="size-4 text-foreground-subtle" />
+              <>
+                <RemoteConnectionStateIcon presentation={presentation} project />
+                <span data-workspace-device-name="" className="min-w-0 truncate text-ui-sm">
+                  {remoteDeviceName}
+                </span>
+              </>
+            ) : managedWorktree ? (
+              <FolderGit2 className="size-4 text-foreground-subtle" />
             ) : (
               <Folder className="size-4 text-foreground-subtle" />
             )}
           </Button>
         </ControlHintTooltip>
       ) : null}
-      <h1
-        data-testid={TID_WORKSPACE_TITLE}
-        className={cn(
-          "flex min-w-12 max-w-100 shrink items-center gap-2 truncate font-semibold text-foreground @max-[560px]/workspace-header:max-w-[30vw] @max-[420px]/workspace-header:max-w-[22vw]",
-          simplifyForNarrowRemote && "max-md:max-w-[42vw]",
-          compact ? "text-[0.92rem]" : "text-ui-base",
-        )}
-        title={activeTaskTitle}
-      >
-        <span className="min-w-0 truncate">{activeTaskTitle}</span>
-        {/* {activeTaskChangeSummary ? (
+      {!isDraftNewTask ? (
+        <h1
+          data-testid={TID_WORKSPACE_TITLE}
+          className={cn(
+            "flex min-w-12 max-w-100 shrink items-center gap-2 truncate font-semibold text-foreground @max-[560px]/workspace-header:max-w-[30vw] @max-[420px]/workspace-header:max-w-[22vw]",
+            simplifyForNarrowRemote && "max-md:max-w-[42vw]",
+            compact ? "text-[0.92rem]" : "text-ui-base",
+          )}
+          title={activeTaskTitle}
+        >
+          <span className="min-w-0 truncate">{activeTaskTitle}</span>
+          {/* {activeTaskChangeSummary ? (
           <>
             {activeTaskChangeSummary.added > 0 ? (
               <span className="text-diff-added">
@@ -495,7 +518,8 @@ export function WorkspaceHeaderTitleSection({
             ) : null}
           </>
         ) : null} */}
-      </h1>
+        </h1>
+      ) : null}
       <div className="flex min-w-0 shrink-0 items-center gap-1">
         {!isDraftNewTask ? (
           <DropdownMenu open={taskMenuOpen} onOpenChange={setTaskMenuOpen}>
@@ -511,15 +535,24 @@ export function WorkspaceHeaderTitleSection({
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="start" className="w-48">
-              {showRemoteSkillSyncAction && remoteTarget ? (
+              {showDataSyncEntry && dataSyncSourceServerId ? (
                 <>
-                  <RemoteSyncMenuItems
-                    canSyncSkills
-                    canSyncMcp
-                    canSyncPlugins
-                    onOpenSkillSync={() => setRemoteSkillSyncOpen(true)}
-                    onOpenMcpSync={() => setRemoteMcpSyncOpen(true)}
-                    onOpenPluginSync={() => setRemotePluginSyncOpen(true)}
+                  <DataSyncEntryMenuItems
+                    disabled={!dataSyncDeviceOnline}
+                    onSelect={(category) =>
+                      dataSync.open({
+                        sourceServerId: dataSyncSourceServerId,
+                        category,
+                        ...(localWorkspacePath
+                          ? {
+                              workspace: {
+                                sourceWorkspacePath: localWorkspacePath,
+                                targetWorkspacePath: workspaceAbsPath,
+                              },
+                            }
+                          : {}),
+                      })
+                    }
                   />
                   <DropdownMenuSeparator />
                 </>
@@ -539,26 +572,20 @@ export function WorkspaceHeaderTitleSection({
                 hideMobileUnsupportedActions={simplifyForNarrowRemote}
                 Item={DropdownMenuItem}
                 Separator={DropdownMenuSeparator}
+                onRestartTask={
+                  activeSessionId && !readOnlyReason
+                    ? () => {
+                        void taskRestart.restart();
+                      }
+                    : undefined
+                }
+                restartPending={taskRestart.pending}
                 onTogglePinTask={() => {
                   if (!resolvedTaskActionTaskId) {
                     return;
                   }
                   const optimisticTask = activeTaskMeta ?? null;
                   if (optimisticTask) {
-                    // Bugfix: pin waited for RPC, so stale queries overwrote the pinned
-                    // section mid-flight. Flip optimistically, roll back on failure.
-                    if (workspaceIdentity && !isPinned) {
-                      useRemotePinnedTaskStore.getState().upsertTask(optimisticTask);
-                      useRemoteTimelineTaskStore
-                        .getState()
-                        .removeTask(workspaceAbsPath, resolvedTaskActionTaskId, workspaceIdentity);
-                    }
-                    if (workspaceIdentity && isPinned) {
-                      useRemotePinnedTaskStore
-                        .getState()
-                        .removeTask(workspaceAbsPath, resolvedTaskActionTaskId, workspaceIdentity);
-                      useRemoteTimelineTaskStore.getState().upsertTask(optimisticTask);
-                    }
                     applyTaskQueryCacheMutation({
                       previousTask: optimisticTask,
                       nextTask: optimisticTask,
@@ -579,26 +606,6 @@ export function WorkspaceHeaderTitleSection({
                         resolvedTaskActionTaskId,
                         workspaceIdentity,
                       );
-                      if (workspaceIdentity && !isPinned) {
-                        useRemotePinnedTaskStore.getState().upsertTask(meta);
-                        useRemoteTimelineTaskStore
-                          .getState()
-                          .removeTask(
-                            workspaceAbsPath,
-                            resolvedTaskActionTaskId,
-                            workspaceIdentity,
-                          );
-                      }
-                      if (workspaceIdentity && isPinned) {
-                        useRemotePinnedTaskStore
-                          .getState()
-                          .removeTask(
-                            workspaceAbsPath,
-                            resolvedTaskActionTaskId,
-                            workspaceIdentity,
-                          );
-                        useRemoteTimelineTaskStore.getState().upsertTask(meta);
-                      }
                       applyTaskQueryCacheMutation({
                         previousTask: buildHeaderTaskSnapshot(meta),
                         nextTask: meta,
@@ -608,26 +615,6 @@ export function WorkspaceHeaderTitleSection({
                     })
                     .catch(() => {
                       if (optimisticTask) {
-                        if (workspaceIdentity && !isPinned) {
-                          useRemotePinnedTaskStore
-                            .getState()
-                            .removeTask(
-                              workspaceAbsPath,
-                              resolvedTaskActionTaskId,
-                              workspaceIdentity,
-                            );
-                          useRemoteTimelineTaskStore.getState().upsertTask(optimisticTask);
-                        }
-                        if (workspaceIdentity && isPinned) {
-                          useRemotePinnedTaskStore.getState().upsertTask(optimisticTask);
-                          useRemoteTimelineTaskStore
-                            .getState()
-                            .removeTask(
-                              workspaceAbsPath,
-                              resolvedTaskActionTaskId,
-                              workspaceIdentity,
-                            );
-                        }
                         applyTaskQueryCacheMutation({
                           previousTask: optimisticTask,
                           nextTask: optimisticTask,
@@ -639,9 +626,6 @@ export function WorkspaceHeaderTitleSection({
                     });
                 }}
                 onStartRenameTask={handleStartRenameTask}
-                onArchiveTask={() => {
-                  void handleArchiveTask();
-                }}
                 onMarkTaskAsUnread={() => {
                   if (!resolvedTaskActionTaskId) {
                     return;
@@ -661,13 +645,6 @@ export function WorkspaceHeaderTitleSection({
                         workspaceIdentity,
                       );
                       upsertOptimisticTaskListItem(workspaceAbsPath, meta, workspaceIdentity);
-                      if (workspaceIdentity) {
-                        if (isPinned) {
-                          useRemotePinnedTaskStore.getState().upsertTask(meta);
-                        } else {
-                          useRemoteTimelineTaskStore.getState().upsertTask(meta);
-                        }
-                      }
                       applyTaskQueryCacheMutation({
                         previousTask: buildHeaderTaskSnapshot(meta),
                         nextTask: meta,
@@ -724,66 +701,7 @@ export function WorkspaceHeaderTitleSection({
             </DropdownMenuContent>
           </DropdownMenu>
         ) : null}
-        <RemoteSyncDialogs
-          canSyncSkills={showRemoteSkillSyncAction}
-          canSyncMcp={showRemoteSkillSyncAction}
-          canSyncPlugins={showRemoteSkillSyncAction}
-          skillOpen={remoteSkillSyncOpen}
-          mcpOpen={remoteMcpSyncOpen}
-          pluginOpen={remotePluginSyncOpen}
-          onSkillOpenChange={setRemoteSkillSyncOpen}
-          onMcpOpenChange={setRemoteMcpSyncOpen}
-          onPluginOpenChange={setRemotePluginSyncOpen}
-          localSkillSyncService={baseServices.skillSyncService}
-          remoteSkillSyncService={services.skillSyncService}
-          localMcpSyncService={baseServices.mcpSyncService}
-          remoteMcpSyncService={services.mcpSyncService}
-          localPluginSyncService={baseServices.pluginSyncService}
-          remotePluginSyncService={services.pluginSyncService}
-          localZCodeAgentService={baseServices.zcodeAgentService}
-          remoteZCodeAgentService={services.zcodeAgentService}
-          remoteTarget={remoteTarget}
-          skillWorkspacePath={workspaceAbsPath}
-          mcpWorkspacePath={workspaceAbsPath}
-          pluginWorkspacePath={workspaceAbsPath}
-          pluginLocalWorkspacePath={localWorkspacePath}
-          mcpLocalWorkspacePath={localWorkspacePath}
-          workspaceIdentity={workspaceIdentity}
-          onSkillsSynced={async () => {
-            await invalidateDeferredDraftSessionForSkillChange({
-              zcodeSessionService: services.zcodeSessionService,
-              workspacePath: workspaceAbsPath,
-              workspaceIdentity,
-              reason: "header-remote-skill-sync",
-            });
-            await refreshSharedSkillStoreForWorkspace({
-              workspacePath: workspaceAbsPath,
-              workspaceIdentity,
-              skillsService: services.skillsService,
-            });
-          }}
-          onMcpSynced={async () => {
-            await useMcpStore
-              .getState()
-              .ensureLoadedForWorkspace(
-                workspaceAbsPath,
-                services.mcpSyncService,
-                workspaceIdentity,
-              );
-          }}
-          onPluginsSynced={async () => {
-            await refreshWorkspacePluginCapabilitiesAfterRemoteSync({
-              commandsService: services.commandsService,
-              mcpSyncService: services.mcpSyncService,
-              reason: "header-remote-plugin-sync",
-              skillsService: services.skillsService,
-              workspaceIdentity,
-              workspacePath: workspaceAbsPath,
-              zcodeAgentService: services.zcodeAgentService,
-              zcodeSessionService: services.zcodeSessionService,
-            });
-          }}
-        />
+        {dataSync.dialog}
         {!isDraftNewTask && workspaceActionLoading ? (
           <ControlHintTooltip
             title={workspaceActionLoadingTitle}
@@ -799,7 +717,7 @@ export function WorkspaceHeaderTitleSection({
                 compact ? "size-6" : "size-7",
               )}
             >
-              <LoaderIcon className={cn("animate-spin", compact ? "size-3.5" : "size-4")} />
+              <LoaderCircle className={cn("animate-spin", compact ? "size-3.5" : "size-4")} />
             </span>
           </ControlHintTooltip>
         ) : null}

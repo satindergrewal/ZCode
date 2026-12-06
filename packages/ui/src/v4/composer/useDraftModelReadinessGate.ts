@@ -10,19 +10,19 @@ import { logger } from "@/logger.js";
 type DraftModelReadinessStatus = "checking" | "ready" | "missing" | "check-failed";
 
 interface DraftModelReadinessState {
-  gateKey: string;
+  scope: object;
   status: DraftModelReadinessStatus;
   dismissed: boolean;
 }
 
 export interface DraftModelReadinessGate {
-  /** Enter workspace prepare/prewarm only once readiness is confirmed or the check itself is unavailable. */
+  /** 只有 readiness 已确认或检查本身不可用时，才允许进入 workspace prepare/prewarm。 */
   agentStartupAllowed: boolean;
   error: ModelConfigMissingUiError | null;
   dismissError(): void;
-  /** Authoritative recheck for first-send admission; false keeps the composer and returns blocked. */
+  /** 首发 admission 的权威复查；false 表示应保留 composer 并返回 blocked。 */
   ensureReadyForSend(): Promise<boolean>;
-  /** When the Host gate races the UI recheck, re-project the same error onto the draft banner. */
+  /** Host 门禁在 UI 复查后竞态命中时，将同一错误重新投影到草稿横幅。 */
   markProviderNotReady(): void;
 }
 
@@ -33,11 +33,11 @@ export function resolveModelSelectionReadinessStatus(
 }
 
 /**
- * V4 draft provider/model admission.
+ * V4 草稿的 provider/model admission。
  *
- * The V4 migration deleted the legacy useWorkspacePrepare renderer readiness gate; a draft first-send
- * registers the pending command and the Host rejects with provider_not_ready. That deterministic rejection then
- * reads as unknown in the recovery ledger. This restores the UI-side gate; the Host gate keeps process-race backup.
+ * V4 迁移删除了旧 useWorkspacePrepare 的 renderer readiness 门禁，草稿首发
+ * 会先登记 pending command，再由 Host 以 provider_not_ready 拒绝。这个确定性拒绝随后会
+ * 被恢复账本误判成 unknown。这里恢复 UI 前置门禁；Host 门禁继续负责进程级竞态兜底。
  */
 export function useDraftModelReadinessGate(params: {
   workspacePath: string;
@@ -51,28 +51,40 @@ export function useDraftModelReadinessGate(params: {
   const displayProvider = provider ?? ZCODE_AGENT_PROVIDER;
   const enabled = sessionId === null && isZCodeAgentProvider(displayProvider);
   const gateKey = `${workspaceKey}\u0000${displayProvider}`;
+  const scope = useMemo(() => ({ gateKey }), [enabled, gateKey, modelSelectionService]);
   const [state, setState] = useState<DraftModelReadinessState>(() => ({
-    gateKey,
+    scope,
     status: enabled ? "checking" : "ready",
     dismissed: false,
   }));
+  // 进入新草稿的首帧不能沿用正式会话的 ready，否则先建预热、effect 再改 checking，
+  // 会立刻回收在途创建。检查结果只属于本次生命周期，旧复查也不能覆盖新草稿。
+  const effectiveState: DraftModelReadinessState =
+    state.scope === scope
+      ? state
+      : { scope, status: enabled ? "checking" : "ready", dismissed: false };
+  if (state.scope !== scope) setState(effectiveState);
 
   const commitStatus = useCallback(
     (status: DraftModelReadinessStatus, options: { revealMissing?: boolean } = {}) => {
-      setState((current) => ({
-        gateKey,
-        status,
-        dismissed:
-          status === "missing"
-            ? options.revealMissing
-              ? false
-              : current.gateKey === gateKey && current.status === "missing"
-                ? current.dismissed
-                : false
-            : false,
-      }));
+      setState((current) =>
+        current.scope !== scope
+          ? current
+          : {
+              scope,
+              status,
+              dismissed:
+                status === "missing"
+                  ? options.revealMissing
+                    ? false
+                    : current.status === "missing"
+                      ? current.dismissed
+                      : false
+                  : false,
+            },
+      );
     },
-    [gateKey],
+    [scope],
   );
 
   useEffect(() => {
@@ -96,7 +108,7 @@ export function useDraftModelReadinessGate(params: {
     void modelSelectionService
       .getView()
       .then((view) => {
-        // A read started before the change event and returning after loses; the event snapshot is newer, never overwritten.
+        // 读取在变更事件之前发起、之后才返回时，事件快照更新；禁止旧读取覆盖新状态。
         if (registryEventVersion !== initialReadVersion) return;
         applyStatus(resolveModelSelectionReadinessStatus(view));
       })
@@ -106,8 +118,8 @@ export function useDraftModelReadinessGate(params: {
 
     function handleReadinessFailure(error: unknown) {
       if (disposed) return;
-      // A registry read error is not no-model. Keep the Host gate as backup, never showing a
-      // transient app-global service fault as a user configuration problem.
+      // registry 读取异常不等价于“确实没有模型”。保留 Host 门禁作为兜底，避免把
+      // app-global service 的瞬时故障错误显示成用户配置问题。
       commitStatus("check-failed");
       logger.warn("[v4-draft-readiness] provider registry 检查失败，回落 Host 门禁", {
         error: error instanceof Error ? error.message : String(error),
@@ -120,11 +132,6 @@ export function useDraftModelReadinessGate(params: {
       subscription?.dispose();
     };
   }, [commitStatus, enabled, modelSelectionService, workspaceKey]);
-
-  const effectiveState: DraftModelReadinessState =
-    state.gateKey === gateKey
-      ? state
-      : { gateKey, status: enabled ? "checking" : "ready", dismissed: false };
 
   const markProviderNotReady = useCallback(() => {
     commitStatus("missing", { revealMissing: true });
@@ -146,7 +153,7 @@ export function useDraftModelReadinessGate(params: {
       }
       return true;
     } catch (error) {
-      // As at mount: a registry failure never poses as no-model; the Host startup gate decides.
+      // 与 mount 检查一致：读 registry 失败不冒充“没有模型”，继续由 Host 启动门禁裁决。
       commitStatus("check-failed");
       logger.warn("[v4-draft-readiness] 首发复查 provider registry 失败，回落 Host 门禁", {
         error: error instanceof Error ? error.message : String(error),
@@ -166,11 +173,11 @@ export function useDraftModelReadinessGate(params: {
 
   const dismissError = useCallback(() => {
     setState((current) =>
-      current.gateKey === gateKey && current.status === "missing"
+      current.scope === scope && current.status === "missing"
         ? { ...current, dismissed: true }
         : current,
     );
-  }, [gateKey]);
+  }, [scope]);
 
   return {
     agentStartupAllowed:

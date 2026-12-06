@@ -9,15 +9,24 @@ export interface ServerLayout {
   readonly runDir: string;
   readonly currentFile: string;
   readonly pendingFile: string;
+  readonly downgradeMarkerFile: string;
   readonly installFile: string;
   readonly componentsCacheDir: string;
   readonly stableBinDir: string;
   readonly statusFile: string;
+  readonly ingressTokenFile: string;
   readonly lockFile: string;
   readonly controlEndpoint: string;
   readonly serviceDir: string;
   readonly uninstalledFile: string;
   readonly updateTransactionFile: string;
+  readonly updateLockFile: string;
+  /** Supervisor 写出第一份状态前失败时的诊断摘要；不参与任何状态判断（R2 §7.1）。 */
+  readonly supervisorStartupFailureFile: string;
+  /** 与同机 Desktop 共用的凭据文件 `<dataBaseDir>/.zcode/v2/credentials.json`。 */
+  readonly sharedCredentialsFile: string;
+  /** Server 自有凭据文件；所在目录存在即表示已改用自有库（ZCT-2120452663971209216）。 */
+  readonly serverCredentialsFile: string;
 }
 
 export function getDefaultServerDataRoot(): string {
@@ -28,17 +37,20 @@ export function getDefaultServerDataRoot(): string {
 export function resolveServerLayout(serverRoot = getDefaultServerDataRoot()): ServerLayout {
   const root = resolve(serverRoot);
   const runDir = join(root, "run");
+  const dataBaseDir = inferDataBaseDir(root);
   return {
-    dataBaseDir: inferDataBaseDir(root),
+    dataBaseDir,
     serverRoot: root,
     releasesDir: join(root, "releases"),
     runDir,
     currentFile: join(root, "current.json"),
     pendingFile: join(root, "pending.json"),
+    downgradeMarkerFile: join(root, "downgrade.json"),
     installFile: join(root, "install.json"),
     componentsCacheDir: join(root, "cache", "components"),
     stableBinDir: join(root, "bin"),
     statusFile: join(runDir, "status.json"),
+    ingressTokenFile: join(runDir, "ingress-token"),
     lockFile: join(runDir, "server.lock"),
     controlEndpoint:
       process.platform === "win32"
@@ -47,14 +59,18 @@ export function resolveServerLayout(serverRoot = getDefaultServerDataRoot()): Se
     serviceDir: join(root, "service"),
     uninstalledFile: join(root, "uninstalled.json"),
     updateTransactionFile: join(root, "update-transaction.json"),
+    updateLockFile: join(runDir, "update.lock"),
+    supervisorStartupFailureFile: join(runDir, "supervisor-startup-failure.json"),
+    sharedCredentialsFile: join(dataBaseDir, ".zcode", "v2", "credentials.json"),
+    serverCredentialsFile: join(root, "credentials", "credentials.json"),
   };
 }
 
 export async function resolveCanonicalServerRoot(
   serverRoot = getDefaultServerDataRoot(),
 ): Promise<string> {
-  // The server root may not exist before install; realpath the nearest existing ancestor and re-append the missing segments,
-  // resolving existing symlinks without letting ENOENT break the first install.
+  // 安装前 server root 可能尚不存在；向上找到最近的存在祖先做 realpath，再拼回缺失段，
+  // 这样既能收敛已有符号链接，也不会因为 ENOENT 让首次安装失效。
   let candidate = assertServerDataRoot(serverRoot);
   const missingSegments: string[] = [];
   while (true) {
@@ -82,7 +98,7 @@ function inferDataBaseDir(serverRoot: string): string {
   if (basename(serverRoot) === "server" && basename(parent) === ".zcode") {
     return dirname(parent);
   }
-  // A non-default explicit server root stays isolated; Agent/SQLite data never spreads into its parent.
+  // 非标准的显式 server root 仍保持隔离，不向其父目录扩散 Agent/SQLite 数据。
   return serverRoot;
 }
 

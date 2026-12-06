@@ -7,6 +7,10 @@ import {
   createTurnId,
 } from "@zcode/contracts";
 import { PermissionService, defaultPermissionConfig } from "../src/permission/service.js";
+import {
+  isErrorForToolResult,
+  modelContentForToolResult,
+} from "../src/runtime/helpers/tool-result.js";
 import { createToolExecutor } from "../src/tool/executor.js";
 import { taskStopToolEntry } from "../src/tool/handlers/task-stop.js";
 import { createToolRegistry } from "../src/tool/registry.js";
@@ -49,7 +53,6 @@ describe("TaskStop tool", () => {
       },
     );
 
-    expect(taskStopToolEntry.metadata.name).toBe(TASK_STOP_TOOL_NAME);
     // 模型自己停的：initiator 是 model，终态通知据此不会写成用户的决定。
     expect(stopped).toEqual(["task_123:strict:true:model"]);
     expect(output).toEqual({
@@ -150,9 +153,51 @@ describe("TaskStop tool", () => {
     );
 
     expect(result.success).toBe(false);
-    expect(result.error?.message).toContain("explicitly disallowed");
+    expect(result.error?.message).toBe(`Permission to use ${TASK_STOP_TOOL_NAME} has been denied.`);
     expect(stopped).toEqual([]);
   });
+
+  it.each(["exec_12345678", "exec_12345678-1234-4234-8234-123456789abc"])(
+    "keeps lookup failure for %s visible to the model as an error with full ID guidance",
+    async (taskId) => {
+      const sessionId = createSessionId("task-stop-lookup-failure");
+      const turnId = createTurnId("task-stop-lookup-failure");
+      const traceContext = createRootTraceContext({ sessionId, turnId });
+      const registry = createToolRegistry();
+      registry.register(taskStopToolEntry);
+      const lookedUp: string[] = [];
+      const executor = createToolExecutor({
+        backgroundTaskControlPort: {
+          async stopBackgroundTask(id) {
+            lookedUp.push(id);
+            return { ok: false, reason: "background_task_not_found", taskId: id };
+          },
+        },
+        emitEvent: async () => undefined,
+        permissionService: new PermissionService(defaultPermissionConfig),
+        registry,
+        sessionId,
+        turnId,
+        traceContext,
+      });
+
+      const result = await executor.execute(
+        {
+          id: createToolCallId("task-stop-lookup-failure"),
+          input: { task_id: taskId },
+          name: TASK_STOP_TOOL_NAME,
+        },
+        { traceContext },
+      );
+
+      expect(lookedUp).toEqual([taskId]);
+      expect(result.success).toBe(false);
+      expect(isErrorForToolResult(result)).toBe(true);
+      expect(modelContentForToolResult(result)).toBe(
+        `<tool_use_error>No task found with ID: ${taskId}. This lookup failure does not mean the task has completed or stopped; use the full task_id returned when the task started to stop it.</tool_use_error>`,
+      );
+    },
+  );
 
   it("registers invisible stop aliases", async () => {
     const registry = createToolRegistry();
@@ -231,10 +276,10 @@ describe("TaskStop tool", () => {
           workspaceRoot: "/tmp",
         },
       ),
-    ).rejects.toMatchObject({
-      context: {
-        code: 1,
-      },
+    ).resolves.toEqual({
+      result: false,
+      errorCode: 1,
+      message: "Missing required parameter: task_id",
     });
     await expect(
       taskStopToolEntry.handler(
@@ -248,10 +293,9 @@ describe("TaskStop tool", () => {
           workspaceRoot: "/tmp",
         },
       ),
-    ).rejects.toMatchObject({
-      context: {
-        code: 1,
-      },
+    ).resolves.toEqual({
+      result: false,
+      errorCode: 1,
       message: "Missing required parameter: task_id",
     });
 
@@ -278,10 +322,10 @@ describe("TaskStop tool", () => {
           workspaceRoot: "/tmp",
         },
       ),
-    ).rejects.toMatchObject({
-      context: {
-        code: 3,
-      },
+    ).resolves.toEqual({
+      result: false,
+      errorCode: 3,
+      message: "Task done_task is not running (status: completed)",
     });
 
     await expect(
@@ -305,12 +349,11 @@ describe("TaskStop tool", () => {
           workspaceRoot: "/tmp",
         },
       ),
-    ).rejects.toMatchObject({
-      context: {
-        code: 1,
-        reason: "background_task_not_found",
-      },
-      message: "No task found with ID: missing_task",
+    ).resolves.toEqual({
+      result: false,
+      errorCode: 1,
+      message:
+        "No task found with ID: missing_task. This lookup failure does not mean the task has completed or stopped; use the full task_id returned when the task started to stop it.",
     });
   });
 

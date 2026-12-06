@@ -1,10 +1,10 @@
-import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { findOfficialMcpReservedHeaders } from "@zcode/shared";
 import type {
   McpOAuthConfig,
   McpServerConfig,
-  McpServerRuntimeSource,
+  McpServerConfigBase,
   PluginDiagnostic,
   PluginManifest,
   PluginOptionValues,
@@ -12,32 +12,43 @@ import type {
 import { ZCODE_OFFICIAL_PLUGIN_MARKETPLACE } from "@zcode/contracts";
 import { ZCODE_PLUGIN_ID_ENV_KEY } from "@zcode/shared";
 import type { LoadedPlugin } from "./types.js";
-import { isNotFoundError, isPluginOptionValue, isRecord, resolveInside } from "./helpers.js";
+import {
+  isNotFoundError,
+  isPluginOptionValue,
+  isRecord,
+  resolveInside,
+  rethrowPluginMaterialInterrupt,
+} from "./helpers.js";
 import { buildOfficialProvenance, parseZCodeOfficialAuth } from "./mcp-official-auth.js";
 
 const SUPPORTED_MCP_TYPES = new Set(["stdio", "http", "sse"]);
 const TEMPLATE_PATTERN = /\$\{([^}]+)\}/g;
 const ENVIRONMENT_VARIABLE_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
-export function loadPluginMcpServerDefinitions(input: {
+export async function loadPluginMcpServerDefinitions(input: {
   diagnostics: PluginDiagnostic[];
   loaded: LoadedPlugin;
-}): Record<string, unknown> {
-  const fromFile = loadMcpServersFromFile(join(input.loaded.rootPath, ".mcp.json"), input);
-  const fromManifest = loadMcpServersFromSpec(input.loaded.manifest.mcpServers, input);
-  return { ...fromFile, ...fromManifest };
+}): Promise<Record<string, unknown>> {
+  const servers: Record<string, unknown> = {};
+  // 按声明顺序串行读取，后声明的同名 server 覆盖先声明的。
+  for (const source of pluginMcpSources(input))
+    Object.assign(
+      servers,
+      typeof source === "string" ? await loadMcpServersFromFile(source, input) : source,
+    );
+  return servers;
 }
 
 export function resolvePluginMcpServers(input: {
   dataPath: string;
-  definitions?: Record<string, unknown>;
+  definitions: Record<string, unknown>;
   diagnostics: PluginDiagnostic[];
   env: Record<string, string | undefined>;
   loaded: LoadedPlugin;
   options: PluginOptionValues;
   workingDirectory: string;
 }): Record<string, McpServerConfig> {
-  const merged = input.definitions ?? loadPluginMcpServerDefinitions(input);
+  const merged = input.definitions;
   const context = createVariableContext(input);
   const result: Record<string, McpServerConfig> = {};
 
@@ -68,14 +79,25 @@ function toNamespacedServerName(loaded: LoadedPlugin, serverName: string): strin
   return `plugin:${loaded.manifest.name}:${serverName}`;
 }
 
-function loadMcpServersFromSpec(
+/** 插件发现与 MCP 配置加载共用声明顺序和路径校验，读取方式由调用方决定。 */
+export function pluginMcpSources(input: {
+  diagnostics: PluginDiagnostic[];
+  loaded: LoadedPlugin;
+}): Array<string | Record<string, unknown>> {
+  return [
+    join(input.loaded.rootPath, ".mcp.json"),
+    ...mcpSourcesFromSpec(input.loaded.manifest.mcpServers, input),
+  ];
+}
+
+function mcpSourcesFromSpec(
   spec: unknown,
   input: {
     diagnostics: PluginDiagnostic[];
     loaded: LoadedPlugin;
   },
-): Record<string, unknown> {
-  if (spec === undefined) return {};
+): Array<string | Record<string, unknown>> {
+  if (spec === undefined) return [];
   if (typeof spec === "string") {
     const path = resolveInside(input.loaded.rootPath, spec);
     if (!path) {
@@ -86,26 +108,32 @@ function loadMcpServersFromSpec(
         pluginId: input.loaded.id,
         severity: "error",
       });
-      return {};
+      return [];
     }
-    return loadMcpServersFromFile(path, input);
+    return [path];
   }
   if (Array.isArray(spec)) {
-    return Object.assign({}, ...spec.map((item) => loadMcpServersFromSpec(item, input)));
+    return spec.flatMap((item) => mcpSourcesFromSpec(item, input));
   }
-  return normalizeMcpServersShape(spec, input);
+  return [normalizeMcpServersShape(spec, input)];
 }
 
-function loadMcpServersFromFile(
+async function loadMcpServersFromFile(
   path: string,
   input: {
     diagnostics: PluginDiagnostic[];
     loaded: LoadedPlugin;
   },
-): Record<string, unknown> {
+): Promise<Record<string, unknown>> {
   try {
-    return normalizeMcpServersShape(JSON.parse(readFileSync(path, "utf8")), input);
+    return normalizeMcpServersShape(
+      input.loaded.materials
+        ? await input.loaded.materials.json(path)
+        : JSON.parse(await readFile(path, "utf8")),
+      input,
+    );
   } catch (error) {
+    rethrowPluginMaterialInterrupt(error);
     if (isNotFoundError(error)) return {};
     input.diagnostics.push({
       code: "plugin_mcp_read_failed",
@@ -118,7 +146,7 @@ function loadMcpServersFromFile(
   }
 }
 
-function normalizeMcpServersShape(
+export function normalizeMcpServersShape(
   value: unknown,
   input: {
     diagnostics: PluginDiagnostic[];
@@ -181,16 +209,26 @@ function resolveMcpServerConfig(
   if (!isRecord(server)) throw new Error("MCP server config must be an object");
   const type = typeof server.type === "string" ? server.type : inferMcpType(server);
   if (!SUPPORTED_MCP_TYPES.has(type)) throw new Error(`Unsupported MCP transport: ${type}`);
-  // The official market ships both app-bundled builtin plugins and on-demand CDN plugins; the latter's runtime
-  // source is cache, so classify by marketplace identity, never loader source alone.
-  const source: McpServerRuntimeSource = {
-    kind: context.loaded.marketplace === ZCODE_OFFICIAL_PLUGIN_MARKETPLACE ? "builtin" : "plugin",
+  // 修复原因：各 transport 分别重建配置曾漏传 alwaysLoad，导致插件常驻工具被延迟。
+  // 通用字段只在此解析；source 按 marketplace 归类，兼容 source 为 cache 的官方 CDN 插件。
+  const official = context.loaded.marketplace === ZCODE_OFFICIAL_PLUGIN_MARKETPLACE;
+  const baseConfig: McpServerConfigBase = {
+    alwaysLoad: typeof server.alwaysLoad === "boolean" ? server.alwaysLoad : undefined,
+    enabled: typeof server.enabled === "boolean" ? server.enabled : undefined,
+    // 工作区共享的 server 要自己按 _meta.session_id 划分状态，只信任官方插件这样做
+    // （文档插件查看面板 spec §8）；其他插件的声明忽略，保持 session isolation。
+    isolation:
+      official && (server.isolation === "workspace" || server.isolation === "session")
+        ? server.isolation
+        : undefined,
+    timeoutMs: typeof server.timeoutMs === "number" ? server.timeoutMs : undefined,
+    source: { kind: official ? "builtin" : "plugin" },
   };
 
-  // zcode_official allows http and stdio; sse disables the MCP loudly, never silently, or authors believe auth works.
+  // zcode_official 允许 http 与 stdio，sse 出现即禁用该 MCP，不静默忽略——静默会让配置作者以为鉴权已生效。
   //
-  // stdio works because the plugin process sends requests itself with identity in each message _meta
-  // (see adapters/src/mcp/index.ts); sse has no such channel and stays rejected.
+  // stdio 之所以能放开：请求由插件进程自己发出，身份头随每条出站协议消息的 _meta 下发
+  // （见 adapters/src/mcp/index.ts）。sse 没有对应通道，继续拒绝。
   const officialAuth = parseZCodeOfficialAuth(server.auth, identity.mcpKey);
   if (officialAuth && type !== "http" && type !== "stdio") {
     throw new Error(
@@ -200,7 +238,7 @@ function resolveMcpServerConfig(
 
   if (type === "stdio") {
     const command = requireString(server.command, "stdio MCP server requires command");
-    // stdio never takes the OAuth branch; declaring oauth there is invalid config, disabled like http, no precedence rules.
+    // stdio 不走 OAuth 分支，声明 oauth 属无效配置；与 http 一样不做优先级裁决，直接禁用。
     if (officialAuth && server.oauth !== undefined) {
       throw new Error(
         `MCP server ${identity.mcpKey}: ${officialAuth.type} auth cannot be combined with oauth`,
@@ -219,11 +257,12 @@ function resolveMcpServerConfig(
       context,
       { allowSensitive: true },
     );
-    // Manifests may set env, but plugin identity is written authoritatively by the resolver (loaded.id comes from the local
-    // plugin registry, not serializable config); otherwise third parties could forge official zcode-cua identity to obtain
-    // broker credentials meant for builtins. Overwrite after the manifest env spread so user/manifest cannot override.
+    // 插件 manifest 可自定义 env，但插件身份必须由 resolver 权威写入（loaded.id 来自本地 plugin
+    // registry，不是可序列化配置），不能让第三方伪造 official zcode-cua 身份后获得只应定向注入给
+    // 内置插件的 broker 凭据。manifest env spread 之后覆写，确保 user/manifest 无法覆盖。
     env[ZCODE_PLUGIN_ID_ENV_KEY] = context.loaded.id;
     return {
+      ...baseConfig,
       type: "stdio",
       command: resolveTemplate(command, context, { allowSensitive: false }),
       args: Array.isArray(server.args)
@@ -235,14 +274,11 @@ function resolveMcpServerConfig(
         typeof server.cwd === "string"
           ? resolveTemplate(server.cwd, context, { allowSensitive: false })
           : undefined,
-      enabled: typeof server.enabled === "boolean" ? server.enabled : undefined,
       env,
-      source,
-      timeoutMs: typeof server.timeoutMs === "number" ? server.timeoutMs : undefined,
       ...(officialAuth
         ? {
             auth: officialAuth,
-            // Provenance is host-generated; an official field in .mcp.json is overridden here.
+            // provenance 由宿主生成；即便 .mcp.json 里写了 official 字段也会被此处覆盖。
             official: buildOfficialProvenance(identity),
           }
         : {}),
@@ -256,14 +292,14 @@ function resolveMcpServerConfig(
   const oauth = resolveMcpOAuthConfig(server.oauth, context);
 
   if (officialAuth) {
-    // No precedence ruling in phase one: declaring both auth kinds is a config error; disable.
+    // 第一阶段不做优先级裁决：两种鉴权同时声明属于配置错误，直接禁用。
     if (oauth) {
       throw new Error(
         `MCP server ${identity.mcpKey}: ${officialAuth.type} auth cannot be combined with oauth`,
       );
     }
-    // Reserved-header stripping applies only on the official auth path. Plain/third-party MCP with static
-    // authorization is longstanding legal usage; global interception would regress it.
+    // 保留头只在官方鉴权路径下拦截。普通/第三方 MCP 静态携带 authorization 是既有合法用法，
+    // 全局拦截会造成回归。
     const reserved = findOfficialMcpReservedHeaders(headers);
     if (reserved.length > 0) {
       throw new Error(
@@ -271,31 +307,27 @@ function resolveMcpServerConfig(
       );
     }
     return {
+      ...baseConfig,
       type: "http",
       url: resolveTemplate(url, context, { allowSensitive: false }),
-      enabled: typeof server.enabled === "boolean" ? server.enabled : undefined,
       headers,
       auth: officialAuth,
-      source,
-      // Provenance is host-generated; an official field in .mcp.json is overridden here.
+      // provenance 由宿主生成；即便 .mcp.json 里写了 official 字段也会被此处覆盖。
       official: buildOfficialProvenance(identity),
-      timeoutMs: typeof server.timeoutMs === "number" ? server.timeoutMs : undefined,
     };
   }
 
   return {
+    ...baseConfig,
     type,
     url: resolveTemplate(url, context, { allowSensitive: false }),
-    enabled: typeof server.enabled === "boolean" ? server.enabled : undefined,
     headers,
     oauth,
-    source,
-    timeoutMs: typeof server.timeoutMs === "number" ? server.timeoutMs : undefined,
   } as McpServerConfig;
 }
 
 /**
- * Strict auth parsing moved to mcp-official-auth.ts (mcp.ts hit the max-lines cap).
+ * 严格解析 `auth` 的实现已移到 mcp-official-auth.ts（mcp.ts 已到 max-lines 上限）。
  */
 function resolveMcpOAuthConfig(
   value: unknown,
@@ -433,7 +465,7 @@ function resolveTemplate(
       return envValue;
     }
     if (options.allowSensitive && ENVIRONMENT_VARIABLE_NAME_PATTERN.test(name)) {
-      // token. Resolve only at sensitive sinks so secrets never expand into args, URLs or other visible fields.
+      // token。只在敏感 sink 解析，避免 secret 被展开到 args、URL 或其它可见字段。
       const envValue = context.env[name];
       if (envValue === undefined)
         throw new PluginVariableError(`Missing environment variable: ${name}`);

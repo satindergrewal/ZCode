@@ -6,12 +6,13 @@
 @import "katex/dist/katex.min.css";
 @import "./highspeed/highspeed-activation.css";
 @import "./highspeed/highspeed-share.css";
-@source "../../../node_modules/streamdown/dist/*.js"; /* kept despite doubts that it does anything */
+@import "./nativeMediaControls.css";
+@source "../../../node_modules/streamdown/dist/*.js"; /* 感觉这行也是不好使呢*/
 
 @plugin "@tailwindcss/typography";
 @plugin "../lucide-colors.mjs";
 
-/* The hero may be any image/video/iframe; close-icon contrast cannot be inferred from the app theme. */
+/* Hero 可为任意图片/视频/iframe，不能用 App 主题推断关闭图标对比度。 */
 .cloud-content-dialog {
   --media-close-surface: rgb(0 0 0 / 50%);
   --media-close-surface-hover: rgb(0 0 0 / 65%);
@@ -26,43 +27,55 @@
   background-color: var(--media-close-surface-hover);
 }
 
-/* Bugfix: KaTeX emits both a MathML aux layer and the HTML visual layer; without the katex CSS both
- * show, and formulas read as rendered-once-plus-plain-text-again. */
+/* Bugfix: KaTeX 会同时输出 MathML 辅助层和 HTML 视觉层；缺少 katex CSS 时两层都会显示，
+ * 行内公式和块级公式就会看起来“渲染一遍又普通文本一遍”。 */
 
-/* Bugfix: Linux desktop draws its own titlebar; some overlays must avoid its click area on that platform only. */
+/* Bugfix: Linux desktop 的窗口标题栏由 renderer 自绘，部分 overlay 需要只在该平台避开标题栏点击区。 */
 @custom-variant platform-linux-desktop (&:where(.platform-linux-desktop, .platform-linux-desktop *));
 @custom-variant platform-linux-window-maximized (&:where(.platform-linux-desktop.window-maximized, .platform-linux-desktop.window-maximized *));
 
-/* Bugfix: macOS desktop hides the native titlebar; top-right overlays must avoid its native hit area. */
+/* Bugfix: macOS desktop 使用 hidden 原生标题栏，右上角浮层操作必须避开其原生命中区域。 */
 @custom-variant platform-mac-desktop (&:where(.platform-mac-desktop, .platform-mac-desktop *));
 
-/* Bugfix: the Windows native titleBarOverlay owns the top-right corner; deep overlays like the image
- * lightbox use a platform variant keyed to the real Window Controls Overlay inset. Plain Web does not
- * inherit the rule. */
+/* Bugfix: Windows desktop 的原生 titleBarOverlay 占用右上角，图片 lightbox 等深层 overlay
+ * 通过独立平台 variant 使用真实 Window Controls Overlay 安全区；普通 Web 不继承该规则。 */
 @custom-variant platform-windows-desktop (&:where(.platform-windows-desktop, .platform-windows-desktop *));
 
+/* 手机等窄屏 Web（含手机远控）专用布局。桌面端最小窗口 480px，只用 max-sm 会误伤桌面窄窗口；
+ * 这里要求根节点没有任何 desktop 平台标记，保证桌面端与宽屏 Web 的布局完全不变。
+ * spec：docs/settings-narrow-layout.md */
+@custom-variant compact-web {
+  @media (width < 40rem) {
+    &:where(
+      :root:not(.platform-mac-desktop, .platform-windows-desktop, .platform-linux-desktop) *
+    ) {
+      @slot;
+    }
+  }
+}
+
 /*
- * Fix rationale: the UI vendors shadcn radix-mira-style component sources, which lean on semantic
- * variants like data-active / data-horizontal / data-vertical. Upstream does not hand-write
- * data-[state=active] per component; shadcn/tailwind.css maps Radix data-state and data-orientation
- * through @custom-variant. With only tailwindcss installed, builds matched bare data-active and left
- * Tabs, Separator, ScrollArea, ButtonGroup and friends with classes but no effect. Adding
- * shadcn/tailwind.css and tw-animate-css per the official registry restores upstream compile semantics
- * and animation utilities in one stroke.
+ * 修复原因：当前 UI 直接使用了 shadcn 的 radix-mira 风格组件源码，这些组件大量依赖
+ * data-active / data-horizontal / data-vertical 这类语义 variant。
+ * 上游并不是靠单个组件手写 data-[state=active]，而是通过 shadcn/tailwind.css 里的
+ * @custom-variant 把 Radix 的 data-state、data-orientation 统一映射过来。
+ * 之前仓库只引了 tailwindcss，本地编译就只会匹配裸 data-active 属性，
+ * 导致 Tabs、Separator、ScrollArea、ButtonGroup 等一批组件样式“类名在、效果不在”。
+ * 这里按官方 registry 的接法补上 shadcn/tailwind.css 和 tw-animate-css，
+ * 让这批组件一次性恢复和上游一致的编译语义与动画工具类。
  */
 
 /*
- * Fix rationale: styles.css reaches web/desktop indirectly through @zcode/ui. Under a workspace setup
- * Tailwind v4 source(".") alone unreliably scans the UI package TSX, so utilities like bg-popover,
- * shadow-md or overflow-x-hidden used by newer components such as Select go missing and pages render
- * with whichever generic classes happen to hit. An explicit @source over the UI package keeps dropdowns
- * and menus from rendering half-styled.
+ * 修复原因：styles.css 是从 @zcode/ui 包里被 web/desktop 间接引入的，Tailwind v4 在这种工作区场景下
+ * 仅靠 source(".") 不能稳定把 UI 包里的 TSX 组件都加入扫描，像 Select 这类新组件用到的
+ * bg-popover、shadow-md、overflow-x-hidden 等 utility 会直接缺席，页面就只剩下一部分“碰巧命中”的通用类。
+ * 这里显式补一条 @source，让 Tailwind 始终扫描 UI 包源码，避免下拉框、菜单这类组件渲染成半残状态。
  */
 @source "./**/*.{ts,tsx}";
-/* Build-time guarantee for cloud-template utility classes, not a runtime class allowlist. */
+/* 云端模板常用样式的构建保障，不是运行时 class 白名单。 */
 @source inline("text-center text-ui-base/relaxed text-foreground-subtle font-semibold font-normal text-foreground whitespace-nowrap underline decoration-foreground-subtle decoration-dashed underline-offset-4");
 
-/* Frosted glass: html/body keep transparent backgrounds so Electron vibrancy shows through */
+/* 磨砂玻璃效果：html/body 需要透明背景，让 Electron vibrancy 透出来 */
 html,
 body,
 #root {
@@ -74,7 +87,13 @@ body,
 }
 
 :root {
+  --shadow-composer-soft: 0 0 #0000;
+  --shadow-status-panel: 0 4px 20px rgb(0 0 0 / 8%);
   --ui-font-size: 14px;
+  --color-remote-continuity-panel: #202124;
+  --color-remote-continuity-panel-surface: #2c2d30;
+  --color-remote-continuity-panel-foreground: #f8f8f8;
+  --color-remote-continuity-panel-subtle: #a7a7ad;
 }
 
 body {
@@ -82,21 +101,16 @@ body {
   overflow: hidden;
 }
 
-/* Bug root cause: while the window is hidden CSS animations cannot settle, and DocumentTimeline holds
- * every element removed in that window plus its whole subtree; background streaming accumulates memory
- * without bound until visibility returns. Disable animations while hidden so no new animation objects
- * appear. The flag is maintained by installDocumentHiddenMotionPause, see
- * docs/performance/hidden-document-motion-pause.md. */
-html[data-document-hidden] *,
-html[data-document-hidden] *::before,
-html[data-document-hidden] *::after {
-  transition: none !important;
-  animation: none !important;
+/* 本机 macOS 专属偏好：关闭时不覆盖系统默认，Web/远控不继承桌面渲染策略。 */
+:root.platform-mac-desktop.font-smoothing-enabled {
+  -webkit-font-smoothing: antialiased;
 }
 
-/* Bugfix: per-character line breaking in CJK template descriptions splits words like briefings and
- * shoves punctuation to the next line. Enable phrase-level wrapping where Chromium supports it; elsewhere
- * keep normal wrapping so keep-all cannot overflow narrow screens. */
+/* 后台不全局禁用动画：none 会取消动画，回前台后重建，干扰组件生命周期。
+ * 动画由组件自身管理，见 docs/performance/hidden-document-motion-pause.md。 */
+
+/* Bugfix：中文模板描述按单字断行会拆开“简报”等词组，并把标点挤到下一行。
+ * Chromium 支持时启用短语级换行；其它环境保留正常断行，避免 keep-all 在窄屏产生溢出。 */
 .text-wrap-phrase {
   overflow-wrap: break-word;
   word-break: normal;
@@ -110,49 +124,31 @@ html[data-document-hidden] *::after {
   }
 }
 
-.side-pane-open-tab-shell {
-  container: side-pane-open-tab / inline-size;
-}
-
-@container side-pane-open-tab (min-width: 480px) {
-  .side-pane-open-tab-content {
-    max-width: 34rem;
-  }
-
-  .side-pane-open-tab-list {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
-  }
-
-  .side-pane-open-tab-button {
-    flex-direction: column;
-    gap: 0.375rem;
-    height: 5.5rem;
-    justify-content: center;
-  }
-
-  .side-pane-open-tab-button-label {
-    flex: 0 1 auto;
-    text-align: center;
-  }
-}
-
 #root {
-  /* Bugfix: after a Windows desktop resize, a root sized by content alone lets Chromium occasionally
-   * leave the new area to the host beneath. Pin the React mount point to the full dynamic viewport so
-   * desktop, web and mobile all fill the visual area from the root. */
+  /* Bugfix: Windows 桌面窗口拉伸后，根节点如果只靠内容撑开，Chromium 偶发会把新尺寸区域留给宿主底层。
+   * 这里把 React 挂载点固定成完整动态视口，让桌面/Web/手机端都从根节点开始明确铺满可视区。 */
   height: 100dvh;
   overflow: hidden;
 }
 
 /*
- * Bugfix: some browser and Electron stacks stack a system-level focus highlight on focus-visible, an
- * off-theme yellow ring reading as a random accessibility style. Clear both the outline and the focus
- * ring box-shadow globally so the system highlight never mixes with a component ring.
+ * Bugfix: 部分浏览器 / Electron 运行环境会在 focus-visible 时叠加系统级高亮边框，
+ * 表现为和产品主题无关的黄色描边，看起来像“随机冒出来的无障碍样式”。
+ * 这里在全局层同时清掉 outline 和 focus ring 对应的 box-shadow，避免系统高亮和组件局部 ring 混用。
+ * 曾按对话框、远程控件和设置导航强制恢复 outline，导致组合输入出现双框；保留组件原有焦点样式，不再全局叠加。
  */
 *:focus,
 *:focus-visible {
   outline: none !important;
+}
+
+.composer-status-popover {
+  box-shadow: var(--shadow-status-panel);
+}
+
+/* 状态面板自身会接收焦点；只清焦点光环，不能清掉浮层原有外投影。 */
+*:focus:not(.composer-status-popover),
+*:focus-visible:not(.composer-status-popover) {
   box-shadow: none !important;
   -webkit-box-shadow: none !important;
 }
@@ -161,31 +157,123 @@ html[data-document-hidden] *::after {
   *:focus,
   *:focus-visible {
     outline: none !important;
+  }
+  *:focus:not(.composer-status-popover),
+  *:focus-visible:not(.composer-status-popover) {
     box-shadow: none !important;
   }
 }
 
-/* Theme tokens */
+/*
+ * 中日韩汉字共用码位，字形由字体决定：--font-mono 为中文在 monospace 前写死了 SC 字体，
+ * 日文/韩文界面会因此显示中文字形（如「直」「骨」）。<html lang> 由 ZCodeIntlProvider 跟随界面语言写入，
+ * 这里按 lang 把对应语言的字体排到 SC 前面；无衬线正文走 system-ui，浏览器会按 lang 自动选日/韩字形。
+ * 日文界面例外：汉字先交给下方的 ZCode Han JP / SC 字体，再回到 system-ui，
+ * 见下方「ZCode Han」规则与 docs/ui/ja-locale-han-font-pairing.md。
+ */
+:root:lang(ja) {
+  --font-mono:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New",
+    "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Meiryo", "Noto Sans CJK JP",
+    "Noto Sans JP", "Microsoft YaHei UI", "PingFang SC", monospace;
+}
+
+:root:lang(ko) {
+  --font-mono:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New",
+    "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans CJK KR", "Noto Sans KR",
+    "Microsoft YaHei UI", "PingFang SC", monospace;
+}
+
+/*
+ * Bugfix: macOS 日文界面（lang=ja）下显示中文内容时，同一句话被两种字体混排：日文字体里有的汉字用
+ * Hiragino，缺的简体字（这、问、题……）回退到苹方。两者字面大小和字重档位不同，font-weight: 500 时
+ * Hiragino 按 W3、苹方按 Medium 渲染，看起来像字号不一致。system-ui 的回退链由系统决定，
+ * 写在它后面的字体不会生效，所以用带 unicode-range 的 @font-face 只接管汉字和 CJK 标点：
+ * 日文汉字仍用 Hiragino Sans（保持日文字形），缺的简体字用同家族的 Hiragino Sans GB 补，
+ * 西文和假名不在 unicode-range 内，仍走原有系统字体。只引用本地字体，Windows / Linux 上找不到时
+ * 自动失效并回到原有回退。见 docs/ui/ja-locale-han-font-pairing.md。
+ */
+@font-face {
+  font-family: "ZCode Han JP";
+  font-weight: 400;
+  src: local("HiraginoSans-W3"), local("Hiragino Sans W3");
+  unicode-range:
+    U+2E80-2FDF, U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FF00-FFEF;
+}
+
+@font-face {
+  font-family: "ZCode Han JP";
+  font-weight: 700;
+  src: local("HiraginoSans-W6"), local("Hiragino Sans W6");
+  unicode-range:
+    U+2E80-2FDF, U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FF00-FFEF;
+}
+
+@font-face {
+  font-family: "ZCode Han SC";
+  font-weight: 400;
+  src: local("HiraginoSansGB-W3"), local("Hiragino Sans GB W3");
+  unicode-range:
+    U+2E80-2FDF, U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FF00-FFEF;
+}
+
+@font-face {
+  font-family: "ZCode Han SC";
+  font-weight: 700;
+  src: local("HiraginoSansGB-W6"), local("Hiragino Sans GB W6");
+  unicode-range:
+    U+2E80-2FDF, U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FF00-FFEF;
+}
+
+:root:lang(ja) {
+  --font-sans:
+    "ZCode Han JP", "ZCode Han SC", ui-sans-serif, system-ui, sans-serif, "Apple Color Emoji",
+    "Segoe UI Emoji", "Segoe UI Symbol", "Noto Color Emoji";
+  --default-font-family: var(--font-sans);
+}
+
+/*
+ * 日文界面里显式标了其他语言的局部元素（如语言选择列表里 lang="zh-CN" 的「简体中文」）
+ * 是特意要按本语言显示字形的，不能被上面的 Hiragino 字体栈接管，这里恢复默认字体栈，
+ * 让浏览器按元素自身的 lang 选字形。放在 base 层是为了不压过 font-mono 等工具类
+ * （不分层的规则优先级高于所有 @layer，会把等宽字体也改掉）。
+ */
+@layer base {
+  :root:lang(ja) [lang]:not(:lang(ja)) {
+    --font-sans:
+      ui-sans-serif, system-ui, sans-serif, "Apple Color Emoji", "Segoe UI Emoji",
+      "Segoe UI Symbol", "Noto Color Emoji";
+    --default-font-family: var(--font-sans);
+    font-family: var(--font-sans);
+  }
+}
+
+/* === 主题变量 === */
 
 @theme {
-  /* Fix rationale: Windows Consolas carries no CJK glyphs, so the Tailwind default stack eventually
-   * drops CJK into a serif. Keep each platform Latin mono and put an explicit platform CJK sans ahead of
-   * the generic monospace. */
+  /* 修复原因：Windows 的 Consolas 不含中文字形，Tailwind 默认栈最终会让中文落到宋体。
+   * 保留各平台西文等宽字体，并在通用 monospace 前显式加入各平台 CJK 无衬线字体。 */
   --font-mono:
     ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New",
     "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", monospace;
+  /* 设置页直接恢复通用大字号会绕过 UI 字号体系；专用 token 保留默认 24px / 30px，并跟随界面字号缩放。 */
+  --text-ui-settings-title: calc(var(--ui-font-size) + 10px);
+  --text-ui-settings-title--line-height: calc(4 / 3);
+  --text-ui-settings-title-lg: calc(var(--ui-font-size) + 16px);
+  --text-ui-settings-title-lg--line-height: 1.2;
   --text-ui-xl: calc(var(--ui-font-size) + 4px);
   --text-ui-lg: calc(var(--ui-font-size) + 2px);
   --text-ui-base: var(--ui-font-size);
   --text-ui-caption: calc(var(--ui-font-size) - 1px);
   --text-ui-sm: calc(var(--ui-font-size) - 2px);
   --text-ui-xs: calc(var(--ui-font-size) - 4px);
-  /* Exception scale: axis-surface only in the workflow graph (tick labels, channel codes, unit suffixes),
-   * never content text. See DESIGN.md UI font tokens and docs/dynamic-workflow/presentation.md. */
+  /* 例外刻度：仅限工作流图轴面（刻度标签、通道码、单位后缀），不得用于内容文本。
+   * 见 DESIGN.md「UI font tokens」与 docs/dynamic-workflow/presentation.md。 */
   --text-ui-2xs: calc(var(--ui-font-size) - 5px);
-  /* Uppercase mono micro-labels (CAUSALITY GRAPH / TIMEBASE / KEY) need tracking at 9-10px. */
+  /* 大写等宽微标签（CAUSALITY GRAPH / TIMEBASE / KEY）在 9-10px 需要加宽字距。 */
   --tracking-wf-label: 0.09em;
-  /* iOS Safari zooms focused inputs under 16px; that floor must not follow the UI scale down. */
+  /* iOS Safari 会缩放小于 16px 的聚焦输入；该平台下限不能跟随界面字号降低。 */
   --text-mobile-input-safe: 16px;
   --animated-gradient-text-strong: rgba(10, 10, 10, 1);
   --animated-gradient-text-soft: rgba(10, 10, 10, 0.22);
@@ -193,6 +281,13 @@ html[data-document-hidden] *::after {
   --color-background-alt: color-mix(in oklab, var(--color-neutral-100) 60%, transparent);
   --color-background-win-alt: var(--color-neutral-200);
   --color-brand: var(--color-sky-400);
+  --color-resize-handle: var(--color-sky-500);
+  /* 未读提醒不能复用 brand：Zai 的黑白品牌色会丢失 Sky 提醒色。 */
+  --color-workspace-admission-unread: var(--color-sky-500);
+  /* Composer 语音输入录音胶囊：按设计稿取 sky 色系十六进制值（浅色底色 Sky 100、波形 Sky 600）。
+     不引用 var(--color-sky-*)：Tailwind 4 的 sky 色板是 oklch，渲染值与设计稿有偏差（如 sky-600 为 #0084d1）。 */
+  --color-voice-input-surface: #e0f2fe;
+  --color-voice-input-wave: #0284c7;
   --color-icon-blue: var(--color-terminal-bright-blue);
   --color-icon-purple: var(--color-terminal-bright-magenta);
   --color-trajectory-user: #2563eb;
@@ -200,8 +295,8 @@ html[data-document-hidden] *::after {
   --color-trajectory-reasoning: #7c3aed;
   --color-trajectory-tool-call: #d97706;
   --color-trajectory-tool-result: #0284c7;
-  /* Instrumented rendering for the workflow causal graph (docs/dynamic-workflow/presentation.md):
-   * rules weaker than --color-border; ticks and idle rails repeat ~40x per graph and 10% accrues to haze. */
+  /* 工作流因果图仪表化渲染（docs/dynamic-workflow/presentation.md）：
+   * rule 比 --color-border 更弱——刻度与空闲轨道每图重复约 40 次，10% 会积成灰雾。 */
   --color-workflow-rule: color-mix(in oklab, var(--color-neutral-950) 5.5%, transparent);
   --color-workflow-trace: color-mix(in oklab, var(--color-neutral-950) 30%, transparent);
   --color-workflow-trace-strong: color-mix(in oklab, var(--color-neutral-950) 55%, transparent);
@@ -216,13 +311,14 @@ html[data-document-hidden] *::after {
   --color-panel: var(--color-neutral-100);
   --color-sidebar: var(--color-neutral-100);
   --color-surface: color-mix(in oklab, var(--color-neutral-950) 3%, transparent);
+  --color-user-message-bubble: color-mix(in oklab, var(--color-neutral-950) 5%, transparent);
   --color-surface-hover: color-mix(in oklab, var(--color-neutral-950) 5%, transparent);
   --color-markdown-inline-code: var(--color-tag);
   --color-card: var(--color-white);
   --color-card-selected: var(--color-neutral-200);
   --color-card-border: var(--color-border);
   --color-popover: var(--color-white);
-  /* Fix: floating layers already use text-popover-foreground; a missing variable left dark-theme log popovers inheriting black text. */
+  /* 修复：浮层组件已使用 text-popover-foreground，但变量缺失会让暗色主题日志浮层继承黑色文本。 */
   --color-popover-foreground: var(--color-foreground);
   --color-popover-header: var(--color-neutral-100);
   --color-popover-border: var(--color-border);
@@ -253,14 +349,14 @@ html[data-document-hidden] *::after {
   --color-terminal-bright-magenta: var(--color-fuchsia-500);
   --color-terminal-bright-cyan: var(--color-cyan-500);
   --color-terminal-bright-white: var(--color-neutral-950);
-  /* App usage charts use a dedicated palette; reusing terminal ANSI colors piled saturated red/yellow/green. */
+  /* 应用用量图表使用独立色板，避免复用终端 ANSI 色造成红黄绿高饱和堆叠。 */
   --color-usage-chart-1: var(--color-sky-600);
   --color-usage-chart-2: var(--color-teal-600);
   --color-usage-chart-3: var(--color-violet-600);
   --color-usage-chart-4: var(--color-rose-500);
   --color-usage-chart-5: var(--color-indigo-500);
   --color-usage-chart-6: var(--color-cyan-600);
-  /* Context breakdown uses a single blue ramp near the reference UI, keeping tiny popovers free of saturated rainbow. */
+  /* Context breakdown 使用接近参考 UI 的单一蓝色阶，避免小弹窗里出现高饱和彩虹色。 */
   --color-context-breakdown-1: var(--color-sky-600);
   --color-context-breakdown-2: var(--color-sky-500);
   --color-context-breakdown-3: var(--color-sky-400);
@@ -268,7 +364,7 @@ html[data-document-hidden] *::after {
   --color-context-breakdown-5: var(--color-sky-200);
   --color-context-breakdown-6: var(--color-sky-100);
   --color-context-breakdown-7: color-mix(in oklab, var(--color-sky-100) 72%, var(--color-white));
-  /* Bugfix: the heatmap reused brand, which under the Zai theme is black/white and cannot carry the sky semantic. */
+  /* Bugfix: 热力图之前复用 brand 色，Zai 主题下 brand 是黑/白，无法保持 sky 语义。 */
   --color-usage-heatmap-0: color-mix(in oklab, var(--color-sky-500) 0%, var(--color-surface));
   --color-usage-heatmap-1: color-mix(in oklab, var(--color-sky-500) 18%, var(--color-surface));
   --color-usage-heatmap-2: color-mix(in oklab, var(--color-sky-500) 36%, var(--color-surface));
@@ -287,8 +383,13 @@ html[data-document-hidden] *::after {
   --color-interaction-ask-fill: color-mix(in oklab, var(--color-green-500) 20%, transparent);
   --color-interaction-confirmation-surface: var(--color-green-50);
   --color-interaction-confirmation-foreground: var(--color-green-700);
+  --color-success-surface: var(--color-green-50);
+  --color-success-surface-foreground: var(--color-green-700);
+  --color-progress-surface: var(--color-blue-50);
+  --color-progress-surface-foreground: var(--color-blue-700);
   --color-foreground: var(--color-neutral-700);
-  --color-foreground-subtle: color-mix(in oklab, var(--color-neutral-700) 60%, transparent);
+  --color-foreground-subtle: color-mix(in oklab, var(--color-neutral-700) 70%, transparent);
+  --color-remote-foreground-muted: #595959;
   --color-foreground-subtlest: color-mix(in oklab, var(--color-neutral-700) 40%, transparent);
   --lucide-subtlest-opacity: 0.4;
   --color-foreground-inverse: var(--color-white);
@@ -301,6 +402,10 @@ html[data-document-hidden] *::after {
   --color-warning: var(--color-yellow-600);
   --color-feedback-privacy-hint: var(--color-yellow-600);
   --color-warning-foreground: var(--color-foreground-inverse);
+  --color-warning-surface: color-mix(in srgb, var(--color-warning) 12%, transparent);
+  --color-warning-surface-foreground: var(--color-yellow-800);
+  --color-destructive-surface: color-mix(in srgb, var(--color-destructive) 10%, transparent);
+  --color-destructive-surface-foreground: var(--color-red-800);
   --color-diff-added: var(--color-green-600);
   --color-diff-added-foreground: var(--color-foreground-inverse);
   --color-diff-removed: var(--color-red-600);
@@ -319,6 +424,15 @@ html[data-document-hidden] *::after {
   --color-tooltip-tag: var(--color-neutral-200);
   --color-tooltip-tag-foreground: color-mix(in oklab, var(--color-neutral-950) 60%, transparent);
   --color-tag: var(--color-neutral-200);
+  --color-remote-ssh-surface: var(--color-sky-50);
+  --color-remote-ssh-foreground: var(--color-sky-700);
+  --color-remote-ssh-border: var(--color-sky-200);
+  --color-remote-wsl-surface: var(--color-green-50);
+  --color-remote-wsl-foreground: var(--color-green-700);
+  --color-remote-wsl-border: var(--color-green-200);
+  --color-remote-docker-surface: var(--color-violet-50);
+  --color-remote-docker-foreground: var(--color-violet-700);
+  --color-remote-docker-border: var(--color-violet-200);
   --color-file-node: color-mix(in oklab, var(--color-sky-600) 14%, transparent);
   --color-file-node-hover: color-mix(in oklab, var(--color-sky-600) 20%, transparent);
   --color-file-node-foreground: var(--color-sky-600);
@@ -348,6 +462,11 @@ html[data-document-hidden] *::after {
   --color-background-alt: color-mix(in oklab, var(--color-neutral-800) 60%, transparent);
   --color-background-win-alt: var(--color-neutral-800);
   --color-brand: var(--color-sky-500);
+  --color-resize-handle: var(--color-sky-400);
+  --color-workspace-admission-unread: var(--color-sky-400);
+  /* 深色主题：设计稿底色 Sky 950、波形 Sky 300 */
+  --color-voice-input-surface: #082f49;
+  --color-voice-input-wave: #7dd3fc;
   --color-trajectory-user: #60a5fa;
   --color-trajectory-assistant: #2dd4bf;
   --color-trajectory-reasoning: #a78bfa;
@@ -367,6 +486,7 @@ html[data-document-hidden] *::after {
   --color-panel: var(--color-neutral-900);
   --color-sidebar: var(--color-neutral-950);
   --color-surface: color-mix(in oklab, var(--color-white) 5%, transparent);
+  --color-user-message-bubble: color-mix(in oklab, var(--color-white) 8%, transparent);
   --color-surface-hover: color-mix(in oklab, var(--color-white) 10%, transparent);
   --color-card: var(--color-neutral-800);
   --color-card-selected: var(--color-neutral-700);
@@ -441,8 +561,13 @@ html[data-document-hidden] *::after {
     transparent
   );
   --color-interaction-confirmation-foreground: var(--color-green-300);
+  --color-success-surface: color-mix(in oklab, var(--color-green-950) 45%, transparent);
+  --color-success-surface-foreground: var(--color-green-300);
+  --color-progress-surface: var(--color-blue-950);
+  --color-progress-surface-foreground: var(--color-blue-300);
   --color-foreground: var(--color-neutral-200);
   --color-foreground-subtle: color-mix(in oklab, var(--color-neutral-200) 60%, transparent);
+  --color-remote-foreground-muted: #b3b3b3;
   --color-foreground-subtlest: color-mix(in oklab, var(--color-neutral-200) 30%, transparent);
   --lucide-subtlest-opacity: 0.3;
   --color-foreground-inverse: var(--color-white);
@@ -455,6 +580,10 @@ html[data-document-hidden] *::after {
   --color-warning: var(--color-yellow-500);
   --color-feedback-privacy-hint: var(--color-yellow-300);
   --color-warning-foreground: var(--color-foreground-inverse);
+  --color-warning-surface: color-mix(in srgb, var(--color-warning) 16%, transparent);
+  --color-warning-surface-foreground: var(--color-yellow-400);
+  --color-destructive-surface: color-mix(in srgb, var(--color-destructive) 16%, transparent);
+  --color-destructive-surface-foreground: var(--color-red-300);
   --color-diff-added: var(--color-green-500);
   --color-diff-added-foreground: var(--color-foreground-inverse);
   --color-diff-removed: var(--color-red-500);
@@ -473,6 +602,15 @@ html[data-document-hidden] *::after {
   --color-tooltip-tag: var(--color-neutral-800);
   --color-tooltip-tag-foreground: color-mix(in oklab, var(--color-neutral-50) 60%, transparent);
   --color-tag: var(--color-neutral-700);
+  --color-remote-ssh-surface: color-mix(in oklab, var(--color-sky-500) 18%, transparent);
+  --color-remote-ssh-foreground: var(--color-sky-300);
+  --color-remote-ssh-border: var(--color-sky-700);
+  --color-remote-wsl-surface: color-mix(in oklab, var(--color-green-500) 18%, transparent);
+  --color-remote-wsl-foreground: var(--color-green-300);
+  --color-remote-wsl-border: var(--color-green-700);
+  --color-remote-docker-surface: color-mix(in oklab, var(--color-violet-500) 18%, transparent);
+  --color-remote-docker-foreground: var(--color-violet-300);
+  --color-remote-docker-border: var(--color-violet-700);
   --color-file-node: color-mix(in oklab, var(--color-sky-400) 18%, transparent);
   --color-file-node-hover: color-mix(in oklab, var(--color-sky-400) 24%, transparent);
   --color-file-node-foreground: var(--color-sky-300);
@@ -496,6 +634,7 @@ html[data-document-hidden] *::after {
 }
 
 .theme-zai-light {
+  --shadow-composer-soft: 0 1px 3px rgb(0 0 0 / 4%), 0 6px 18px rgb(0 0 0 / 4%);
   --animated-gradient-text-strong: rgba(13, 13, 13, 1);
   --animated-gradient-text-soft: rgba(13, 13, 13, 0.22);
   --color-background: #f8f8f8;
@@ -521,6 +660,7 @@ html[data-document-hidden] *::after {
   --color-panel: #ffffff;
   --color-sidebar: #f0f0f0;
   --color-surface: rgba(13, 13, 13, 0.03);
+  --color-user-message-bubble: rgba(13, 13, 13, 0.05);
   --color-surface-hover: rgba(13, 13, 13, 0.05);
   --color-card: #ffffff;
   --color-card-selected: var(--color-input);
@@ -587,9 +727,14 @@ html[data-document-hidden] *::after {
   --color-interaction-ask-fill: rgba(70, 191, 114, 0.2);
   --color-interaction-confirmation-surface: #eaf7ee;
   --color-interaction-confirmation-foreground: #166b32;
-  --color-foreground: var(--color-neutral-800);
-  --color-foreground-subtle: color-mix(in oklab, var(--color-neutral-800) 60%, transparent);
-  --color-foreground-subtlest: color-mix(in oklab, var(--color-neutral-800) 40%, transparent);
+  --color-success-surface: #eaf7ee;
+  --color-success-surface-foreground: #166b32;
+  --color-progress-surface: var(--color-blue-50);
+  --color-progress-surface-foreground: var(--color-blue-700);
+  --color-foreground: var(--color-neutral-900);
+  --color-foreground-subtle: color-mix(in oklab, var(--color-neutral-900) 70%, transparent);
+  --color-remote-foreground-muted: #595959;
+  --color-foreground-subtlest: color-mix(in oklab, var(--color-neutral-900) 40%, transparent);
   --lucide-subtlest-opacity: 0.4;
   --color-foreground-inverse: #ffffff;
   --color-success: #1e8a3e;
@@ -601,6 +746,10 @@ html[data-document-hidden] *::after {
   --color-warning: #e07b00;
   --color-feedback-privacy-hint: var(--color-yellow-600);
   --color-warning-foreground: #ffffff;
+  --color-warning-surface: color-mix(in srgb, var(--color-warning) 12%, transparent);
+  --color-warning-surface-foreground: #914e00;
+  --color-destructive-surface: color-mix(in srgb, var(--color-destructive) 10%, transparent);
+  --color-destructive-surface-foreground: #b42020;
   --color-diff-added: #1e8a3e;
   --color-diff-added-foreground: #ffffff;
   --color-diff-removed: #e03131;
@@ -619,6 +768,15 @@ html[data-document-hidden] *::after {
   --color-tooltip-tag: #e6e6e6;
   --color-tooltip-tag-foreground: #5c5c5c;
   --color-tag: #e6e6e6;
+  --color-remote-ssh-surface: #ebf4ff;
+  --color-remote-ssh-foreground: #0867ce;
+  --color-remote-ssh-border: #bad9ff;
+  --color-remote-wsl-surface: #eaf7ee;
+  --color-remote-wsl-foreground: #166b32;
+  --color-remote-wsl-border: #b7e0c2;
+  --color-remote-docker-surface: #f2efff;
+  --color-remote-docker-foreground: #6047b4;
+  --color-remote-docker-border: #d4caff;
   --color-file-node: rgba(26, 112, 184, 0.1);
   --color-file-node-hover: rgba(26, 112, 184, 0.16);
   --color-file-node-foreground: #1a70b8;
@@ -667,6 +825,7 @@ html[data-document-hidden] *::after {
   --color-panel: #202020;
   --color-sidebar: #161616;
   --color-surface: rgba(255, 255, 255, 0.05);
+  --color-user-message-bubble: rgba(255, 255, 255, 0.08);
   --color-surface-hover: rgba(255, 255, 255, 0.1);
   --color-card: #2b2b2b;
   --color-card-selected: var(--color-input);
@@ -733,8 +892,13 @@ html[data-document-hidden] *::after {
   --color-interaction-ask-fill: rgba(70, 191, 114, 0.24);
   --color-interaction-confirmation-surface: rgba(70, 191, 114, 0.16);
   --color-interaction-confirmation-foreground: #87d9a4;
-  --color-foreground: var(--color-neutral-300);
+  --color-success-surface: rgba(70, 191, 114, 0.16);
+  --color-success-surface-foreground: #87d9a4;
+  --color-progress-surface: rgba(70, 130, 240, 0.16);
+  --color-progress-surface-foreground: var(--color-blue-300);
+  --color-foreground: var(--color-neutral-100);
   --color-foreground-subtle: color-mix(in oklab, var(--color-neutral-300) 60%, transparent);
+  --color-remote-foreground-muted: #b3b3b3;
   --color-foreground-subtlest: color-mix(in oklab, var(--color-neutral-300) 30%, transparent);
   --lucide-subtlest-opacity: 0.3;
   --color-foreground-inverse: #000000;
@@ -743,11 +907,15 @@ html[data-document-hidden] *::after {
   --color-idle-task: #7b5ce5;
   --color-idle-task-surface: #160d38;
   --color-destructive: #ff5c5c;
-  /* Fix rationale: Zai Dark once set destructive foreground black, clashing with the fixed white-on-red danger button. */
+  /* 修复原因：Zai Dark 曾把 destructive 前景设为黑色，与红色危险按钮的固定白字设计冲突。 */
   --color-destructive-foreground: #ffffff;
   --color-warning: #ff8a30;
   --color-feedback-privacy-hint: var(--color-yellow-300);
   --color-warning-foreground: #000000;
+  --color-warning-surface: color-mix(in srgb, var(--color-warning) 16%, transparent);
+  --color-warning-surface-foreground: #ffa159;
+  --color-destructive-surface: color-mix(in srgb, var(--color-destructive) 16%, transparent);
+  --color-destructive-surface-foreground: #ff8585;
   --color-diff-added: #46bf72;
   --color-diff-added-foreground: #000000;
   --color-diff-removed: #ff5c5c;
@@ -766,6 +934,15 @@ html[data-document-hidden] *::after {
   --color-tooltip-tag: #363636;
   --color-tooltip-tag-foreground: #adadad;
   --color-tag: #363636;
+  --color-remote-ssh-surface: rgba(64, 153, 255, 0.16);
+  --color-remote-ssh-foreground: #8fc0ff;
+  --color-remote-ssh-border: rgba(64, 153, 255, 0.42);
+  --color-remote-wsl-surface: rgba(70, 191, 114, 0.16);
+  --color-remote-wsl-foreground: #87d9a4;
+  --color-remote-wsl-border: rgba(70, 191, 114, 0.42);
+  --color-remote-docker-surface: rgba(159, 132, 255, 0.16);
+  --color-remote-docker-foreground: #bfaaff;
+  --color-remote-docker-border: rgba(159, 132, 255, 0.42);
   --color-file-node: rgba(112, 174, 224, 0.16);
   --color-file-node-hover: rgba(112, 174, 224, 0.22);
   --color-file-node-foreground: #8fc5ef;
@@ -789,9 +966,9 @@ html[data-document-hidden] *::after {
 }
 
 /*
- * Fix rationale: only the task list had a custom scrollbar; panels, dropdowns and code areas kept the
- * OS default, so one UI showed mixed weights, radii and track grounds. Promoting this transparent-track
- * rounded-thumb set to the global native scrollbar keeps desktop/web and light/dark uniform.
+ * 修复原因：之前只有 task 列表单独定制了滚动条，其他面板、下拉列表、代码区仍然保留系统默认样式，
+ * 同一套界面里会出现粗细、圆角和轨道背景都不一致的问题。这里把这套透明轨道 + 圆角 thumb
+ * 提升成全局原生滚动条样式，让 desktop/web、明暗主题下的视觉表现保持统一。
  */
 * {
   scrollbar-width: auto;
@@ -821,8 +998,8 @@ html[data-document-hidden] *::after {
 }
 
 /*
- * Fix rationale: xterm's own viewport picks up the global scrollbar styling, showing a second bar at the
- * terminal's right. Scrolling stays inside xterm; hide the native bar so the pane carries no extra chrome.
+ * 修复原因：xterm 自己的 viewport 会吃到全局滚动条样式，在终端右侧露出一条独立滚动条。
+ * 终端滚动仍交给 xterm 内部处理，这里只隐藏原生滚动条，避免终端面板出现额外视觉噪音。
  */
 .terminal-xterm-shell .xterm-viewport {
   scrollbar-width: none;
@@ -835,9 +1012,9 @@ html[data-document-hidden] *::after {
 }
 
 /*
- * Fix rationale: pptx slides render at intrinsic size and scale via transform, and slight overflow from
- * text boxes hit the global scrollbar styling, showing bars inside the slide. Slides have no user
- * scrolling, so hide native scrollbars across the render surface.
+ * 修复原因：pptx 幻灯片按固有尺寸渲染后用 transform 缩放展示，文本框等内部元素的轻微溢出
+ * 会命中上面的全局滚动条样式，在幻灯片内部露出滚动条。幻灯片内容不存在用户滚动交互，
+ * 这里整体隐藏渲染表面内部的原生滚动条。
  */
 [data-zcode-pptx-render-surface] * {
   scrollbar-width: none;
@@ -880,51 +1057,18 @@ html[data-document-hidden] *::after {
     backface-visibility: hidden;
   }
 
+  .animated-gradient-text-foreground {
+    --animated-gradient-text-strong: var(--color-foreground);
+  }
+
   .animated-gradient-text-subtle {
     --animated-gradient-text-strong: var(--color-foreground-subtle);
   }
 
   .highspeed-animated-gradient-text .animated-gradient-text {
-    /* Bug root cause: accelerated turns changed only the time copy; thinking and tools kept the normal sweep color. */
+    /* Bug 根因：accelerated turn 只改了工时文案，内部思考和工具仍继承普通扫光色。 */
     --animated-gradient-text-strong: var(--color-icon-purple);
     --animated-gradient-text-soft: color-mix(in srgb, var(--color-icon-purple) 22%, transparent);
-  }
-
-  .cua-group-gradient-text {
-    display: inline-block;
-    background: linear-gradient(
-      90deg,
-      var(--animated-gradient-text-strong) 0%,
-      var(--animated-gradient-text-soft) 40%,
-      var(--animated-gradient-text-soft) 60%,
-      var(--animated-gradient-text-strong) 100%
-    );
-    background-size: 200% 100%;
-    background-clip: text;
-    -webkit-background-clip: text;
-    color: transparent;
-    -webkit-text-fill-color: transparent;
-    animation: cua-group-gradient-flow 1s linear infinite;
-    animation-delay: 0.5s;
-    will-change: background-position;
-    transform: translateZ(0);
-    backface-visibility: hidden;
-  }
-
-  @keyframes cua-group-gradient-flow {
-    0% {
-      background-position: 100% 0;
-    }
-
-    100% {
-      background-position: -100% 0;
-    }
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .cua-group-gradient-text {
-      animation: none;
-    }
   }
 
   @keyframes gradient-flow {
@@ -942,7 +1086,7 @@ html[data-document-hidden] *::after {
   }
 }
 
-/* Indeterminate sweep for the tool summary row's thin progress bar (ToolCallProgressIndicator, batch three R7). */
+/* 工具摘要行细进度条的 indeterminate 扫光（ToolCallProgressIndicator，第三批 R7）。 */
 .tool-call-progress-indeterminate {
   animation: tool-call-progress-indeterminate 1.2s ease-in-out infinite;
 }
@@ -962,6 +1106,24 @@ html[data-document-hidden] *::after {
     animation: none;
     left: 0;
     width: 100%;
+  }
+}
+
+@keyframes zcode-turn-navigator-enter {
+  from {
+    opacity: 0;
+    transform: translateX(-6px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .zcode-turn-navigator-enter {
+    animation: zcode-turn-navigator-enter 180ms ease-out;
   }
 }
 
@@ -1028,36 +1190,69 @@ html[data-document-hidden] *::after {
   }
 }
 
-@keyframes zcode-stream-marker-in {
-  0% {
-    color: transparent;
-  }
+/* 流式动效统一口径。DESIGN.md 的 Motion 要求 fast / low-drama，
+   逐词浮现尤其不能长：900ms 会让后面的词压着前面的还没淡完，叠成一片糊。
+   Bugfix：逐词最初和整块入场共用 180ms + cubic-bezier(0.16, 1, 0.3, 1)。这条曲线开头极陡，
+   词出现后第一帧（30ms）就到 69% 不透明，同时处在渐变中的词只有 1–2 帧，肉眼看就是直接出现。
+   逐词浮现要靠尾部好几帧的词处在不同透明度，形成渐隐的尾巴才看得出来，所以逐词单独用
+   300ms + ease-out（低于 90% 不透明的约 7 帧）；整块入场是一次性的，保留原来的急起曲线。 */
+:root {
+  --zcode-reveal-duration: 300ms;
+  --zcode-reveal-ease: ease-out;
+  --zcode-enter-duration: 260ms;
+  --zcode-enter-ease: cubic-bezier(0.16, 1, 0.3, 1);
+}
 
-  100% {
-    color: var(--color-foreground-subtlest);
+/* 逐字 / 逐词浮现。只动 opacity：文本从第一帧起就占满最终位置，高度恒定，
+   不触发 ResizeObserver，也就不会撞进虚拟滚动测高和底部跟随。
+   刻意不加 will-change：每个单元一个 span，提升合成层反而拖垮长消息。
+   排期写在 --zcode-reveal-delay 上（跨帧的浮现时钟，见 message.tsx 的 planRevealSchedule）。
+   Bugfix：最初用 @keyframes 绑在新词上，但词在下一帧（30ms）就从 new 变成 settled，
+   选择器不再命中，动画被立即移除，淡入只播了一帧。transition 只要 transition-property
+   仍含 opacity 就会跑完，所以 settled 也保留同一条 transition；@starting-style 只作用于
+   元素首次挂载，new 只决定挂载时是否从透明开始。 */
+[data-zcode-reveal] {
+  transition: opacity var(--zcode-reveal-duration) var(--zcode-reveal-ease)
+    var(--zcode-reveal-delay, 0ms);
+}
+
+@starting-style {
+  [data-zcode-reveal="new"] {
+    opacity: 0;
+  }
+}
+
+/* 列表圆点 / 序号是 li::marker 伪元素，包不到 span；::marker 不支持 opacity，所以过渡 color。
+   Bugfix：2026-06 曾用 keyframes 做过圆点淡入，重写打字机时一起删掉，之后圆点一直随 li 挂载直接出现。
+   这里沿用正文同一套 transition + @starting-style：属性从 new 变成 settled 时过渡不被取消
+   （Electron 44.7 / Chrome 152 探针实测）。unlayered 的 @starting-style 能盖过 Tailwind 分层的
+   marker:text-foreground-subtlest，颜色从透明插值到它，中间不会先变黑。
+   延迟用单独的变量名：li 上的值不能被里面 settled 的字继承。时长与正文共用 --zcode-reveal-duration。 */
+[data-zcode-reveal-marker]::marker {
+  transition: color var(--zcode-reveal-duration) var(--zcode-reveal-ease)
+    var(--zcode-reveal-marker-delay, 0ms);
+}
+
+@starting-style {
+  [data-zcode-reveal-marker="new"]::marker {
+    color: transparent;
   }
 }
 
 [data-zcode-stream-animate="true"] {
-  animation: zcode-stream-text-in 900ms cubic-bezier(0.16, 1, 0.3, 1)
+  animation: zcode-stream-text-in var(--zcode-enter-duration) var(--zcode-enter-ease)
     var(--zcode-stream-animation-delay, 0ms) both;
   will-change: opacity;
 }
 
-[data-zcode-stream-marker-animate="true"]::marker {
-  animation: zcode-stream-marker-in 900ms cubic-bezier(0.16, 1, 0.3, 1)
-    var(--zcode-stream-animation-delay, 0ms) both;
-}
-
-[data-zcode-tool-stream-animate="true"],
 [data-zcode-chat-loading-animate="true"] {
-  animation: zcode-stream-text-in 900ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: zcode-stream-text-in var(--zcode-enter-duration) var(--zcode-enter-ease) both;
   will-change: opacity;
 }
 
-/* Bugfix: Radix Collapsible writes inline animation-name:none while measuring the closed height. The
-   assistant history auto-finish-collapse must keep animating height through the delayed unmount, so
-   override the inline style with !important, scoped to the explicitly marked collapse window. */
+/* Bugfix: Radix Collapsible 在测量 closed 高度时会写入 inline animation-name:none。
+   assistant 历史区自动结束收起需要在延迟卸载期间继续播放高度动画，
+   所以这里用 !important 覆盖 Radix 的 inline style，只作用于显式标记的收起窗口。 */
 [data-zcode-collapsible-animate-close="true"][data-state="closed"] {
   animation: zcode-collapsible-up 300ms ease-in-out forwards !important;
 }
@@ -1087,9 +1282,12 @@ html[data-document-hidden] *::after {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  [data-zcode-reveal],
+  [data-zcode-reveal-marker]::marker {
+    transition: none;
+  }
+
   [data-zcode-stream-animate="true"],
-  [data-zcode-stream-marker-animate="true"]::marker,
-  [data-zcode-tool-stream-animate="true"],
   [data-zcode-chat-loading-animate="true"],
   [data-zcode-collapsible-animate-close="true"][data-state="closed"],
   [data-zcode-collapsible-animate-close="true"][data-state="closed"] > * {
@@ -1097,9 +1295,8 @@ html[data-document-hidden] *::after {
   }
 }
 
-/* Feedback animation for like/dislike selection, in the WeChat/X mold: icon bounce plus a tiny particle
-   burst, nothing more. Particles are box-shadows on ::after following currentColor, so zero extra DOM
-   and no new colors. */
+/* 点赞/点踩选中时的反馈动画：参考微信/X 的做法，只做图标回弹 + 细小粒子飞散两段，
+   粒子用 box-shadow 画在 ::after 上且跟随 currentColor，零额外 DOM、不引入新颜色。 */
 .zcode-reaction-burst {
   position: relative;
   display: inline-flex;
@@ -1277,9 +1474,8 @@ html[data-document-hidden] *::after {
 }
 
 /*
- * Bugfix: generic animate-pulse only faded a 14px SVG on a 2s cycle, so running read as frozen. The
- * dedicated breathing animation sits on the icon wrapper and moves opacity and scale together, making
- * the running state perceptible.
+ * Bugfix: 通用 animate-pulse 只让 14px 的 SVG 以 2 秒周期改变透明度，运行时虽然处于 running，
+ * 但视觉上几乎像静止。把专用呼吸动画挂到图标外层，同时改变透明度和缩放，确保操作状态可感知。
  */
 @keyframes browser-use-operation-breathe {
   0%,
@@ -1301,9 +1497,8 @@ html[data-document-hidden] *::after {
 }
 
 /*
- * While Browser Use runs, a resize dims the webview guest so the notice never floats alone over a busy
- * page. The filter adds no click shield and the address bar lives outside the node: automation and user
- * control stay live.
+ * Browser Use 执行期间发生 resize 时，直接降低 webview guest 的亮度，让提示不会只浮在复杂网页上。
+ * filter 不增加点击遮罩，地址栏也不在该节点内，因此自动操作与用户控制仍保持可用。
  */
 .browser-use-viewport {
   transition: filter 160ms ease-out;
@@ -1368,22 +1563,20 @@ html[data-document-hidden] *::after {
   border-radius: 0.5rem;
 }
 
-/* Bug: marquee text fading only on the right hard-clips at the left edge. */
+/* Bug 原因：走马灯文字从两侧进出时只保留右侧渐隐，左边缘会出现硬切。 */
 @media (hover: hover) and (prefers-reduced-motion: no-preference) {
   .task-title-marquee:hover .task-title-marquee-track {
     will-change: transform;
   }
 }
 
-/* Workflow graph, the travelled edge (docs/dynamic-workflow/presentation.md "Rails and arcs"): the edge
- * control flow took into the running station stays lit and still. It speaks of the past; motion belongs
- * to the running lamp (wf-beat below). The light is the lamp color, brightest at the lamp and fading
- * back along the direction of travel, as if the lamp lit the road it came by; the earlier warning dashes
- * crawling along the edge read as still en route.
- * A flat rail is a border; the light layers on ::after at 1.5px, round caps, transparent from the far end
- * to full at 80%, overshooting the rail end 4px to meet the halo. Edges inside SVG (arcs, fork/merge
- * curves, spine curves) get a .wf-lit path from WorkflowMarchLight with a gradient laid along the stroke.
- * All ink is static; reduced-motion needs no change. */
+/* 工作流图·行进边（docs/dynamic-workflow/presentation.md「Rails and arcs」）：控制流进入正在运行的站所走的
+ * 那条边**亮着、不动**——它说的是过去（控制流走了这条边），动作属于正在运行的灯（下面的 wf-beat）。
+ * 光是灯的颜色，在灯那一头最亮、朝控制流来的方向淡去，像灯照亮了自己来的路。之前是一条沿边滚动的
+ * 警示色虚线，读起来像「还在从上一站往这一站赶路」。
+ * 平轨道是一条 border，光叠在 ::after 上：1.5px、圆头，从远端的全透明到 80% 处的满色，右端越过轨道
+ * 末端 4px 好贴到光晕上。SVG 里的边（弧、分叉与汇合曲线、脊线的曲线）由 WorkflowMarchLight.tsx 画一条
+ * .wf-lit 路径，描边是沿路径首尾铺的渐变。全是静止的墨，reduced-motion 下无需改动。 */
 .wf-rail-march::after {
   content: "";
   position: absolute;
@@ -1400,11 +1593,10 @@ html[data-document-hidden] *::after {
   stroke-linecap: round;
 }
 
-/* Stream rail (docs/dynamic-workflow/presentation.md "Stream rails"): on the header row the border goes
- * transparent and ::before draws the line, a 22px gap at center for the three chevrons
- * (WorkflowStreamChevrons.tsx). The line never moves or glows; streaming chevrons light in flow order
- * (wf-stream-flow, 0.15s apart), the only motion allowed on an edge because it says exactly that
- * something is en route right now. reduced-motion rests at full color. */
+/* 流轨（docs/dynamic-workflow/presentation.md「Stream rails」）：站头行上的流轨把 border 变透明，线改由
+ * ::before 画，正中留出 22px 的缺口给三枚 chevron（WorkflowStreamChevrons.tsx）。线本身不动、不亮；
+ * 正在流的 chevron 沿流向依次亮起（wf-stream-flow，每枚相隔 0.15s）——这是边上唯一允许的动作，因为
+ * 它说的正是「东西此刻正从上一站往下一站走」。reduced-motion 下停在满色。 */
 .wf-rail-stream {
   border-top-color: transparent;
 }
@@ -1438,11 +1630,9 @@ html[data-document-hidden] *::after {
   }
 }
 
-/* Sidebar spine (docs/dynamic-workflow/presentation.md "The spine"): the travelled stretch is two 1.5px
- * bars with a gradient picked by data-rail-position. The lower half of the previous section fades in to
- * 70%, the upper half of the running section rises 70% to full and stays lit into the lamp, and full
- * crossing a whole section is flat 70%. The spine lamp shares wf-lamp-running with the card and pulses
- * in step. */
+/* 侧栏脊线（docs/dynamic-workflow/presentation.md「The spine」）：行进段是两截 1.5px 的竖条，按
+ * data-rail-position 选渐变——上一节的下半截从透明淡入到七成，运行那一节的上半截从七成涨到满、一直亮进
+ * 灯里，整节穿过的 full 是平的七成。脊线的灯与卡上的灯同一个类（wf-lamp-running），一起搏动。 */
 .wf-spine-march[data-rail-position="below"] {
   background: linear-gradient(
     180deg,
@@ -1461,17 +1651,16 @@ html[data-document-hidden] *::after {
   background: color-mix(in oklab, var(--color-warning) 70%, transparent);
 }
 
-/* Workflow timeline motion vocabulary (docs/dynamic-workflow/presentation.md "The pill"): four durations,
- * one curve, shared by card, confirmation window and sidebar list. Arrive/pop/expand/word-swap touch only
- * opacity and transform; lamp and ink touch only color; layout properties never move. reduced-motion
- * zeroes everything and loops rest on their final frame. */
+/* 工作流时间线·运动词汇（docs/dynamic-workflow/presentation.md「The pill」）：四个时长
+ * 一条曲线，卡片、确认窗与侧栏清单共用。到场 / 弹入 / 展开 / 换词只动 opacity 与 transform，
+ * 灯与墨迹只动颜色；从不动布局属性。reduced-motion 下全部归零，循环停在静止帧。 */
 .wf-motion {
   --wf-t-fast: 120ms;
   --wf-t-base: 160ms;
   --wf-t-enter: 200ms;
   --wf-t-ink: 320ms;
   --wf-ease: cubic-bezier(0.22, 0.61, 0.36, 1);
-  /* The running lamp heartbeat period; spine and card share it. */
+  /* 正在运行的灯的心跳周期；脊线与卡共用。 */
   --wf-beat: 1.6s;
 }
 .wf-pill {
@@ -1503,7 +1692,7 @@ html[data-document-hidden] *::after {
   box-shadow: inset 0 0 0 1px
     color-mix(in oklab, var(--wf-avatar, var(--color-border-hover)) 35%, transparent);
 }
-/* Agent pills signal hover with ground color alone; a colored border would outshout the status hierarchy. */
+/* 代理胶囊仅用底色反馈悬停，避免彩色描边抢占状态层级。 */
 .wf-agent-pill:hover {
   box-shadow: none;
 }
@@ -1526,9 +1715,8 @@ html[data-document-hidden] *::after {
   transform: none;
   color: var(--color-foreground-subtle);
 }
-/* Artifact pill square tile (the artifact-pill postscript): ink gray; hover lifts it to the hover color
- * and the glyph to foreground. No avatar-style scaling, because the shape says what and refuses to steal
- * the color job of saying who. */
+/* 产物药丸的方形瓦片（追记「产物药丸」）：墨灰，悬停时抬到 hover 色、字形转前景色；不像头像那样
+ * 放大——形状说「什么」，不抢颜色说「谁」的戏。 */
 .wf-pill-tile {
   transition:
     background-color var(--wf-t-base) var(--wf-ease),
@@ -1539,7 +1727,7 @@ html[data-document-hidden] *::after {
   background-color: var(--color-hover);
   color: var(--color-foreground);
 }
-/* In the tail slot the arrow replaces the status mark: mark out, arrow in, one cell, one beat. */
+/* 尾槽里 ↗ 顶替状态标记：标记缩出、箭头缩入，同一格、同一拍。 */
 .wf-pill-open:hover .wf-mark,
 .wf-pill-open:focus-visible .wf-mark {
   opacity: 0;
@@ -1548,9 +1736,8 @@ html[data-document-hidden] *::after {
 .wf-pill-open:active {
   transform: scale(0.985);
 }
-/* The n-more row (the five-pills-one-door postscript): three faces stacked with ground-colored rings to
- * separate them, fanning two cells on hover. It is a door, not a status, so the arrow shows without
- * hover: no status mark to yield to, and an empty tail slot reads as nothing. */
+/* 「还有 n 个」那一行（追记「五枚药丸与一扇门」）：三张脸叠成一叠、各带一圈底色描边好分开，悬停时
+ * 扇开两格。它是一扇门不是状态，所以 ↗ 不等悬停就在（没有状态标记可让位，空尾槽读作「没东西」）。 */
 .wf-more-face {
   border-radius: 35%;
   box-shadow: 0 0 0 1.5px var(--color-background);
@@ -1567,17 +1754,15 @@ html[data-document-hidden] *::after {
   opacity: 1;
   transform: none;
 }
-/* The mini meter (phase-roster postscript) tweens segment widths with the count: a few more settled. */
+/* 迷你量条（追记「阶段名册」）的段宽随计数过渡，读作「又结算了几个」。 */
 .wf-meter-seg {
   transition: flex-grow var(--wf-t-ink) var(--wf-ease);
 }
-/* Completion card artifact tiles (docs/dynamic-workflow/transcript-and-notifications.md "Artifact tiles"):
- * on hover the preview frame border lifts to the hover color, the meta row kind tile and name turn
- * foreground, and the tail arrow replaces the version. The pill grammar, with the lift on the frame
- * rather than a full ground.
- * Structure (bug note atop WorkflowArtifactTile): the preview frame is the button sibling; the button
- * ::after covers the tile to catch clicks, so the frame hover state reads the button via :has() on the
- * tile container, and the focus ring draws there too. */
+/* 完成卡的产物瓦片（docs/dynamic-workflow/transcript-and-notifications.md「Artifact tiles」）：悬停时预览框的边
+ * 抬到 hover 色、说明行的 kind 瓦片与名字转前景、尾槽里 ↗ 顶替版本号——与药丸同一套语法，
+ * 只是「抬起」落在预览框上而不是整块底色上。
+ * 结构（WorkflowArtifactTile 文件头的 Bug 原因）：预览框是按钮的**兄弟**，按钮用 ::after 铺满整张瓦片
+ * 接住点击；所以框的悬停态从瓦片容器上用 :has() 读按钮的状态，焦点环也画在容器上。 */
 .wf-tile-hit::after {
   content: "";
   position: absolute;
@@ -1617,11 +1802,10 @@ html[data-document-hidden] *::after {
 .wf-tile:has(.wf-tile-open:active) .wf-tile-frame {
   transform: scale(0.99);
 }
-/* Artifact index rows (docs/dynamic-workflow/transcript-and-notifications.md "The index"): artifacts past
- * the deliverable are lines of text, not cards. Hover or focus fills the row with surface-hover
- * (sidebar-like), the kind icon turns foreground, the tail arrow replaces the version. Pill grammar
- * without ground or border, since a text line lift is one fill. The n-more row is a door: the arrow
- * shows before hover (wf-pill-go-rest). */
+/* 产物索引的行（docs/dynamic-workflow/transcript-and-notifications.md「The index」）：交付物行之后的其余产物是一行行
+ * 文字，不是框。悬停 / 聚焦时整行填 surface-hover（像侧栏行），kind 图标转前景，尾槽里 ↗ 顶替版本号——
+ * 与药丸同一套语法，只是没有底色也没有描边：一行文字的抬起只需要一层填色。「还有 N 个」那一行是
+ * 一扇门，↗ 不等悬停就在（wf-pill-go-rest）。 */
 .wf-line {
   transition: background-color var(--wf-t-base) var(--wf-ease);
 }
@@ -1647,9 +1831,8 @@ html[data-document-hidden] *::after {
   opacity: 0;
   transform: scale(0.6);
 }
-/* The preview pane document thumbnail: laid out at 2x then scaled down, a thumbnail of the content rather
- * than a smaller UI font. The box width and height both scale up and back into the frame; width-only
- * leaves the shrunken box covering the top half with blank below. */
+/* 预览区里的文档缩略：按 2× 排版再缩到一半——是内容的缩略，不是把界面字号调小。
+ * 盒子的宽**和高**都按倍数放大再缩回框内：只放宽不放高，缩后的盒子只盖住框的上半截，下半截空白。 */
 .wf-preview-doc {
   position: absolute;
   top: 0;
@@ -1671,19 +1854,17 @@ html[data-document-hidden] *::after {
     border-color var(--wf-t-ink) var(--wf-ease),
     box-shadow var(--wf-t-base) var(--wf-ease);
 }
-/* The running lamp (presentation.md "Lamps"): a steady 3px halo plus a 1.6s heartbeat (wf-beat). The lamp
- * swells to 1.12x and settles, releasing a ring from the halo edge that fades by 8px out; the ring is a
- * second box-shadow, transparent at rest. The lamp is the page only clock-driven thing. reduced-motion
- * keeps the steady halo alone. */
+/* 正在运行的灯（presentation.md「Lamps」）：常亮的 3px 光晕，加每 1.6s 一下心跳（wf-beat）——灯鼓到 1.12 倍
+ * 再落回，同时从光晕边缘放出一圈环，涨到灯外 8px 时淡尽。环是第二层 box-shadow，静止时透明；灯是页面上
+ * 唯一在走时钟的东西。reduced-motion 下只剩常亮的光晕。 */
 .wf-lamp-running {
   box-shadow:
     0 0 0 3px color-mix(in oklab, var(--color-warning) 20%, transparent),
     0 0 0 3px transparent;
 }
-/* Holes (docs/dynamic-workflow/presentation.md "Holes on the timeline"): a waiting dashed lamp wears a
- * steady 3px warning halo, no pulse; nothing runs there, the run waits for the lead to write code. The
- * tail void stub fades rightward, the script ending unwritten. Neighbors on a fill draft line sit at 40%
- * ink: context, nothing more. */
+/* 留白（docs/dynamic-workflow/presentation.md「Holes on the timeline」）：等待中的虚线灯带 3px **常亮**的
+ * 警示色光晕——不搏动，那里没有东西在跑，run 在等主代理写代码。尾巴留白的残段向右淡出：脚本的结尾
+ * 还没写下。补全行草稿线上的邻站 40% 墨：它们只是上下文。 */
 .wf-lamp-hole-waiting {
   box-shadow: 0 0 0 3px color-mix(in oklab, var(--color-warning) 20%, transparent);
 }
@@ -1694,12 +1875,10 @@ html[data-document-hidden] *::after {
 .wf-ghost {
   opacity: 0.4;
 }
-/* The fill frame (presentation.md "Filled with phases", "The stroke"): a 1px line in rail ink, pathLength
- * 1. At rest transparent with dash offset 1; pointer or keyboard focus on the head (data-fill-on) runs the
- * offset to 0 over 420ms, one stroke from the name right end closing on the pen. On leave the whole line
- * fades 160ms and only then do offset, color and width reset, never erased backwards. The fresh two
- * seconds are an animation, not a transition: the frame mounts already lit, with no before to transition
- * from. */
+/* 补全的框（docs/dynamic-workflow/presentation.md「Filled with phases」「The stroke」）：一根 1px、轨道同墨的线，
+ * 路径 pathLength = 1。静止时透明、虚线偏移 1；指针或键盘焦点落在头上（data-fill-on）时偏移 420ms 走到 0——
+ * 一笔从名字的右端画出、收在笔上；离开时整根线 160ms 淡出，淡完才把偏移、颜色与线宽拨回去（不倒着擦掉）。
+ * 新鲜的两秒是动画而不是过渡：框在那一帧刚挂载，已经是亮的，没有「之前」可过渡。 */
 .wf-fill-frame {
   fill: none;
   stroke: var(--color-workflow-trace);
@@ -1753,7 +1932,7 @@ html[data-document-hidden] *::after {
     fill var(--wf-t-ink) var(--wf-ease),
     border-color var(--wf-t-ink) var(--wf-ease);
 }
-/* Entrance animations declare no fill: from-frame only, handing back to hover transitions when done (mark yield, press scale). */
+/* 入场动画不带 fill：只声明 from 帧，播完即交还给悬停过渡（标记让位、按下缩放）。 */
 .wf-arrive {
   animation: wf-arrive var(--wf-t-enter) var(--wf-ease);
 }
@@ -1779,7 +1958,7 @@ html[data-document-hidden] *::after {
 .wf-caret {
   animation: wf-caret 1s step-end infinite;
 }
-/* The draft pen (writing-effects postscript): the rail segment extends from the left, the lamp lands, then the name types out. */
+/* 草稿的笔（追记「书写效果」）：轨道段从左伸出、灯落地，然后名字逐字写出。 */
 .wf-rail-grow {
   transform-origin: left center;
   animation: wf-rail-grow var(--wf-t-base) var(--wf-ease);
@@ -1787,21 +1966,19 @@ html[data-document-hidden] *::after {
 .wf-land {
   animation: wf-land var(--wf-t-enter) var(--wf-ease);
 }
-/* Fill growth (presentation.md "Holes on the timeline", "Growth"): stations right of the inserted column
- * slide from minus the inserted width (--wf-slide) to layout over 320ms, ending exactly at layout, no
- * further commit. */
+/* 补全的生长（docs/dynamic-workflow/presentation.md「Holes on the timeline」的「Growth」）：插入列右侧的站
+ * 从 −插入宽度（`--wf-slide`）滑到布局位置，320ms；播完即是布局位置，无需再提交。 */
 .wf-slide {
   animation: wf-slide 320ms var(--wf-ease);
 }
-/* Run-tail digest (its own postscript): expand/collapse tweens the frame height between two values; on
- * expand pills mount and land in sequence (wf-arrive, 30ms stagger), on collapse only the height collapses. */
+/* 轮尾摘要（追记「轮尾摘要」）：展开 / 收起时外框高度在两个值之间过渡；展开时药丸挂载、依次
+ * 落地（wf-arrive + 30 ms 错位），收起时只收高度。 */
 .wf-digest-plot {
   transition: height var(--wf-t-ink) var(--wf-ease);
 }
-/* Ledges (presentation.md "Overflow: the ledge"): the timeline scrolls freely, native scrollbar hidden.
- * Folded stations fade in place (visibility flips only after 160ms; unclickable and unfocusable while
- * fading); ledge lamps scale 1.25 on hover; the 2px bottom scrollbar hides at rest and shows under the
- * pointer or while scrolling or dragging, track thickening to 4px on hover. */
+/* 边檐（docs/dynamic-workflow/presentation.md「Overflow: the ledge」）：时间线自由滚动，原生滚动条隐藏；
+ * 折到檐上的站在内容里淡出（160 ms 后 visibility 才切，淡出期间不可点也不可聚焦）；檐上的灯悬停
+ * 放大 1.25；底部 2px 滚动条静止时隐形，指针在时间线上或正在滚 / 拖时露出，悬停轨道加粗到 4px。 */
 .wf-scroller {
   scrollbar-width: none;
 }
@@ -1847,18 +2024,18 @@ html[data-document-hidden] *::after {
     animation: wf-beat var(--wf-beat, 1.6s) var(--wf-ease, ease-in-out) infinite;
   }
 }
-/* Workspace transcript (the pill visual revision): entries arrive in sequence (wf-arrive, 24ms stagger,
- * 360ms cap); section rules grow from the left; command-output tails and expanded panels drop from above;
- * the landed entry flashes its ground once and settles, once, not a persistent focus band; running verbs
- * sweep; status words swap old-out-new-in (wf-swap). Only opacity, transform and background-color move;
- * reduced-motion zeroes arrival, landing and sweep. */
+/* 工作区 transcript（docs/dynamic-workflow/presentation.md「The pill」视觉修订）：
+ * 条目依次到场（wf-arrive + 每张错 24 ms，封顶 360 ms）；章头的横线从左长出；命令输出的尾巴
+ * 与展开面板从上方落下；落点那个条目到位后底色亮一下再退回（一次，不是常驻的焦点带）；
+ * 运行中的动词扫光；状态词换值时旧词退场新词进场（wf-swap）。全部只动 opacity / transform /
+ * background-color；reduced-motion 下到场、落点与扫光都归零。 */
 .wf-ws-entry {
   transition: background-color var(--wf-t-base) var(--wf-ease);
 }
 .wf-ws-landed {
   animation: wf-ws-land 1.4s var(--wf-ease) 1;
 }
-/* Detail-page landing (five-pills-one-door postscript): the section header holds its ground 400ms then releases over 800ms, once. */
+/* 详情页的落点（追记「五枚药丸与一扇门」）：节头到位后底色持 400 ms 再用 800 ms 退回，一次。 */
 .wf-landed {
   animation: wf-land 1.2s var(--wf-ease) 1;
 }
@@ -1936,7 +2113,7 @@ html[data-document-hidden] *::after {
     background: none;
   }
 }
-/* Tile faces: identity color never changes with expression; animation touches the eyes only, the body stays still. */
+/* 瓦片脸：身份色不随表情改变，动作只作用于眼睛，机身始终静止。 */
 .wf-face {
   min-width: 20px;
   min-height: 20px;
@@ -2208,14 +2385,14 @@ html[data-document-hidden] *::after {
   .wf-sb {
     transition: none;
   }
-  /* The frame lit selector is more specific and needs its own off switch: under reduced-motion the frame appears and disappears whole, no drawing pen. */
+  /* 框的亮态选择器更具体，得单独关掉：reduced-motion 下框整根出现、整根消失，不画笔。 */
   .wf-fill-frame[data-fill-on="true"] {
     transition: none;
   }
   .wf-preview-doc {
     animation: none;
   }
-  /* Tile faces: motion zeroed, no pointer tracking; the expression itself still shows state, information not decoration. */
+  /* 瓦片脸：动作归零、不跟随指针；表情本身仍按状态显示——它是信息不是装饰。 */
   .wf-face [data-eye-expression="dots"] circle,
   .wf-face-body,
   .wf-face-lids,
@@ -2227,7 +2404,7 @@ html[data-document-hidden] *::after {
   }
 }
 
-/* Mention icons stay out of the TextNode DOM, or a leading img/svg truncates the Lexical native selection mapping. */
+/* Mention 图标不进入 TextNode DOM，避免首部 img/svg 截断 Lexical 原生选区映射。 */
 .prompt-mention::before {
   content: "";
   width: 1rem;
@@ -2240,4 +2417,114 @@ html[data-document-hidden] *::after {
 
 .prompt-mention[data-mention-category="plugins"]::before {
   border-radius: var(--radius-sm);
+}
+
+/* 文件视图保留任务面板用于位移动效，延伸横线必须随原面板一起隐藏。 */
+[data-workspace-shell]:has([data-project-sidebar-panel="navigation"][aria-hidden="true"])
+  [data-sidebar-divider-extension] {
+  display: none;
+}
+
+/* 连续圆角下增大半径，保留不支持 corner-shape 的浏览器原有回退。 */
+@supports (corner-shape: squircle) {
+  [data-v4-user-input-bubble] {
+    corner-shape: squircle;
+    border-radius: 24px;
+  }
+
+  [data-composer-layout] {
+    corner-shape: squircle;
+    border-radius: 32px;
+  }
+}
+
+[data-v4-user-input-bubble] {
+  border-width: 0;
+  border-top-right-radius: 12px;
+  background-color: var(--color-user-message-bubble);
+}
+
+@supports (corner-shape: squircle) {
+  [data-v4-user-input-bubble] {
+    border-top-right-radius: 24px;
+  }
+}
+
+/* thumb 伪元素需继承容器颜色；每个真实子元素重置透明，隔离嵌套滚动区。 */
+@property --zcode-scrollbar-thumb {
+  syntax: "<color>";
+  inherits: true;
+  initial-value: transparent;
+}
+:is([data-project-sidebar-panel], [data-workspace-conversation-frame], [data-workspace-side-frame]),
+:is([data-project-sidebar-panel], [data-workspace-conversation-frame], [data-workspace-side-frame])
+  * {
+  --zcode-scrollbar-thumb: transparent;
+  scrollbar-color: auto;
+}
+:is(
+  [data-project-sidebar-panel],
+  [data-workspace-conversation-frame],
+  [data-workspace-side-frame]
+)::-webkit-scrollbar-thumb,
+:is([data-project-sidebar-panel], [data-workspace-conversation-frame], [data-workspace-side-frame])
+  *::-webkit-scrollbar-thumb {
+  background-color: var(--zcode-scrollbar-thumb);
+}
+[data-scrollbar-active] {
+  --zcode-scrollbar-thumb: var(--color-border);
+}
+
+/* 只在滑块本身悬停/拖动时增强反馈，不改变轨道与内容尺寸。 */
+:is(
+    [data-project-sidebar-panel],
+    [data-workspace-conversation-frame],
+    [data-workspace-side-frame]
+  )::-webkit-scrollbar-thumb:hover,
+:is([data-project-sidebar-panel], [data-workspace-conversation-frame], [data-workspace-side-frame])
+  *::-webkit-scrollbar-thumb:hover {
+  background-color: color-mix(in oklab, var(--color-foreground) 30%, transparent);
+}
+:is(
+    [data-project-sidebar-panel],
+    [data-workspace-conversation-frame],
+    [data-workspace-side-frame]
+  )::-webkit-scrollbar-thumb:active,
+:is([data-project-sidebar-panel], [data-workspace-conversation-frame], [data-workspace-side-frame])
+  *::-webkit-scrollbar-thumb:active {
+  background-color: color-mix(in oklab, var(--color-foreground) 45%, transparent);
+}
+
+[data-scrollbar-hover]::-webkit-scrollbar-thumb {
+  background-color: color-mix(in oklab, var(--color-foreground) 30%, transparent);
+}
+[data-scrollbar-dragging]::-webkit-scrollbar-thumb {
+  background-color: color-mix(in oklab, var(--color-foreground) 45%, transparent);
+}
+
+[data-scrollbar-active][data-scrollbar-hover] {
+  --zcode-scrollbar-thumb: color-mix(in oklab, var(--color-foreground) 30%, transparent);
+}
+[data-scrollbar-active][data-scrollbar-dragging] {
+  --zcode-scrollbar-thumb: color-mix(in oklab, var(--color-foreground) 45%, transparent);
+}
+/* 文字填充与图标分别控制，避免箭头和身份头像随摘要文字变色；扫光保留自身透明填充。 */
+@media (hover: hover) {
+  .summary-hover-text:hover {
+    -webkit-text-fill-color: var(--color-foreground);
+  }
+  .summary-hover-text:hover [data-summary-preserve-color] {
+    -webkit-text-fill-color: currentColor;
+  }
+}
+
+/* 外层分组、工具和思考统一补足到 16px；只有明确标记的组内列表保持 4px。 */
+[data-conversation-work-items] > * + * {
+  padding-top: 12px;
+}
+
+[data-conversation-work-items="group"]
+  > :is(.summary-hover-text, :has(.summary-hover-text)):not([data-consecutive-summary-group])
+  + :is(.summary-hover-text, :has(.summary-hover-text)):not([data-consecutive-summary-group]) {
+  padding-top: 0;
 }

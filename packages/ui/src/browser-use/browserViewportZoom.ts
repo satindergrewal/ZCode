@@ -8,7 +8,7 @@ import {
 export { BROWSER_VIEWPORT_ZOOM_OPTIONS, DEFAULT_BROWSER_VIEWPORT_ZOOM };
 export type { BrowserViewportZoom };
 
-/** Fit padding matches ResponsiveBrowserViewport's p-4. */
+/** Fit 的画布内边距与 ResponsiveBrowserViewport 的 `p-4` 保持一致。 */
 export const RESPONSIVE_BROWSER_CANVAS_PADDING_PX = 16;
 
 export function resolveBrowserViewportScale({
@@ -31,8 +31,8 @@ export function resolveBrowserViewportScale({
 
   const safeDesktopZoomFactor =
     Number.isFinite(desktopZoomFactor) && desktopZoomFactor > 0 ? desktopZoomFactor : 1;
-  // ResizeObserver reports CSS size after page zoom; convert to visual screen
-  // size before Fit, or app zoom reads as preview zoom.
+  // ResizeObserver 返回父 renderer 页面缩放后的 CSS 尺寸；换算为屏幕视觉尺寸后再解析 Fit，
+  // 才不会让应用全局缩放被误当成浏览器预览缩放。
   const availableWidth =
     Math.max(0, canvasSize.width - RESPONSIVE_BROWSER_CANVAS_PADDING_PX * 2) *
     safeDesktopZoomFactor;
@@ -65,21 +65,12 @@ export function resolveResponsiveBrowserGuestLayout(desktopZoomFactor: number): 
   const safeDesktopZoomFactor =
     Number.isFinite(desktopZoomFactor) && desktopZoomFactor > 0 ? desktopZoomFactor : 1;
 
-  if (safeDesktopZoomFactor > 1) {
-    // Page zoom-in grows only the webview DOM; guest raster stays 1/zoom of the frame,
-    // leaving right/bottom gutters.
-    // Compensation lives in main's CDP metrics scale; renderer keeps true 100% bounds.
-    return { layoutScale: 1, transformScale: 1 };
-  }
-
-  if (safeDesktopZoomFactor < 1) {
-    // Zoom-out on the surface alone also gutters: expand layout inversely, then fit
-    // the frame, keeping full content and correct guest coordinates.
-    return {
-      layoutScale: 1 / safeDesktopZoomFactor,
-      transformScale: safeDesktopZoomFactor,
-    };
-  }
-
-  return { layoutScale: 1, transformScale: 1 };
+  // 放大档曾把补偿交给 main 的 CDP metrics scale，但 metrics 是 per-session 状态，
+  // 命令空闲 detach 后被 Chromium 清掉，guest 退回 viewport × zoom，Browser Use 每次操作页面都会
+  // 变大又变回。放大和缩小统一在宿主布局补偿：先按 1 / zoom 布局，再缩放回 frame，
+  // guest 的自然 viewport 因此与 CDP 是否 attach 无关。
+  return {
+    layoutScale: 1 / safeDesktopZoomFactor,
+    transformScale: safeDesktopZoomFactor,
+  };
 }

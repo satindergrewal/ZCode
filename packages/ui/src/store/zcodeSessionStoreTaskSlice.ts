@@ -1,4 +1,5 @@
-/* oxlint-disable eslint(max-lines) -- this file holds the task-level state slice; minimal fixes first, unified split later */
+import { clearV4ComposerDraft } from "@/v4/composer/composerDraftStore.js";
+/* oxlint-disable eslint(max-lines) -- 当前文件承接 task 级状态切片，先保持最小改动修复草稿逻辑，后续再统一拆分 */
 import {
   normalizeAgentProviderToZCodeAgent,
   type ZCodeApiRetryStatus,
@@ -78,8 +79,8 @@ function arePermissionRequestsEquivalent(
     return true;
   }
 
-  // One requestId can be delivered repeatedly as different objects. raw is preview only; the protocol identity is the requestId,
-  // so dedupe by visible fields, or duplicate requests re-render the permission dialog and ChatView wholesale.
+  // 同一 requestId 可能被连续投递成不同对象。raw 只用于展示预览，协议上 requestId 才是权限请求身份；
+  // 这里按可见字段去重，避免重复请求把权限弹窗和 ChatView 整体重渲染。
   return (
     left.requestId === right.requestId &&
     left.taskId === right.taskId &&
@@ -218,10 +219,10 @@ export function createTaskSlice(set: SetFn) {
               status,
               error: error ?? null,
               provider: provider ?? currentTaskRuntime.provider,
-              // activeInputId routes commands for the current generation turn.
-              // A stale input in terminal/idle states makes mobile snapshot-fill read finished tasks as loading.
-              // activeTurnKind is runtime state too; clear it once compact completes,
-              // or the app layer keeps misreading sends as compacting and drops them.
+              // activeInputId 是当前生成轮次的命令路由标识。
+              // 终态/非运行态如果继续保留旧 inputId，移动端只靠快照补齐时会把已结束任务误判成仍在 loading。
+              // activeTurnKind 同样是 session 运行态；compact 完成后必须清掉，
+              // 否则 app 层会继续把同一 task 的发送误判为“压缩中”并吞掉。
               activeTurnKind: isRunningStatus ? currentTaskRuntime.activeTurnKind : undefined,
               activeInputId: isRunningStatus ? currentTaskRuntime.activeInputId : undefined,
               activeInputOwnerClientId: isRunningStatus
@@ -251,8 +252,8 @@ export function createTaskSlice(set: SetFn) {
         const current = getWorkspaceState(state, workspacePath, workspaceIdentity);
         const currentRuntime = getTaskRuntimeState(current, taskId);
         if (areTaskUsageStatesEqual(currentRuntime.usage, usage)) {
-          // usage_update can repeat with identical values while streaming.
-          // Minting new workspace/taskRuntime objects wakes React for nothing and drops frames.
+          // usage_update 在流式期间可能以相同数值重复到达。
+          // 如果继续创建新的 workspace/taskRuntime 对象，React 会被无意义唤醒并造成掉帧。
           return state;
         }
         return updateWorkspaceStateForIdentityScopedTaskState(
@@ -296,8 +297,8 @@ export function createTaskSlice(set: SetFn) {
               ...current.taskRuntimeByTaskId,
               [taskId]: {
                 ...getTaskRuntimeState(current, taskId),
-                // contextWindow comes from model state, usage.used from runtime token accounting.
-                // The two arrive in different orders; a window refresh must not rebuild the usage object, or a positive used overwrites to 0.
+                // contextWindow 来自模型状态，usage.used 来自运行时 token 统计。
+                // 两者流式到达顺序不同，窗口刷新不能重建 usage 对象，否则会把正数 used 覆盖成 0。
                 contextWindow: normalizedContextWindow,
               },
             },
@@ -347,8 +348,8 @@ export function createTaskSlice(set: SetFn) {
           currentStatus === status &&
           areConfigOptionsEquivalent(currentOptions, normalizedOptions)
         ) {
-          // Restoring a historical model, or auto-clearing on a missing API key, can submit equal-but-distinct configOptions repeatedly.
-          // Skip equal writes, or Zustand notifications loop React effects.
+          // 历史 task 恢复旧模型或无 API key 自动清空模型时，多个恢复路径可能反复提交
+          // 内容相同但引用不同的 configOptions。这里直接跳过等价写入，避免 Zustand 通知触发 React effect 循环。
           return state;
         }
 
@@ -438,9 +439,9 @@ export function createTaskSlice(set: SetFn) {
                   index === existingPendingIndex ? request : item,
                 );
               } else {
-                // One task can surface several permission requests in a row. With a single permissionRequest field,
-                // a later request would overwrite the earlier one and its pending permission would hang, the task looking stuck.
-                // Queue later requests per task, so the next one surfaces automatically after the current confirm.
+                // 同一 task 里可能连续出现多个权限请求。只有一个 permissionRequest 字段时，
+                // 后到的请求会直接覆盖前一个，导致前面的 pending 权限永远没人响应，任务表面上像是“卡住”。
+                // 这里把后续请求按 task 入队，保证用户确认当前请求后，下一个还能自动顶上来继续处理。
                 nextPendingPermissionRequests = [...pendingPermissionRequests, request];
               }
             }
@@ -497,8 +498,8 @@ export function createTaskSlice(set: SetFn) {
               (item) => item.requestId === requestId,
             );
             if (pendingPermissionIndex < 0) {
-              // A permission response clears optimistically locally and then also arrives again via the stream replay.
-              // A second cleanup that rebuilds taskUiState re-renders ChatView and the permission tree for nothing, spiking CPU after confirm.
+              // 权限响应会走本地乐观清理，也会再收到一次 stream 回放的 permission_response。
+              // 第二次清理如果继续重建 taskUiState，会触发 ChatView 和权限预览树无意义重渲染，导致确认后 CPU 飙高。
               return current;
             }
 
@@ -657,9 +658,9 @@ export function createTaskSlice(set: SetFn) {
                 ...current.taskUiByTaskId,
                 [taskId]: {
                   ...taskUiState,
-                  // Question progress lived only in dialog useState; after a task switch the component unmounts,
-                  // and remounting could only re-init from the raw request. Promote per task/request into the renderer store:
-                  // drafts restore, and per-question state never leaks into runtime/replayable snapshots.
+                  // 问答进度原本只存在弹窗 useState，切换 task 后组件卸载，
+                  // 再挂载只能从原始 request 初始化。按 task/request 提升到 renderer store，
+                  // 既能恢复本地草稿，也不会把分题状态误写入 runtime/replayable snapshot。
                   elicitationFormDraftsByRequestId: {
                     ...taskUiState.elicitationFormDraftsByRequestId,
                     [requestId]: draft,
@@ -722,9 +723,9 @@ export function createTaskSlice(set: SetFn) {
               ...current.taskUiByTaskId,
               [taskId]: {
                 ...getTaskUiState(current, taskId),
-                // The full error object used to live only in ChatView/useZCodeChat local state;
-                // a page/task switch lost traceId/code with the unmount, leaving taskRuntime.error plain text.
-                // Store it per task so error details recover across pages like plan/permission.
+                // 完整错误对象之前只放在 ChatView/useZCodeChat 的本地 state。
+                // 一旦切换页面或任务，组件卸载后 traceId/code 就会一起丢失，只剩 taskRuntime.error 的纯文本。
+                // 这里改成按 task 写进 store，让错误提示能跟 plan/permission 一样跨页面恢复。
                 error,
               },
             },
@@ -765,8 +766,8 @@ export function createTaskSlice(set: SetFn) {
             return {
               ...current,
               selectedProvider: normalizeAgentProviderToZCodeAgent(params.provider),
-              // Perf: a background first send needs no optimistic -> cache -> runtime set rounds.
-              // One write shaves the renderer subscription storm when load tests create tasks concurrently.
+              // 性能优化：后台首发不需要先经历 optimistic -> cache -> runtime 多轮 set。
+              // 合到一次写入可以削掉并发压测创建任务时的 renderer 订阅风暴。
               optimisticTaskListByTaskId: {
                 ...current.optimisticTaskListByTaskId,
                 [params.task.taskId]: nextTask,
@@ -806,8 +807,8 @@ export function createTaskSlice(set: SetFn) {
               ...current,
               optimisticTaskListByTaskId: {
                 ...current.optimisticTaskListByTaskId,
-                // A desktop-continuous readSession snapshot can be older than the first-send optimistic Date.now().
-                // Merge monotonically by updatedAt so a stale snapshot never pushes the new task down the list.
+                // desktop-continuous 的 readSession 快照可能旧于首发 optimistic Date.now()。
+                // 这里按 updatedAt 单调合并，避免旧快照把新 task 压回列表下面。
                 [task.taskId]: nextTask,
               },
             };
@@ -840,9 +841,10 @@ export function createTaskSlice(set: SetFn) {
     },
 
     removeTaskState: (workspacePath: string, taskId: string, workspaceIdentity?: string) => {
-      // Deleting a task clears in-memory task state, but composer drafts also live in a desktop localStorage bucket.
-      // Without cleanup in the same delete action, deleted-task drafts survive a restart.
+      // task 删除会清内存 task state，但 composer 草稿还有桌面端 localStorage 桶。
+      // 如果不在统一删除 action 里同步清理，重启后已删除 task 的草稿会继续残留。
       clearPersistedComposerDraft(workspacePath, taskId, workspaceIdentity);
+      clearV4ComposerDraft(workspacePath, workspaceIdentity, taskId);
       set((state) => {
         const workspaceUpdate = updateWorkspaceState(
           state,
@@ -861,15 +863,12 @@ export function createTaskSlice(set: SetFn) {
               current.taskUnreadByTaskId;
             const { [taskId]: _removedTaskMeta, ...restOptimisticTaskListByTaskId } =
               current.optimisticTaskListByTaskId;
-            const {
-              [taskId]: _removedPromotedGroupedDraftTask,
-              ...restPromotedGroupedDraftTaskByTaskId
-            } = current.promotedGroupedDraftTaskByTaskId;
+
             const shouldCloseDeletedTask = current.activeTaskId === taskId;
 
-            // Deleting the task currently viewed used to update list data only; workspace activeTaskId kept pointing at it
-            // and the main area rendered the deleted task by the old id.
-            // Recycle selection and runtime state on success so the main area leaves the deleted task at once.
+            // 删除左侧当前正在查看的任务时，之前只更新了任务列表数据，
+            // workspace 里的 activeTaskId 仍指向已删除 task，右侧主区就会继续按旧 taskId 渲染详情。
+            // 这里在删除成功后统一回收选中态和运行态，让主区域立即退出这条已删除任务。
             return {
               ...current,
               activeTaskId: shouldCloseDeletedTask ? null : current.activeTaskId,
@@ -882,7 +881,6 @@ export function createTaskSlice(set: SetFn) {
               taskConfigOptionsStatusByTaskId: restTaskConfigOptionsStatusByTaskId,
               taskUnreadByTaskId: restTaskUnreadByTaskId,
               optimisticTaskListByTaskId: restOptimisticTaskListByTaskId,
-              promotedGroupedDraftTaskByTaskId: restPromotedGroupedDraftTaskByTaskId,
             };
           },
           workspaceIdentity,

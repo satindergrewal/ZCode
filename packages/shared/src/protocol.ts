@@ -6,6 +6,7 @@ import type { ZCodeProvider } from "./zcode-task-types-core.js";
 import type { WorkspacePurpose } from "./workspacePurpose.js";
 import type { DynamicWorkflowMode } from "./dynamic-workflow-feature.js";
 import type { EmbeddedBrowserViewportPreference } from "./browser-use/command-metadata.js";
+import type { AppToolSearchMode } from "./app-runtime-preferences.js";
 
 // ── Domain types ──
 
@@ -72,8 +73,14 @@ export interface SystemInfo {
   platform: string;
 }
 
-/** Supported locales */
-export type Locale = "zh-CN" | "en-US";
+/**
+ * Supported UI languages (BCP-47). The array order is the settings dropdown order.
+ * Adding a language: see docs/i18n/ui-locales.md.
+ */
+export const SUPPORTED_LOCALES = ["zh-CN", "en-US", "ja-JP", "ru-RU", "ko-KR"] as const;
+
+/** Supported languages */
+export type Locale = (typeof SUPPORTED_LOCALES)[number];
 
 /** UI language preference; system follows the running device's OS language. */
 export type LocalePreference = "system" | Locale;
@@ -179,6 +186,8 @@ export type RemoteTargetSnapshot =
 export interface RemoteWorkspaceSessionSnapshot {
   /** The remote workspace's true absolute path */
   workspacePath: string;
+  /** User-visible workspace classification; legacy remote snapshots without it read as project. */
+  workspacePurpose?: WorkspacePurpose;
   /** Local workspace path captured at connect time; used only for MCP filesystem path rewriting. */
   localWorkspacePath?: string;
   /** Stable identity key of the remote workspace (authority + canonicalPath). */
@@ -191,6 +200,8 @@ export interface RemoteWorkspaceSessionSnapshot {
   lastConnectionStatus: "connected" | "failed";
   /** Last failure reason; cleared on success */
   lastConnectionError?: string;
+  /** Last failure error code, written and cleared with lastConnectionError; wait-timeouts also record failed, and prose alone cannot tell the two apart */
+  lastConnectionErrorCode?: string;
 }
 
 export interface LocalWorkspaceSessionEntry {
@@ -210,8 +221,8 @@ export type PersistedWorkspaceSessionEntry =
 
 // ── Process Monitor ──
 
-/** Resource monitor categories: base services / builtin plugins / community plugins */
-export type ResourceUsageCategory = "base" | "builtin-plugin" | "community-plugin";
+/** Resource monitor categories: base services / task processes / builtin plugins / community plugins */
+export type ResourceUsageCategory = "base" | "task" | "builtin-plugin" | "community-plugin";
 
 /** Group key for base services; plugin groups key by plugin name or MCP server name */
 export type ResourceUsageBaseGroupKey = "main" | "gpu" | "renderer" | "host" | "cli" | "utility";
@@ -274,11 +285,17 @@ export interface AppSettings {
   httpProxyNoProxy?: string;
   /** Custom PEM root CA path; on next app/agent start feeds renderer validation and agent NODE_EXTRA_CA_CERTS. */
   httpProxyCaCertPath?: string;
+  /** Local preinstalled-tools auto-preparation preference; written by the preinstalled-tools process. */
+  preinstalledToolsAutoInstall?: boolean;
+  /** Agent-side disable for prebuilt tool versions; all default on, written only by the local preinstalled-tools process. */
+  preinstalledToolsAgentDisabled?: string[];
   /**
    * Embedded browser ignores HTTPS certificate errors (self-signed, expired, host mismatch) for intranet test sites.
    * Affects only embedded-browser egress, never ZCode's own backend/model API calls. Off by default; needs a restart.
    */
   embeddedBrowserAllowInsecureCertificates?: boolean;
+  /** Clicking a local .html file in the file tree opens it in the embedded browser (default false: source preview). The context-menu Open is always source preview. */
+  fileTreeHtmlClickOpensBrowser?: boolean;
   /** One-shot display preference when a human opens the Browser tab; Agent Browser Use never reads or writes it. */
   embeddedBrowserViewportPreference?: EmbeddedBrowserViewportPreference;
   /**
@@ -289,12 +306,16 @@ export interface AppSettings {
   computerUseComposerEntryHidden?: boolean;
   /** Master switch for auto-archiving finished old tasks */
   taskAutoArchiveEnabled?: boolean;
+  /** One-shot close marker for the auto-archive fix; settings migration only, never part of the archive decision. */
+  taskAutoArchiveResetVersion?: 1;
   /** Auto-archive threshold; tasks whose last update predates this many days become eligible */
   taskAutoArchiveOlderThanDays?: number;
   /** Desktop hides to tray on window close (Windows/Linux; spec: docs/desktop/linux-close-to-tray.md) */
   closeToTrayOnWindows?: boolean;
   /** Block system idle sleep while an off-peak task runs (manual switch; lid close is out of scope). */
   keepAwakeWhileRunning?: boolean;
+  /** Local offline-push reporting switch; absent reads as enabled (spec: docs/web-remote-control/mobile-event-push.md 6.4). */
+  mobilePushEnabled?: boolean;
   /** Whether the Windows close-to-tray default migration has run; migration bookkeeping only, never business logic. */
   closeToTrayOnWindowsMigrationInitialized?: boolean;
   /**
@@ -330,6 +351,8 @@ export interface AppSettings {
   zcodeInteractionBehavior?: ZCodeInteractionBehavior;
   /** Allow auto-continue when an agent question sits unanswered for five minutes; absent means on, for legacy configs. */
   askUserQuestionAutoResolutionEnabled?: boolean;
+  /** Off by default; drives in-conversation plugin discovery and recommendations, manual installs from settings keep working. */
+  pluginAutoRecommendationEnabled?: boolean;
   /** Retain Model I/O in full: no rotation, no quota-reset trimming, no compression or pruning; auth fields still redacted. */
   modelIoFullRetentionEnabled?: boolean;
   /**
@@ -351,8 +374,16 @@ export interface AppSettings {
   nativeSearchEnhancementsEnabled?: boolean;
   /** Whether new/cold-resumed sessions enable task-list-driven autonomous continuation (mission mode); default off. */
   missionContinuationEnabled?: boolean;
+  /** Read at new/cold-resume; existing runtimes keep their current policy. */
+  toolSearchMode?: AppToolSearchMode;
+  /** Token-budget reminder; read at new/cold-resume, existing runtimes keep their value. Default off. */
+  totalTokensReminderEnabled?: boolean;
+  /** Whether the Agent tool always runs in the background; read at new/cold-resume, existing runtimes keep their value. Default on. */
+  agentAlwaysBackgroundEnabled?: boolean;
   /** Whether new/cold-resumed sessions enable Memory; default off. */
   memoryEnabled?: boolean;
+  /** Agent reply language (free text; falls back to the conversation language when unset); written only by Main, see docs/i18n/agent-reply-language.md. */
+  replyLanguage?: string;
   onboardingOccupation?:
     | "office"
     | "developer"
@@ -370,8 +401,31 @@ export interface AppSettings {
     | "other"
     | null;
   proactiveSuggestionsEnabled?: boolean;
-  /** The full workspace session at last close (local and remote workspaces) */
+  /** Newer saves only the active execution directory; not a project/connection membership, null means explicitly cleared. */
+  lastActiveWorkspace?: PersistedWorkspaceSessionEntry | null;
+  /** Host-derived from project/local entry for older readers; newer versions never treat it as entry truth. */
   lastWorkspaceSession?: PersistedWorkspaceSessionEntry[];
+  /** Per Source Server, the resolved canonical conversation backing workspace. */
+  remoteConversationWorkspaceBySourceServerId?: Record<
+    string,
+    {
+      workspacePath: string;
+      lastResolvedAt: number;
+    }
+  >;
+  /** Source Servers the R3 control side has discovered; runtime truth still comes from the remote Server. */
+  sourceServers?: import("./source-server/contracts.js").SourceServerRecord[];
+  /** R3 routes to a Source Server; stores only the credential key, never the secret. */
+  connectionProfiles?: import("./source-server/contracts.js").ConnectionProfile[];
+  /** R3 workspace-open history; connection routes and the workspace entity are separate. */
+  sourceServerWorkspaceHistory?: import("./source-server/contracts.js").SourceServerWorkspaceHistoryEntry[];
+  /** Whether the desktop runs Source Server silent reconnect at startup; absent reads true for older settings. */
+  remoteStartupAutoReconnectEnabled?: boolean;
+  sourceServerDirectoryMigrationVersion?: 1;
+  /** Legacy clients only accept 2; kept for rollback compat, newer intros do not use it for read state. */
+  remoteBoundaryOnboardingVersion?: 2;
+  /** Marks that the user explicitly acknowledged the always-running intro. */
+  remoteBoundaryIntroAcknowledgedVersion?: 1;
   /** Active tab index at last close */
   lastActiveTabIndex?: number;
   /** Last active taskId per workspace, restored on next open */
@@ -394,7 +448,12 @@ export interface AppSettings {
   skippedElectronUpdateVersions?: Partial<Record<ElectronReleaseChannel, string>>;
   /** Whether the first-run settings-sync prompt was consumed; means the dialog stays gone, not that import succeeded. */
   settingsSyncFirstRunPromptHandled?: boolean;
-  /** Non-sensitive device identity for the external web-remote-control relay; passHash belongs in credentialService. */
+  /** Non-sensitive V2 registration identity for the web-remote-control relay; JWT and one-shot tokens are never persisted in AppSettings, and passHash belongs in credentialService. */
+  webRemoteControlRelayV2Device?: {
+    deviceSid: string;
+    userId: string;
+    endpointOrigin: string;
+  };
   webRemoteControlExternalRelayDevice?: {
     deviceSid: string;
   };

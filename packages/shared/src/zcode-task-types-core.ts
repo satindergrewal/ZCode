@@ -1,9 +1,9 @@
-/* oxlint-disable eslint(max-lines) -- re-home artifact: load-bearing task projection types centralized to keep a single-file contract surface. */
-// re-home migration artifact (paves the way to delete the legacy protocol tree).
-// This file hosts the load-bearing types of the legacy task projection still consumed by live stacks:
+/* oxlint-disable eslint(max-lines) -- re-home 产物：task 投影承重类型集中迁移，保持单文件契约面。 */
+// re-home 迁移产物（为删除旧协议树铺路）。
+// 本文件承载旧 task 投影中仍被存活栈消费的明星承重类型：ZCodeTaskMeta / ZCodeProvider /
 // ZCodeStreamEvent / TraceId/InputId/QueryId / ZCodePersistedMessage(Part) / ZCodeTaskSnapshot /
-// ZCodeTaskMeta/ZCodeProvider/ZCodePlanStep/ZCodePermissionRequest and their closure (incl. realtime transport basics).
-// zcode-task-types.ts / task-realtime.ts keep the legacy-compat surface and share these core types.
+// ZCodePlanStep / ZCodePermissionRequest 及其依赖闭包（含 realtime 传输基础类型）。
+// zcode-task-types.ts / task-realtime.ts 仍保留旧协议兼容面，共用本文件中的核心类型。
 
 import type { ZCodeBackgroundTaskControlItem } from "./background-task-controls.js";
 import type { ToolCallDisplay } from "./zcode-protocol-v4/toolDisplay.js";
@@ -16,22 +16,22 @@ import type {
 import type { ErrorAttribution } from "./zcode-protocol-v4/snapshot.js";
 
 /**
- * Shared type definitions for the ZCode task/session projection.
+ * ZCode task/session 投影共享类型定义
  *
- * Types shared across renderer, host process, and the ZCode agent service.
+ * 跨 renderer、host process、ZCode agent service 使用的类型。
  */
 
-// ---- Observability ----
+// ---- 可观测性 ----
 
-/** End-to-end trace id for logs and observability. */
+/** 全链路追踪 ID，用于日志和观测链路。 */
 export type TraceId = string;
-/** Ownership id per user input; used for stop/queue/terminal settling. */
+/** 每次用户输入的归属 ID，用于 stop/队列/终态收口。 */
 export type InputId = string;
-/** Semantic attribution id per real user query; model-request headers and per-question observability. */
+/** 每条真实用户 query 的语义归因 ID，用于模型请求 header 和用户问题级观测。 */
 export type QueryId = string;
 // ---- ZCode Provider ----
 
-/** Supported ZCode agent providers; only glm remains. */
+/** 支持的 ZCode agent 提供方；当前仅保留 glm。 */
 export type ZCodeProvider = "glm";
 export type ZCodeGlmAgentModelStateUpdateReason =
   | "session_initialized"
@@ -57,7 +57,7 @@ export interface ZCodeGlmAgentModelStateUpdatePayload {
     tokens: number;
   };
 }
-/** External history migration source. Claude Code only today; extend here for future sources. */
+/** 外部历史迁移来源。当前只落 Claude Code，后续其它来源继续在这里扩展。 */
 export type ZCodeTaskMigrationSource = "claudeCode";
 export type ZCodeTaskGoalStatus = "active" | "paused" | "budget_limited" | "complete";
 export type ZCodeTaskTargetChangedAction =
@@ -87,19 +87,19 @@ export interface ZCodeTaskGoal {
   };
 }
 export interface ZCodeTaskGoalStats {
-  /** Cumulative goal seconds; from the agent session_target or the turn projection. */
+  /** goal 运行累计秒数；来自 agent 的 session_target 或历史 turn 投影。 */
   timeUsedSeconds: number;
-  /** Cumulative goal tokens; goal ledger first, agent backfill from turn history when needed. */
+  /** goal 累计 token；优先使用 goal 记账，必要时由 agent 按历史 turn 兜底。 */
   tokensUsed: number;
-  /** User-set goal token budget; when empty the UI may show the context window. */
+  /** 用户显式设置的 goal token budget；为空时 UI 可展示 context window。 */
   tokenBudget: number | null;
-  /** Context-window tokens used in the current session. */
+  /** 当前 session 上下文窗口已使用 token。 */
   contextUsed: number;
-  /** Context-window capacity of the current session. */
+  /** 当前 session 上下文窗口容量。 */
   contextWindow: number;
-  /** Historical tool calls attributed to the goal. */
+  /** goal 相关历史 tool calls 数。 */
   toolCallCount: number;
-  /** Goal-verifier lifecycle rounds fired; distinct from runtime turns or user continue count. */
+  /** 已触发的 goal verifier 生命周期轮次，不等同于普通 runtime turn 或用户继续次数。 */
   iterationCount: number;
 }
 export interface ZCodeGoalVerification {
@@ -122,9 +122,9 @@ export interface ZCodeGoalVerificationTimelineMeta {
   status: ZCodeGoalVerificationTimelineStatus;
   verification?: ZCodeGoalVerification;
   goalIteration?: number;
-  /** The verifier divider anchors to the assistant message that finished the round, never time-drifting. */
+  /** verifier divider 应锚定到完成本轮输出的 assistant message，而不是按时间漂移。 */
   anchorAssistantMessageId?: string;
-  /** Recover the boundary semantics of the same turn; legacy history may lack it. */
+  /** 辅助恢复同一 turn 的边界语义；旧历史可能缺失。 */
   anchorTurnId?: string;
   startedAt?: number;
   updatedAt: number;
@@ -144,7 +144,7 @@ export interface ZCodeTaskGoalChangedPatch {
   target: ZCodeTaskGoal | null;
   previousTarget?: ZCodeTaskGoal | null;
 }
-// ---- ZCode task modes ----
+// ---- ZCode task 模式 ----
 
 export type ZCodeTaskMode =
   | "default"
@@ -161,7 +161,7 @@ export type ZCodeTaskMode =
 
 export type ZCodeOffPeakRunType = "init" | "resume";
 
-/** Source attribution of one auto-input turn; the two background identities are mutually exclusive. */
+/** 单个自动输入轮的来源归因；两种后台业务身份禁止同时存在。 */
 export type ZCodeBackgroundTurnAttribution =
   | { automationId: string; offPeakTaskId?: never; offPeakRunType?: never }
   | {
@@ -170,7 +170,7 @@ export type ZCodeBackgroundTurnAttribution =
       automationId?: never;
     }
   | { automationId?: undefined; offPeakTaskId?: undefined; offPeakRunType?: never };
-/** Runtime state of tasks under the current workspace */
+/** 当前 workspace 下任务的运行时状态 */
 export type ZCodeTaskRuntimeStatus =
   | "idle"
   | "creating"
@@ -180,7 +180,7 @@ export type ZCodeTaskRuntimeStatus =
   | "streaming"
   | "completed"
   | "failed";
-/** Persisted task state recording the last prompt outcome */
+/** 持久化的任务状态，记录最后一次 prompt 的结果 */
 export type ZCodeTaskPersistStatus = "running" | "completed" | "error";
 export interface ZCodeTaskLastError {
   attribution?: ErrorAttribution;
@@ -190,17 +190,17 @@ export interface ZCodeTaskLastError {
   taskId?: string;
 }
 /**
- * Attachment kinds supported by the current prompt.
- * Small images ride the agent image block; local files/large images prefer localPath so the agent applies its own threshold.
+ * 当前 prompt 支持的附件类型。
+ * 图片小文件走 agent image block；本地文件/大图片优先走 localPath，让 agent 按自己的阈值读取。
  */
 export interface ZCodePromptImageAttachment {
   kind: "image";
   filename: string;
   mimeType: string;
   sizeBytes?: number;
-  /** agent ImageContent carries mimeType itself; only the bare base64 body lives here. */
+  /** agent ImageContent 已经单独携带 mimeType，所以这里只保留纯 base64 正文。 */
   dataBase64?: string;
-  /** Real desktop-local path; large images skip the protocol body and the agent reads by path. */
+  /** 桌面端真实本地路径；大图片不再塞进协议正文，由 agent 侧按路径处理。 */
   localPath?: string;
 }
 export interface ZCodePromptFileAttachment {
@@ -208,12 +208,12 @@ export interface ZCodePromptFileAttachment {
   filename: string;
   mimeType: string;
   sizeBytes: number;
-  /** Attachment origin; clipboard-text means spilled-from-paste, to be treated as a temp file reference. */
+  /** 附件来源；clipboard-text 表示由长文本粘贴落盘生成，agent 只应按临时文件引用处理。 */
   sourceKind?: "clipboard-text" | "topic-history";
   messageCount?: number;
-  /** Compat fallback for legacy/pathless environments; the desktop GUI no longer base64s regular files. */
+  /** 旧版/无路径环境的兼容回退；新桌面 GUI 不再为普通文件发送 base64。 */
   dataBase64?: string;
-  /** Small-text fallback without a local path; with localPath the agent reads it itself. */
+  /** 无本地路径时的小文本回退；有 localPath 时由 agent 自行读取。 */
   textContent?: string;
   localPath?: string;
 }
@@ -221,19 +221,19 @@ export interface ZCodePromptAudioAttachment {
   kind: "audio";
   filename: string;
   mimeType: string;
-  /** agent AudioContent carries mimeType itself; only the bare base64 body lives here. */
+  /** agent AudioContent 已经单独携带 mimeType，所以这里只保留纯 base64 正文。 */
   dataBase64?: string;
   localPath?: string;
 }
-/** Video attachment: web small clips via dataBase64; desktop prefers zero-copy localPath. */
+/** 视频附件：Web 小视频走 dataBase64，桌面端优先 localPath 零拷贝。 */
 export interface ZCodePromptVideoAttachment {
   kind: "video";
   filename: string;
   mimeType: string;
   sizeBytes?: number;
-  /** Bare base64 body; mimeType travels in its own field. */
+  /** 纯 base64 正文；mimeType 由字段单独携带。 */
   dataBase64?: string;
-  /** Real desktop-local path; the agent reads by path and validates size. */
+  /** 桌面端真实本地路径；agent 侧按路径读取并做大小校验。 */
   localPath?: string;
 }
 export interface ZCodePromptPdfAttachment {
@@ -250,7 +250,7 @@ export type ZCodePromptAttachment =
   | ZCodePromptVideoAttachment
   | ZCodePromptPdfAttachment
   | ZCodePromptFileAttachment;
-// ---- Task metadata ----
+// ---- Task 元数据 ----
 
 export type ZCodeTaskInteractionAutoResolution =
   | {
@@ -268,154 +268,168 @@ export type ZCodeTaskInteractionAutoResolution =
 export interface ZCodeTaskPendingInteraction {
   interactionId: string;
   kind: "permission" | "userInput";
-  /** Lightweight tool identity from sessions-index; tolerant of legacy summaries. */
+  /** sessions-index 下发的轻量工具身份；旧摘要缺失时保持兼容。 */
   toolName?: string;
   autoResolution?: ZCodeTaskInteractionAutoResolution;
 }
 
 export interface ZCodeTaskMeta {
-  /** UI taskId mirrors the ZCode agent sessionId for list selection, log correlation, and resume. */
+  /** UI taskId 与 ZCode agent sessionId 保持一致，用于列表选择、日志关联和恢复会话。 */
   taskId: string;
-  /** Session/task-level observability traceId; never a per-input discriminator */
+  /** session/任务级观测 traceId，不用于区分单次用户输入 */
   traceId: TraceId;
-  /** Task title (user input or clipped first message) */
+  /** 任务标题（用户输入或从首条消息截取） */
   title: string;
   /**
-   * Whether the user manually renamed the task.
+   * 用户是否手动覆盖过任务标题。
    *
-   * The agent keeps pushing generated titles; the UI must know the current title is manual
-   * so status/target/updatedAt updates never momentarily wash it away.
+   * 运行中 agent 仍会继续推送自动生成标题；UI 需要知道当前标题是手动命名，
+   * 才能在更新 status/target/updatedAt 时避免把手动标题短暂冲掉。
    */
   titleOverridden?: boolean;
-  /** Absolute path of the associated workspace */
+  /** 关联的 workspace 绝对路径 */
   workspacePath: string;
   /**
-   * Stable remote-workspace identity (authority + canonicalPath).
+   * 远程 workspace 的稳定身份（authority + canonicalPath）。
    *
-   * Persisting by workspacePath alone lets same-path/different-host collide in one directory,
-   * cross-reading lists, snapshots, and logs; workspaceIdentity joins the isolation key.
+   * 仅按 workspacePath 持久化时，“同路径不同远端主机”会写进同一目录，
+   * 导致任务列表、快照和日志互相串读。这里补充 workspaceIdentity 参与隔离。
    */
   workspaceIdentity?: string;
-  /** App-owned workspace kind; defaults to project, never part of workspaceKey. */
+  /**
+   * 任务运行所在的受管 worktree 根目录（tasks-index `worktree_root`，docs/git/worktree.md §6.6.1）。
+   * 只在 worktree 任务上出现；此时 `cwd` 位于该 worktree 内，不是 workspacePath（§2.1）。
+   */
+  worktreeRoot?: string;
+  /**
+   * 任务 cwd（tasks-index `root_path`）。只在与 workspacePath 不同时出现（worktree 任务）；
+   * 按 cwd 工作的界面（Git、diff、文件树、终端、编辑器）必须用它（§3.7）。
+   */
+  cwd?: string;
+  /** Controller/renderer 任务列表投影使用；不参与 workspace identity 或持久化 key。 */
+  sourceServerId?: string;
+  /** Source directory 的用户可读名称；缺失时 UI 回退 sourceServerId。 */
+  serverDisplayName?: string;
+  /** app-owned workspace 分类；缺省为 project，不参与 workspaceKey。 */
   workspacePurpose?: import("./workspacePurpose.js").WorkspacePurpose;
   createdAt: number;
   updatedAt: number;
   mode: ZCodeTaskMode;
   model?: string;
   /**
-   * Task-level reasoning effort.
+   * task 级推理强度。
    *
-   * Switching effort inside an active task: workspace settings.json alone would
-   * bleed into sibling tasks; session-only changes get pushed back by workspace defaults on
-   * the next prompt. Persist task-local thoughtLevel here and replay it into the session pre-send.
+   * active task 内切换 effort 时，如果只写 workspace settings.json，
+   * 同一 workspace 的其它 task 会被串改；如果只改 session，下一轮 prompt 又可能被
+   * workspace 默认值回推覆盖。这里单独持久化 task-local thoughtLevel，发送前再重放到 session。
    */
   thoughtLevel?: string;
   /**
-   * Last epoch where this task confirmed alignment with the workspace runtime baseline.
+   * 该 task 最近一次确认与 workspace 运行时基线对齐的 epoch。
    *
-   * Deciding from workspacePreferredModel alone misreads same-supplier in-task switches
-   * as global convergence and clobbers sibling tasks.
-   * runtimeEpoch separates model-kept from baseline-moved-needs-converge.
+   * 过去仅靠 workspacePreferredModel 判断“要不要覆盖当前 task 模型”，
+   * 会把“同 supplier 的 task 内模型切换”误当成全局收敛，导致其它 task 被串改。
+   * 这里记录 runtimeEpoch，用来区分“task 自身模型保持”与“runtime 基线确实变更后需要收敛”。
    */
   runtimeEpoch?: number;
-  /** Agent provider at task creation; defaults to "glm" (legacy data) */
+  /** 创建此 task 时使用的 agent provider，缺省视为 "glm"（旧数据兼容） */
   provider?: ZCodeProvider;
-  /** Migration source; empty for plain new tasks, flags Claude Code native imports. */
+  /** 迁移来源；普通新建任务为空，用于识别 Claude Code 原生历史导入。 */
   migrationSource?: ZCodeTaskMigrationSource;
   /**
-   * Cron identity: which automation owns this session.
+   * cron 身份标记：该 session 属于哪条 automation。
    *
-   * Cron identity lives on the shared ZCodeTaskMeta so persistence, the v4 UI, and service contracts
-   * share it -- a persisted field unreachable through types is a trap.
+   * cron 身份必须定义在共享的 ZCodeTaskMeta 上，供持久化层、V4 UI 和服务契约
+   * 共同使用，避免字段已持久化却无法经类型契约访问。
    */
   cronAutomationId?: string;
   /**
-   * Off-peak identity: which off-peak task owns this session/phantom row.
-   * Sibling of cronAutomationId (no reuse); the row id is the sessionId preallocated
-   * at creation and stable through the run, feeding the moon icon and system grouping.
+   * 闲时任务身份标记：该 session/幻影行属于哪条 off-peak 任务。
+   * 与 cronAutomationId 是兄弟标记（闲时不复用 cron 标记）；行 id = 创建时
+   * 预分配的 sessionId，标记从创建到运行恒定，供月亮图标与系统分组归属使用。
    */
   offPeakTaskId?: string;
-  /** Forks keep the source taskId for localized-title fallback and provenance. */
+  /** fork 产物保留来源 taskId，供 UI 做本地化标题兜底和后续追溯。 */
   forkedFromTaskId?: string;
-  /** Last unread mark/raise time; keeps the blue dot across restarts. */
+  /** 未读任务记录最近一次标记/产生未读的时间，用于跨重启保留蓝点状态。 */
   unreadAt?: number;
-  /** Persisted task state recording the last prompt outcome */
+  /** 持久化的任务状态，记录最后一次 prompt 的结果 */
   status?: ZCodeTaskPersistStatus;
-  /** Head-of-queue blocked-interaction summary from sessions-index, for closed background tasks' sidebar state. */
+  /** sessions-index 提供的队首阻塞交互摘要，供未打开的后台 task 渲染侧栏状态。 */
   pendingInteraction?: ZCodeTaskPendingInteraction;
   /**
-   * Presentable reason for the last failure.
+   * 最后一次失败的可展示原因。
    *
-   * On phone-remote disconnect the live task_error may never land; recovery sees only meta.status=error,
-   * so the reason persists alongside task meta.
+   * 手机远控断连时实时 task_error 可能无法送达；恢复只能看到 meta.status=error，
+   * 但拿不到错误正文，用户会以为发送没有触发。这里把失败原因随 task meta 一起持久化。
    */
   lastError?: ZCodeTaskLastError;
-  /** Task-level history-repair state; keeps one-shot migrations from rerunning on snapshot reads. */
+  /** task 级历史修复状态，用于避免读 snapshot 时重复执行一次性迁移逻辑。 */
   repairState?: ZCodeTaskRepairState;
-  /** Task-level file-change summary for list/title display; rollbacks still trust fileChanges */
+  /** 任务级文件改动摘要，仅用于列表/标题展示，真实回滚仍以 fileChanges 为准 */
   changeSummary?: ZCodeTaskChangeSummary;
-  /** zcode-cli /goal objective; null means explicitly cleared. */
+  /** zcode-cli /goal 会话目标；null 表示已显式清空。 */
   target?: ZCodeTaskGoal | null;
 }
 export interface ZCodeTaskRepairState {
-  /** Repair version of Claude-native log backfill for snapshot assistant bodies. */
+  /** Claude 原生日志补齐历史 snapshot assistant 正文的修复版本。 */
   claudeNativeSnapshotAssistantContentVersion?: number;
-  /** Repair version of Codex-native log backfill for snapshot subagent tool blocks. */
+  /** Codex 原生日志补齐历史 snapshot 子 agent 工具块的修复版本。 */
   codexNativeSnapshotSubagentToolsVersion?: number;
 }
 export interface ZCodeTaskChangeSummary {
-  /** Distinct files touched over the whole task */
+  /** 整个任务里涉及过的唯一文件数 */
   fileCount: number;
-  /** Added lines aggregated by final per-file outcome */
+  /** 按最终文件结果聚合后的新增行数 */
   added: number;
-  /** Deleted lines aggregated by final per-file outcome */
+  /** 按最终文件结果聚合后的删除行数 */
   removed: number;
-  /** Per-file summary for the task */
+  /** 任务涉及的文件摘要 */
   files: ZCodeTaskChangedFileSummary[];
 }
 export interface ZCodeTaskChangedFileSummary {
   path: string;
   added: number;
   removed: number;
-  /** Total writes to this file within the task */
+  /** 同一任务内该文件被写入的总次数 */
   writeCount: number;
-  /** Turn index of the last write; rollback buttons reuse it directly */
+  /** 最后一次写入发生在第几轮，后续回滚按钮可直接复用 */
   lastTurnIndex: number;
 }
-// ---- ZCode config and command types ----
+// ---- ZCode 配置与命令类型 ----
 
-/** UI projection of ZCode configOptions (from the session/new response) */
+/** ZCode configOptions 的 UI 投影（从 session/new 响应中提取） */
 export interface ZCodeConfigOption {
   id: string;
   name: string;
   description?: string;
-  /** mode | model | thought_level | custom */
+  /** mode | model | thought_level | 自定义 */
   category?: string;
   type: "select" | "boolean";
   currentValue: string | boolean;
-  /** Options when type === "select" */
+  /** type === "select" 时的选项列表 */
   options?: ZCodeConfigSelectValue[];
 }
 export interface ZCodeConfigSelectValue {
   value: string;
   name: string;
   description?: string;
-  /** Value origin: native model list or session-injected (UI dedup/display control) */
+  /** 值来源：原生模型列表或会话侧注入项（用于 UI 去重与展示控制） */
   origin?: "native" | "injected";
-  /** Provider/group id owning this model option, for provider->grouped selection */
+  /** 模型选项所属供应商/分组 id，用于 provider -> model 分组选择 */
   modelProviderId?: string;
-  /** Display name of the owning provider/group */
+  /** 模型选项所属供应商/分组展示名 */
   modelProviderName?: string;
-  /** Absent = capability unknown; empty array = known to have no reasoning levels */
+  /** 缺失表示能力未知，空数组表示已知没有可选 reasoning 档位 */
   modelThoughtLevels?: string[];
-  /** Catalog-declared default reasoning level, never a user choice */
+  /** 模型目录声明的默认 reasoning 档位，不代表用户显式选择 */
   modelDefaultThoughtLevel?: string;
 }
 export interface ZCodeSlashCommand {
   name: string;
   description: string;
   inputHint?: string;
-  /** Command origin; legacy may omit it -- treat as builtin. */
+  /** 命令来源；旧协议可能为空，客户端应按 builtin 兼容处理。 */
   source?: "builtin" | "custom";
 }
 export interface ZCodeTaskModeInfo {
@@ -423,7 +437,7 @@ export interface ZCodeTaskModeInfo {
   name: string;
   description?: string;
 }
-// ---- ZCode stream events (host -> renderer) ----
+// ---- ZCode 流式事件（Host → Renderer） ----
 
 export type TaskStreamMirrorableEvent = (
   | ZCodeAgentMessageChunk
@@ -492,9 +506,9 @@ export interface ZCodeAgentMessageChunk {
   taskId: string;
   traceId: TraceId;
   inputId?: InputId;
-  /** Parent toolCallId; null = main agent prose. */
+  /** 上级 toolCallId；null 表示主 agent 正文。 */
   parentToolUseId?: string | null;
-  /** agent messageId; ZCode synthetic timeline messages upsert by it. */
+  /** agent messageId；ZCode synthetic timeline 消息用它做 upsert。 */
   messageId?: string;
   content: string;
   zcodeTimeline?: ZCodeTimelineMeta;
@@ -504,7 +518,7 @@ export interface ZCodeAgentThoughtChunk {
   taskId: string;
   traceId: TraceId;
   inputId?: InputId;
-  /** Parent toolCallId; null = main agent thinking. */
+  /** 上级 toolCallId；null 表示主 agent 思考。 */
   parentToolUseId?: string | null;
   content: string;
 }
@@ -534,11 +548,11 @@ export interface ZCodeContextCompactionTimelineMeta {
   trigger: ZCodeTimelineTrigger;
   display: "separator";
   /**
-   * `/compact` renders an optimistic bar locally before the agent lifecycle event lands.
-   * inputId merges them so one compaction never shows running-then-appended-done.
+   * `/compact` 本地会先渲染 optimistic 横条，agent lifecycle 事件稍后才到。
+   * 用 inputId 把两者合并，避免同一次压缩先显示“正在压缩”再额外追加一条“已压缩”。
    */
   inputId?: InputId;
-  /** Retries after failure must keep the original `/compact ...` invocation. */
+  /** 失败后重试需要保留用户原本输入的 `/compact ...` 指令。 */
   command?: string;
   replace?: boolean;
   reason?: string;
@@ -549,7 +563,7 @@ export interface ZCodeContextCompactionTimelineMeta {
   truePostCompactTokenCount?: number;
   attempt?: number;
   maxAttempts?: number;
-  /** Compaction phase distinguishes real boundaries (mid_turn/pre_request) so UI and e2e never guess from copy. */
+  /** compact 阶段用于区分 mid_turn / pre_request 等真实压缩边界，避免 UI 和 e2e 只能按文案猜。 */
   phase?: ZCodeContextCompactionTimelinePhase;
   startedAt?: number;
   endedAt?: number;
@@ -561,7 +575,7 @@ export interface ZCodeSessionForkTimelineMeta {
   display: "separator";
   parentSessionId: string;
   targetMessageId: string;
-  /** Pure conversation forks have no workspace checkpoint; jumping back relies on targetMessageId only. */
+  /** 纯对话 fork 没有 workspace checkpoint；UI 跳回父消息只依赖 targetMessageId。 */
   targetCheckpointId?: string;
   restoredFileCount?: number;
 }
@@ -571,19 +585,21 @@ export interface ZCodeToolCall {
   traceId: TraceId;
   inputId?: InputId;
   toolId: string;
-  /** Parent toolCallId; null = a tool call issued by the main agent directly. */
+  /** 上级 toolCallId；null 表示主 agent 直接发起的工具调用。 */
   parentToolUseId?: string | null;
   input: unknown;
-  //** ZCode canonical tool name; the new field splits tool identity from legacy kind taxonomy. */
+  /** ZCode 固定工具名；新增字段用于把工具身份和历史 kind 分类拆开。 */
   toolName?: string;
-  /** Legacy kind taxonomy; on the current stream it usually equals toolName. */
+  /** 兼容历史分类；当前 ZCode 流通常等于 toolName。 */
   kind: string;
-  /** agent ToolCall.title, a human-readable label for the running action */
+  /** agent ToolCall.title，描述当前工具动作的人类可读标题 */
   title: string;
-  /** Raw agent ToolCall payload; the debug source of truth for protocol fields */
+  /** agent ToolCall 原始 payload，调试协议字段时以此为准 */
   raw: unknown;
-  /** Skill resolved metadata; telemetry attribution only. */
+  pluginMetadata?: { pluginId: string; component: "mcp" };
+  /** Skill resolved metadata；只用于 telemetry attribution。 */
   skillMetadata?: {
+    name?: string;
     qualifiedName?: string;
     pluginId?: string;
     source?: "agents" | "zcode" | "bundled" | "plugin" | "remote";
@@ -595,24 +611,28 @@ export interface ZCodeToolCallUpdate {
   traceId: TraceId;
   inputId?: InputId;
   toolId: string;
-  /** Parent toolCallId; null = a tool call issued by the main agent directly. */
+  /** 上级 toolCallId；null 表示主 agent 直接发起的工具调用。 */
   parentToolUseId?: string | null;
   status: "pending" | "in_progress" | "completed" | "failed" | "denied" | "stopped";
   /**
-   * agent ToolCallUpdate.title, optional; empty when the agent never renamed it.
+   * agent ToolCallUpdate.title，可选；如果 Agent 没更新标题，这里可能为空。
    */
   title?: string;
-  /** ZCode canonical tool name; ToolCallResult may carry only toolId -- services backfill from the call cache. */
+  /** ZCode 固定工具名；ToolCallResult 可能只带 toolId，服务层会从前序调用缓存补齐。 */
   toolName?: string;
-  /** Legacy kind taxonomy; on the current stream it usually equals toolName. */
+  /** 兼容历史分类；当前 ZCode 流通常等于 toolName。 */
   kind?: string;
   input?: unknown;
   content?: unknown;
   error?: string;
-  /** Raw agent ToolCallUpdate payload; the debug source of truth for protocol fields */
+  /** 工具终态的错误码（CLI ErrorPayload.code ?? type）；只用于 telemetry 归一，不展示。 */
+  errorCode?: string;
+  /** agent ToolCallUpdate 原始 payload，调试协议字段时以此为准 */
   raw: unknown;
-  /** Skill resolved metadata; telemetry attribution only. */
+  pluginMetadata?: { pluginId: string; component: "mcp" };
+  /** Skill resolved metadata；只用于 telemetry attribution。 */
   skillMetadata?: {
+    name?: string;
     qualifiedName?: string;
     pluginId?: string;
     source?: "agents" | "zcode" | "bundled" | "plugin" | "remote";
@@ -640,15 +660,15 @@ export interface ZCodePermissionRequest {
   kind: string;
   title?: string;
   options: ZCodePermissionOption[];
-  /** Whether the v4 permission flow allows user feedback on Deny. */
+  /** V4 permission 是否允许在 Deny 时附带用户反馈。 */
   freeText?: boolean;
   origin?: ZCodeInteractionRequestOrigin;
   /**
-   * Tool-declared confirmation preview, reusing the tool-call row display projection (same bounded shape).
-   * Absent = plain-text ask (the legacy v3 path strips it explicitly).
+   * 工具自报的确认预览，复用 tool call row 的 display 投影（同一有界形状）。
+   * 缺省 = 纯文本 ask（legacy v3 链路会显式剥离该字段）。
    */
   display?: ToolCallDisplay;
-  /** Raw agent RequestPermissionRequest.toolCall payload */
+  /** agent RequestPermissionRequest.toolCall 原始 payload */
   raw: unknown;
 }
 export interface ZCodeTaskPermissionResponse {
@@ -667,7 +687,7 @@ export interface ZCodePermissionOption {
   description?: string;
   response: ZCodePermissionResponse;
 }
-/** ZCode elicitation request, for tools like AskUserQuestion that need user interaction */
+/** ZCode Elicitation 请求事件，用于 AskUserQuestion 等需要用户交互的工具 */
 export interface ZCodeElicitationRequest {
   type: "elicitation_request";
   taskId: string;
@@ -678,30 +698,30 @@ export interface ZCodeElicitationRequest {
   header?: string;
   options: ZCodeElicitationOption[];
   multiSelect?: boolean;
-  /** AskUserQuestion multi-question form; when present the UI collects all answers via tabs at once. */
+  /** AskUserQuestion 的多题结构；存在时 UI 以 tab 形式一次性收集全部答案。 */
   questions?: ZCodeElicitationQuestion[];
-  /** Current question index synced over remote control; keeps AskUserQuestion progress across devices. */
+  /** remote 控制链路同步的当前题号，用于跨端保持 AskUserQuestion 进度。 */
   currentQuestionIndex?: number;
-  /** Draft answers synced over remote control, keyed answer_0/answer_1. */
+  /** remote 控制链路同步的草稿答案，key 为 answer_0 / answer_1。 */
   answerDrafts?: Record<string, string[]>;
   origin?: ZCodeInteractionRequestOrigin;
-  /** Raw ElicitationSchema payload */
+  /** ElicitationSchema 原始 payload */
   schema?: unknown;
 }
-/** One ZCode elicitation question */
+/** ZCode Elicitation 单个问题 */
 export interface ZCodeElicitationQuestion {
   question: string;
   header: string;
   options: ZCodeElicitationOption[];
   multiSelect?: boolean;
 }
-/** One ZCode elicitation option */
+/** ZCode Elicitation 选项 */
 export interface ZCodeElicitationOption {
   value: string;
   label: string;
   description?: string;
 }
-/** ZCode elicitation response event */
+/** ZCode Elicitation 响应事件 */
 export interface ZCodeElicitationResponse {
   type: "elicitation_response";
   taskId: string;
@@ -760,41 +780,41 @@ export interface ZCodeUsage {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
-  /** Tokens spent on reasoning/thinking; mirrors the agent's `thoughtTokens`. */
+  /** 推理/思考消耗的 token 数；对齐 agent `thoughtTokens`。 */
   reasoningTokens?: number;
-  /** Cache-hit input tokens */
+  /** 命中缓存的 input token 数 */
   cachedInputTokens?: number;
-  /** Cache-write input tokens */
+  /** 写入缓存的 input token 数 */
   cachedWriteInputTokens?: number;
 }
 export interface ZCodeContextCacheUsage {
-  /** Input tokens of the latest main-turn provider report. */
+  /** Provider 上报的最近一次主轮输入 token 数。 */
   inputTokens: number;
-  /** Cache-hit tokens of the latest main-turn provider report. */
+  /** Provider 上报的最近一次主轮缓存命中 token 数。 */
   cacheReadTokens: number;
-  /** Cache-write tokens of the latest main-turn provider report. */
+  /** Provider 上报的最近一次主轮缓存写入 token 数。 */
   cacheWriteTokens: number;
-  /** Cache hit ratio of the latest main-turn provider usage; null when unknown. */
+  /** 最近一次主轮 provider usage 的缓存命中率；未知时为 null。 */
   latestHitRate?: number | null;
-  /** Main-turn requests folded into the running average. */
+  /** 参与累计平均的主轮请求数量。 */
   hitRateRequestCount?: number;
-  /** Main-turn input tokens folded into the average. */
+  /** 参与累计平均的主轮 input token 总量。 */
   totalInputTokens?: number;
-  /** Main-turn cache-read tokens folded into the average. */
+  /** 参与累计平均的主轮 cache read token 总量。 */
   totalCacheReadTokens?: number;
-  /** Main-turn cache-write tokens folded into the average. */
+  /** 参与累计平均的主轮 cache write token 总量。 */
   totalCacheWriteTokens?: number;
-  /** Agent-normalized running cache-hit ratio returned to the app; null when unknown. */
+  /** Agent 归一化后返回给 app 的主轮累计平均缓存命中率；未知时为 null。 */
   hitRate: number | null;
 }
-/** Task-level cumulative token delta pushed after each model request. */
+/** Agent 每次模型请求完成后推送的 task 累计 token 增量。 */
 export interface ZCodeTaskTokenUsageDelta {
   type: "task_token_usage_delta";
   taskId: string;
   traceId: TraceId;
   inputId?: InputId;
   queryId?: QueryId;
-  /** Stable dedup key, usually the ZCode Protocol eventId. */
+  /** 稳定去重键，通常来自 ZCode Protocol eventId。 */
   eventKey: string;
   eventId?: string;
   querySource?: string;
@@ -806,7 +826,7 @@ export type ZCodeTaskNetworkDebugStatusType =
   | "model_request_failed"
   | "model_retry_scheduled"
   | "model_stream_stalled";
-/** Agent model-network status debug event; metadata and redacted headers only, never response bodies. */
+/** Agent 模型网络状态调试事件；只携带元信息和脱敏 header，不携带 response body/data。 */
 export interface ZCodeTaskNetworkDebugStatus {
   type: "task_network_debug_status";
   taskId: string;
@@ -840,9 +860,9 @@ export interface ZCodeTaskNetworkDebugStatus {
   requestHeaderCount: number;
   responseHeaderCount: number;
 }
-// ---- Newer stream event types ----
+// ---- 新增流式事件类型 ----
 
-/** Agent-pushed config change (rate-limit model downgrade, mode coupling, ...). */
+/** Agent 主动推送配置变更（如 rate limit 降级模型、模式联动变化） */
 export interface ZCodeConfigOptionUpdate {
   type: "config_option_update";
   taskId: string;
@@ -850,14 +870,14 @@ export interface ZCodeConfigOptionUpdate {
   inputId?: InputId;
   configOptions: ZCodeConfigOption[];
 }
-/** zcode-cli/GLM-specific: after a model switch, sync reasoning options and the context window. */
+/** zcode-cli/GLM agent 专属：模型变化后同步思考等级选项和上下文窗口。 */
 export interface ZCodeGlmAgentModelStateUpdate extends ZCodeGlmAgentModelStateUpdatePayload {
   type: "glm_agent_model_state_update";
   taskId: string;
   traceId: TraceId;
   inputId?: InputId;
 }
-/** Agent pushes the available slash-command list */
+/** Agent 推送可用的 slash commands 列表 */
 export interface ZCodeAvailableCommandsUpdate {
   type: "available_commands_update";
   taskId: string;
@@ -865,7 +885,7 @@ export interface ZCodeAvailableCommandsUpdate {
   inputId?: InputId;
   commands: ZCodeSlashCommand[];
 }
-/** Agent pushes a mode change (e.g. architect auto-switching to code) */
+/** Agent 推送模式变更（如从 architect 自动切到 code） */
 export interface ZCodeModeUpdate {
   type: "mode_update";
   taskId: string;
@@ -874,8 +894,8 @@ export interface ZCodeModeUpdate {
   currentModeId: string;
   availableModes: ZCodeTaskModeInfo[];
 }
-/** Transient state while the agent API hits a retryable error; memory-UI only, never persisted.
- * attempt is the in-flight retry ordinal starting at 1, not the total attempts.
+/** Agent API 遇到可重试错误时的临时状态；只用于内存 UI，不写入任务持久化。
+ * attempt 表示当前正在进行的“第几次重试”，从 1 开始，不是总尝试次数。
  */
 export interface ZCodeApiRetryStatus {
   kind: "api_retry";
@@ -885,7 +905,7 @@ export interface ZCodeApiRetryStatus {
   errorStatus: number | null;
   error: string;
 }
-/** Agent pushes metadata updates such as the session title */
+/** Agent 推送会话标题等元信息更新 */
 export interface ZCodeSessionInfoUpdate {
   type: "session_info_update";
   taskId: string;
@@ -893,16 +913,16 @@ export interface ZCodeSessionInfoUpdate {
   inputId?: InputId;
   title?: string | null;
   /**
-   * Optional API-retry state patch.
+   * 可选的 API 重试状态补丁。
    *
-   * `undefined`: this session_info_update left the field untouched;
-   * `null`: explicitly clear the retry state;
-   * object: enter/update the retrying state.
+   * `undefined` 表示本次 session_info_update 没有碰这个字段；
+   * `null` 表示显式清空重试状态；
+   * 对象表示进入/更新重试中。
    */
   apiRetry?: ZCodeApiRetryStatus | null;
   /**
-   * zcode-cli /goal state patch via the compat session_info_update._meta.zcode.target projection.
-   * `undefined`: no target change; `target: null`: cleared.
+   * zcode-cli 通过兼容 session_info_update._meta.zcode.target 投影的 /goal 状态补丁。
+   * `undefined` 表示本次没有 target 变化；`target: null` 表示清空。
    */
   target?: ZCodeTaskGoalChangedPatch;
 }
@@ -913,24 +933,24 @@ export interface ZCodeGoalVerificationUpdate {
   inputId?: InputId;
   verification: ZCodeGoalVerification;
 }
-/** Agent pushes live context-window usage */
+/** Agent 推送实时上下文窗口使用情况 */
 export interface ZCodeUsageUpdate {
   type: "usage_update";
   taskId: string;
   traceId: TraceId;
   inputId?: InputId;
-  /** Context-window size in tokens */
+  /** 上下文窗口总大小（token 数） */
   size: number;
-  /** Tokens used so far */
+  /** 当前已使用的 token 数 */
   used: number;
-  /** Cumulative cost */
+  /** 累计费用 */
   cost?: { amount: number; currency: string } | null;
-  //** Cache-hit info exposed by the latest main-turn provider usage. */
+  /** 当前主轮 provider usage 暴露的缓存命中信息。 */
   cache?: ZCodeContextCacheUsage;
-  /** Source-attributed context character estimate for UI ratios; never a token ledger. */
+  /** Agent 按来源估算的上下文字符量，用于 UI 展示比例，不作为 token 账本。 */
   breakdown?: ZCodeContextUsageBreakdownItem[];
 }
-/** Background-task control item from the agent runtime; host-memory state only, never written to session files. */
+/** Agent runtime 上报的后台任务控制项；只表示当前 host 内存态，不写入 session 文件。 */
 export interface ZCodeBackgroundTaskControlItemsUpdate {
   type: "background_bash_jobs_update";
   taskId: string;
@@ -938,7 +958,7 @@ export interface ZCodeBackgroundTaskControlItemsUpdate {
   inputId?: InputId;
   jobs: ZCodeBackgroundTaskControlItem[];
 }
-/** After flushing residual data, tell the UI to re-pull the snapshot so late stream data renders */
+/** 残余数据 flush 后通知 UI 重新拉取快照，确保迟到的流式数据能被渲染 */
 export interface ZCodeTaskSnapshotUpdated {
   type: "task_snapshot_updated";
   workspacePath: string;
@@ -972,7 +992,7 @@ export interface ZCodeTaskSendPromptCommand extends ZCodeTaskRuntimeCommandBase 
   type: "send_prompt";
   content: string;
   attachments?: ZCodePromptAttachment[];
-  /** Scheduled-dispatch host commands must keep the automation context or queue drain re-exposes CronCreate. */
+  /** 定时任务派发的 host command 必须保留 automation 上下文，避免队列 drain 后重新暴露 CronCreate。 */
   automationId?: string;
 }
 export type ZCodeTaskRuntimeCommand = ZCodeTaskSendPromptCommand;
@@ -992,24 +1012,24 @@ export interface TaskStreamMirrorBatch {
   ops: TaskStreamMirrorOp[];
   terminal: boolean;
 }
-// ---- Persisted shape ----
+// ---- 持久化格式 ----
 
 export interface ZCodeSessionFile {
   meta: ZCodeTaskMeta;
   messages: ZCodePersistedMessage[];
-  /** File-change records, per turn */
+  /** 文件变更记录，按轮次存储 */
   fileChanges?: ZCodePersistedFileChange[];
-  /** Git checkpoint metadata per turn, for undo orchestration only */
+  /** Git checkpoint 元信息，按轮次存储，仅用于撤销编排 */
   turnCheckpoints?: ZCodePersistedTurnCheckpoint[];
 }
 export interface ZCodeSessionRuntimeSnapshot {
   pendingPermissions?: ZCodePermissionRequest[];
   pendingElicitations?: ZCodeElicitationRequest[];
-  /** Active turn kind of this session; lets UI separate streaming from compact maintenance. */
+  /** 当前 session 的 active turn 类型；用于 UI 区分普通 streaming 与 compact 维护态。 */
   activeTurnKind?: ZCodeSessionActiveTurnKind;
-  /** Agent API network retries are runtime hints: snapshot-restored only, never in session JSON. */
+  /** Agent API 网络重试是运行态提示，只随 snapshot 恢复，不写入 session JSON。 */
   apiRetry?: ZCodeApiRetryStatus | null;
-  /** Context usage from the ZCode Protocol projection; restores the legacy task UI's context meter. */
+  /** ZCode Protocol projection 中的上下文窗口用量，用于恢复旧 task UI 的右下角 context meter。 */
   contextUsage?: {
     used: number;
     size: number;
@@ -1020,66 +1040,66 @@ export interface ZCodeSessionRuntimeSnapshot {
   streamWatermark?: TaskStreamWatermark;
   pendingCommands?: ZCodeTaskRuntimeCommand[];
   /**
-   * Recovery view mapped from the agent session store's persisted todos.
-   * The UI consumes it to restore the todo panel; never written back to legacy session JSON.
+   * 从 agent session store 的持久 todo 映射出的恢复态。
+   * UI 只消费它恢复 todo 面板，不把该字段写回旧 session JSON。
    */
   plan?: ZCodePlanStep[] | null;
   /**
-   * Runtime projection of the goal summary; computed on demand from agent DB/message tool parts, never into task-index.
+   * 目标摘要的运行态投影；从 agent DB / message tool parts 临时计算，不写入 task-index。
    */
   goalStats?: ZCodeTaskGoalStats | null;
   goalVerifications?: ZCodeGoalVerification[] | null;
   goalVerificationTimeline?: ZCodeGoalVerificationTimelineMeta[] | null;
   /**
-   * Grouped todos projected from session TodoWrite history; restore display only, never the todo authority.
+   * session 历史 TodoWrite 投影出的分组 todo；用于恢复展示，不作为 todo 权威存储。
    */
   todoGroups?: ZCodeTodoGroup[] | null;
-  /** Compat field carrying host/runtime background-task control; snapshot-restorable, never in session JSON. */
+  /** 兼容字段：承载 host/runtime 运行态后台任务 control，可随 snapshot 恢复，但不持久化到 session JSON。 */
   backgroundBashJobs?: ZCodeBackgroundTaskControlItem[];
 }
 export interface ZCodeTaskSnapshotHistory {
-  /** Whether the response window trimmed earlier messages; getTaskSnapshot-only, never in session JSON. */
+  /** 响应态历史窗口是否裁掉了更早消息；只由 getTaskSnapshot 返回，不写入 session JSON。 */
   truncatedBefore: boolean;
-  /** Visible message count before trimming; the UI uses it to offer older-history fetch. */
+  /** 裁剪前可见消息总数，用于 UI 判断是否还能补拉更早历史。 */
   totalMessages: number;
 }
 export type ZCodeTaskSnapshot = ZCodeSessionFile & {
-  /** Non-persisted runtime state, assembled by getTaskSnapshot only; never into session JSON. */
+  /** 非持久化运行态，只由 getTaskSnapshot 组装返回，禁止写入 session JSON。 */
   runtime?: ZCodeSessionRuntimeSnapshot;
-  /** Non-persisted window metadata: whether this snapshot response is the tail window. */
+  /** 非持久化历史窗口元数据，只描述本次 snapshot 响应是否为尾部窗口。 */
   history?: ZCodeTaskSnapshotHistory;
-  /** Visible commands from the agent/app channel; restores the `/` panel, never in session JSON. */
+  /** Agent/app 通信返回的可见命令列表；用于恢复 `/` 面板，不写入 session JSON。 */
   slashCommands?: ZCodeSlashCommand[];
-  /** UI config projected from session settings; snapshot-only, never written back. */
+  /** 从 session settings 投影出的 UI 配置；只随 snapshot 返回，不写入 session JSON。 */
   configOptions?: ZCodeConfigOption[];
 };
 export type ZCodeTurnFileState = "applied" | "reverted";
-/** Persisted per-turn file changes */
+/** 持久化的轮次文件变更 */
 export interface ZCodePersistedFileChange {
   turnIndex: number;
   snapshots: ZCodePersistedFileSnapshot[];
-  /** Whether this turn's changes are still applied to the workspace */
+  /** 当前这轮文件变更是否仍应用在 workspace 上 */
   fileState?: ZCodeTurnFileState;
 }
-/** Persisted per-turn file checkpoint metadata */
+/** 持久化的轮次文件 checkpoint 元信息 */
 export interface ZCodePersistedTurnCheckpoint {
   turnIndex: number;
-  /** File checkpoint from before the turn */
+  /** 该轮开始前的文件状态 checkpoint */
   baseFileCheckpointId: string;
-  /** File checkpoint after the turn; nullable while incomplete */
+  /** 该轮结束后的文件状态 checkpoint；未完成时允许为空 */
   resultFileCheckpointId?: string;
 }
-/** Persisted file snapshot */
+/** 持久化的文件快照 */
 export interface ZCodePersistedFileSnapshot {
   path: string;
   beforeContent: string | null;
   afterContent: string;
   writeCount: number;
-  /** Response-snapshot only: the body was first-paint-trimmed; fetch full content by ref. */
+  /** 仅用于响应态快照：表示文件快照正文已被首屏预算裁剪，可按 ref 拉取完整内容。 */
   contentRefs?: ZCodeTaskSnapshotFileContentRef[];
 }
-/** Persisted message part recording the content/thought/tool-call interleave.
- *  History restore rebuilds the UI parts array from it, so prose never piles above and tools below. */
+/** 持久化消息的 parts 元素，记录 content / thought / tool-call 的交错顺序。
+ *  恢复历史时用它还原 UI 侧的 parts 数组，避免所有文字堆到上面、工具调用排到下面。 */
 export type ZCodePersistedMessagePart =
   | { type: "content"; content: string }
   | { type: "thought"; content: string }
@@ -1088,41 +1108,41 @@ export type ZCodeAssistantMessageFeedback = "like" | "dislike";
 export type ZCodeAssistantCheckpointState = "partial";
 export type ZCodeAssistantCheckpointReason = "tool_completed" | "part_boundary" | "periodic";
 export interface ZCodePersistedMessage {
-  /** Protocol-level original messageId; keeps live messages and snapshot-restored dividers the same identity. */
+  /** 协议侧原始 messageId；用于让实时消息和 snapshot 恢复后的 timeline divider 保持同一身份。 */
   id?: string;
-  /** Original messageIds preserved through assistant merge, so timeline anchors still hit merged children. */
+  /** 投影合并 assistant 后保留的原始 messageId 集合，用于 timeline anchor 仍能命中被合并的子消息。 */
   mergedMessageIds?: string[];
   role: "user" | "assistant";
   content: string;
   timestamp: number;
-  /** Legacy goal iteration owning the assistant body; history-row display only, never verifier round logic. */
+  /** assistant 归属的 legacy goal 展示迭代；仅用于 UI 历史区状态行，不参与 verifier 轮次判定。 */
   goalIteration?: number;
-  /** Model owning this message when sent; readers fall back to task.meta.model for legacy rows. */
+  /** 发送该消息时所归属的模型；历史旧数据缺失时由读取侧回退到 task.meta.model。 */
   model?: string;
-  /** Plain-text char count; token estimates divide by a constant, recomputable on policy change. */
+  /** 纯文本字符数快照；估算 token 时统一按常量除数换算，后续改口径时可重算。 */
   characterCount?: number;
-  /** Final assistant duration, persisted at round end so history restore never re-derives it from timestamps */
+  /** assistant 历史区最终耗时；仅在本轮结束后落盘，避免历史恢复时再用 timestamp 反推导致时长失真 */
   durationMs?: number;
-  /** Whether the assistant ended by user stop/abort; suppresses latest-reply promotion. */
+  /** assistant 是否以用户主动停止或异常中断结束；用于抑制 latest 回复区的提升。 */
   interrupted?: boolean;
-  /** Local feedback on the assistant reply; ZCode display/stats only, never injected into agent context. */
+  /** 用户对 assistant 回复的本地反馈；仅用于 ZCode 展示/统计，不注入 Agent 上下文。 */
   feedback?: ZCodeAssistantMessageFeedback;
   attachments?: ZCodePromptAttachment[];
   tools?: ZCodePersistedToolCall[];
   thought?: string;
-  /** Part interleaving so history restore keeps the original content/tool-call order */
+  /** 消息各部分的交错顺序，用于历史恢复时保持 content 和 tool-call 的原始排列 */
   parts?: ZCodePersistedMessagePart[];
-  /** In-flight assistant snapshot; restores to the last parts boundary after crashes, not a natural completion. */
+  /** assistant 运行中快照；用于崩溃/重启后恢复到最近一次 parts 边界，不代表本轮自然完成。 */
   checkpointState?: ZCodeAssistantCheckpointState;
   checkpointReason?: ZCodeAssistantCheckpointReason;
   checkpointUpdatedAt?: number;
-  /** Conversation turn owning this message; links per-turn change summaries and rollbacks */
+  /** 该消息所属的对话轮次，用于关联 per-turn 文件变更摘要和回滚 */
   turnIndex?: number;
-  /** Response-snapshot only: bulky fields first-paint-trimmed; fetch the full body by ref. */
+  /** 仅用于响应态快照：表示大字段已被首屏预算裁剪，可按 ref 拉取完整正文。 */
   bodyRefs?: ZCodeTaskSnapshotBodyRef[];
-  /** Response-snapshot only: slice info when tools were count-trimmed; fetch more calls with it. */
+  /** 仅用于响应态快照：tools 被按条数裁剪时的切片信息，可用于补拉更多工具调用。 */
   toolSlice?: ZCodeTaskSnapshotToolSlice;
-  /** Synthetic divider metadata (context_compaction/session_fork), snapshot-restored for the UI separator. */
+  /** synthetic divider 元数据（context_compaction / session_fork），随 snapshot 恢复用于 UI 渲染分隔条。 */
   syntheticTimeline?: ZCodeTimelineMeta;
 }
 export type ZCodeTaskSnapshotBodyField = "content" | "thought";
@@ -1156,7 +1176,7 @@ export interface ZCodeTaskSnapshotToolSlice {
   endToolIndexExclusive: number;
 }
 export interface ZCodePersistedToolCall {
-  /** ZCode canonical tool name; legacy snapshots may have parked title here -- stay tolerant. */
+  /** ZCode 固定工具名；旧快照里可能曾把 title 落在这里，读取侧需兼容。 */
   toolName?: string;
   title?: string;
   kind?: string;
@@ -1165,7 +1185,7 @@ export interface ZCodePersistedToolCall {
   output?: unknown;
   error?: string;
   raw?: unknown;
-  /** Response-snapshot only: bulky tool fields first-paint-trimmed; fetch full content by ref. */
+  /** 仅用于响应态快照：表示工具大字段已被首屏预算裁剪，可按 ref 拉取完整内容。 */
   snapshotRefs?: ZCodeTaskSnapshotToolFieldRef[];
 }
 export type TaskRealtimeReason =
@@ -1174,12 +1194,12 @@ export type TaskRealtimeReason =
   | "assistant_message_saved"
   | "task_status_changed"
   | "task_meta_changed"
-  // Pure config changes such as model switches used to ride task_meta_changed, leaving the UI unable to tell
-  // ownership meta changes (rename/unread) from ownership-irrelevant config changes --
-  // every switch triggered a global membership re-pull plus a full refresh. This reason lets policy degrade precisely.
+  // 切模型这类纯配置变更过去混在 task_meta_changed 里广播，UI 无法区分
+  // "归属相关 meta 变更（rename/unread）"和"与列表归属无关的配置变更"，
+  // 导致每次切模型都触发全局 membership 重拉 + 整表刷新。单独一个 reason 让策略层精确降级。
   | "task_model_changed"
-  // Title updates (first-message title, post-turn auto-title) are equally ownership-irrelevant and high-frequency;
-  // inside task_meta_changed they would trigger a global membership re-pull on every send/settle.
+  // 标题更新（首条消息写 title / 收口后自动标题生成）同样与归属无关且高频，
+  // 混在 task_meta_changed 里会让每次发送/收口都触发全局 membership 重拉。
   | "task_title_changed"
   | "task_pinned"
   | "task_unpinned"

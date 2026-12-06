@@ -1,19 +1,19 @@
-/* oxlint-disable eslint(max-lines) -- V4ComposerToolbar concentrates model/reasoning/context-usage; further splits would break the toolbar hotkey and model-catalog memo shared state. */
+/* oxlint-disable eslint(max-lines) -- V4ComposerToolbar 汇聚模型/思考深度/context usage 三件套；继续拆分会打散工具条热键与模型目录 memo 的共享状态。 */
 /**
- * V4 composer toolbar.
+ * V4 composer 工具条。
  *
- * Presentational pieces reuse the old chat-input-toolbar props-only components (ModelConfigSelect /
- * ChatModeSwitchControl / ThoughtLevelCycleControl / ChatContextUsage) with visuals matching the old
- * ChatInputToolbar; state orchestration is brand-new v4 wiring -- none of the old ChatInputToolbar
- * effect chains / legacy protocol write paths:
- * - current model/level come from the Composer; live-session usage from snapshot.usage.contextWindow
- * - model/reasoning/mode only update the Composer intent for the next Submission
- * - model static facts come from the target Host ModelSelectionView; workspace configOptions supply only
- *   non-model presentation such as mode
+ * 展示件全部复用旧 chat-input-toolbar 的纯 props 组件（ModelConfigSelect /
+ * ChatModeSwitchControl / ThoughtLevelCycleControl / ChatContextUsage），外观与旧
+ * ChatInputToolbar 对齐；但状态编排是全新 v4 wiring，不复活旧 ChatInputToolbar 的
+ * effect 链 / 旧协议写路径：
+ * - 当前模型/档位来自 Composer；已运行会话的用量来自 snapshot.usage.contextWindow
+ * - 模型、思考深度和模式只更新下一次 Submission 的 Composer 意图
+ * - 模型静态事实来自目标 Host ModelSelectionView；workspace configOptions 只提供
+ *   mode 等非模型 presentation
  *
- * New tasks and live sessions share the same Composer display facts; prewarm fills neither model nor level.
- * At submit the host (SessionPane) sends the frozen choices with the Submission.
- * The trio must not all gate on config!==null -- drafts would render nothing at all.
+ * 新任务和已有会话采用相同的 Composer 显示事实；prewarm 不补模型或档位。
+ * 提交时由宿主（SessionPane）把冻结选择随 Submission 一起发送。
+ * 三件套不能全部门控在 config!==null 上——草稿态会整体不渲染。
  */
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlarmClockIcon } from "lucide-react";
@@ -22,8 +22,6 @@ import {
   BUILTIN_MODEL_PROVIDER_IDS,
   getModelProviderFamilySpec,
   resolveModelProviderFamilySpecByProviderId,
-  TID_V4_MODEL_CONFIG,
-  TID_V4_COMPOSER_INPUT,
   ZCODE_AGENT_PROVIDER,
   type ProviderFamilyConnectionSelection,
   type ProviderFamilyConnectionSelectionSettings,
@@ -34,12 +32,18 @@ import {
   type ZCodeConfigOption,
   type ZCodeProvider,
 } from "@zcode/shared";
+import { TID_V4_MODEL_CONFIG, TID_V4_COMPOSER_INPUT } from "@zcode/shared/test-ids";
 import type {
   SessionConfigState,
   SessionPhase,
   SessionUsageState,
 } from "@zcode/shared/zcode-protocol-v4";
-import { ModelConfigSelect, type ModelSelectGroup } from "@/ModelConfigSelect.js";
+import {
+  ModelConfigSelect,
+  type ModelConfigSelectGuide,
+  type ModelSelectGroup,
+} from "@/ModelConfigSelect.js";
+import type { ComposerModelOptions } from "@/chat-input-toolbar/ComposerModelMenu.js";
 import { Button } from "@/components/ui/button.js";
 import { HighspeedModelIndicator } from "@/highspeed/HighspeedModelIndicator.js";
 import { formatHighspeedRemainingTime } from "@/highspeed/highspeedTime.js";
@@ -53,7 +57,10 @@ import {
   type ChatStartPlanBalanceConfig,
 } from "@/chat-input-toolbar/StartPlanContextBalance.js";
 import { ThoughtLevelCycleControl } from "@/chat-input-toolbar/ThoughtLevelCycleControl.js";
-import { getNextThoughtLevelValue } from "@/chat-input-toolbar/thoughtLevelOptions.js";
+import {
+  getNextThoughtLevelValue,
+  getThoughtLevelLabel,
+} from "@/chat-input-toolbar/thoughtLevelOptions.js";
 import type { V4ComposerConfigPicker } from "@/v4/composer/configPickerState.js";
 import { useToolbarShortcutBindings } from "@/v4/composer/toolbarShortcuts.js";
 import {
@@ -66,9 +73,21 @@ import {
   setPendingSettingsUsageCodingPlanIntent,
 } from "@/lib/settingsNavigation.js";
 import { useTabStore } from "@/store/TabStoreProvider.js";
+import { isSettingsTab } from "@/store/tabStore.js";
 import type { ModelSelectionView } from "@zcode/services";
-import type { ModelSelectionState } from "@/hooks/useModelSelectionView.js";
+import type {
+  ModelSelectionState,
+  ModelSelectionRefreshResult,
+} from "@/hooks/useModelSelectionView.js";
 import { useProviderSettingsView } from "@/hooks/useProviderSettingsView.js";
+import { useBaseWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
+import { useComposerConnectionSwitch } from "@/hooks/useComposerConnectionSwitch.js";
+import {
+  buildComposerPlanGroups,
+  composerConnectionKey,
+  chooseConnectionModel,
+} from "@/lib/composerPlanGroups.js";
+import { useZCodeStoreWithDefault } from "@/store/StoreProvider.js";
 import { useSettings } from "@/hooks/useSettingService.js";
 import {
   useUsageEntitlement,
@@ -103,14 +122,14 @@ import {
   resolveDraftThoughtCurrentValue,
 } from "@/v4/composer/draftWorkspaceDefaults.js";
 
-// Re-export the split-out pieces (mode selection moved to V4ComposerModeControls in the line-count split):
-// existing consumers (ConversationComposer) keep importing from this module; the surface is unchanged.
+// 拆分件再导出（模式选择移居 V4ComposerModeControls，超行数拆分）：
+// 既有消费方（ConversationComposer）继续从本模块入口 import，接口面不变。
 export { V4ComposerModeSwitch } from "@/v4/composer/V4ComposerModeControls.js";
 
 const V4_COMPOSER_INPUT_SELECTOR = `[data-testid="${TID_V4_COMPOSER_INPUT}"]`;
 const MODEL_SELECTION_LOADING_STATE: ModelSelectionState = { status: "loading" };
 
-/** Stable no-op callback (the hotkey hook singleton handles only this component's options; other actions placeholder). */
+/** 稳定空回调（热键 hook 单实例只处理本组件拥有的选项，其余动作占位）。 */
 function noop(): void {}
 
 function HighspeedCountdown({ expiresAt }: { expiresAt: number }) {
@@ -137,8 +156,8 @@ function HighspeedCountdown({ expiresAt }: { expiresAt: number }) {
     { time: remainingTime },
   );
 
-  // Root cause: the countdown collapsed after Think, keeping a fixed 82px in medium-narrow windows;
-  // narrow windows collapse the value but keep the hoverable clock entry.
+  // Bug 根因：倒计时原先晚于 Think 折叠，在中等窄窗口继续占用固定 82px；
+  // 窄窗口只收起数值，保留可 hover 的时钟入口。
   return (
     <span
       aria-label={absoluteExpiryLabel}
@@ -218,7 +237,7 @@ function resolveV4ContextPlanConnection(params: {
     return { kind: "none" };
   }
 
-  // Start quota belongs to the input's effective model; a global paid connection must not gate its queries.
+  // Start 额度属于输入框的有效模型；全局付费连接不能作为它的查询门禁。
   if (providerFamily.kind === "start") {
     const providerId = params.providerId?.trim();
     if (
@@ -279,9 +298,9 @@ function resolveContextTeamUsageSourceFromEntitlementSnapshot({
   const subscription = snapshot.subscription?.details[0] ?? null;
   const productId =
     snapshot.context.productId?.trim() || subscription?.productId?.trim() || "current";
-  // The old createBigModelTeamPlanConnectionKey + bigmodelCodingPlan providerId hardcode made
-  // zai team snapshots emit bigmodel-prefixed sourceIds (inconsistent with settings/usage
-  // sources). Look the family up from snapshot.provider.id and use the matching prefix.
+  // 原 createBigModelTeamPlanConnectionKey + bigmodelCodingPlan providerId 硬编码，
+  // zai team snapshot 也生成 bigmodel 前缀 sourceId（与设置页/usage sources 不一致）。
+  // 从 snapshot.provider.id 反查 family，生成对应前缀。
   const familySpec = resolveModelProviderFamilySpecByProviderId(snapshot.provider?.id ?? "");
   const family: ProviderFamilyDomain = familySpec?.id ?? "bigmodel";
   if (!accountAccess) {
@@ -325,8 +344,8 @@ function resolveContextCodingPlanUsageSource(params: {
   accountAccess?: ZCodeProviderAccountAccess | ZCodeAccountAccess | null;
   cachedTeamSources?: readonly CodingPlanUsageSource[];
   entitlementSnapshot?: UsageEntitlementSnapshot | null;
-  // The old type/guard hardbound bigmodelCodingPlan, so zai team contexts always returned
-  // null. Open it to both zai/bigmodel codingPlan provider ids.
+  // 原类型/守卫硬绑 bigmodelCodingPlan，zai team 上下文永远返回 null。
+  // 放开为 zai/bigmodel 两种 codingPlan providerId。
   providerId?:
     | typeof BUILTIN_MODEL_PROVIDER_IDS.bigmodelTeamCodingPlan
     | typeof BUILTIN_MODEL_PROVIDER_IDS.zaiTeamCodingPlan;
@@ -374,61 +393,69 @@ export interface V4ComposerToolbarProps {
   modelSelectionView?: ModelSelectionView | null;
   modelSelectionState?: ModelSelectionState;
   modelSelectionReload?: () => void;
+  modelSelectionRefresh?: () => Promise<ModelSelectionRefreshResult>;
   sessionId: string | null;
   phase: SessionPhase | null;
   provider?: ZCodeProvider;
-  /** Whether this toolbar runs in the web remote-control shell. */
+  /** 当前工具条是否运行在 Web 远控壳中。 */
   isWebRemoteControl?: boolean;
-  /** Whether the viewport is the mobile input layout. */
+  /** 当前视口是否为手机输入布局。 */
   isMobileViewport?: boolean;
-  /** Draft state (sessionId=null); distinguishes the new-task presentation only, never the selection source. */
+  /** 草稿态（sessionId=null），仅区分新任务呈现，不改变选择来源。 */
   draftMode?: boolean;
-  /** The scope's Composer selection; both new tasks and existing sessions display only this state. */
+  /** 当前 scope 的 Composer 选择；新任务与已有会话都只显示这份状态。 */
   draftConfig?: Partial<SessionConfigState>;
   usage: SessionUsageState | null;
   disabled: boolean;
-  /** While a Highspeed card is active the turn's model is locked; no picker or shortcut switching. */
+  modelSelectionPending?: boolean;
+  onConnectionPendingChange?: (pending: boolean) => void;
+  /** Highspeed 卡生效时固定本轮模型，禁止通过选择器或快捷键切换。 */
   modelLocked?: boolean;
-  /** Show the Highspeed model and countdown once the diffusion tail starts (immediately on restore entrances). */
+  /** 扩散尾段开始后（恢复入场则立即）展示 Highspeed 模型与倒计时。 */
   highspeedPresented?: boolean;
-  /** Whether this entrance is a fresh-draw activation; restore entrances never flip the model page. */
+  /** 本次入场是否为 draw 新命中的激活动效；恢复入场的模型标识不做翻页。 */
   highspeedEntranceAnimated?: boolean;
-  /** One sweep after the model flip settles. */
+  /** 模型翻页完成并静置后播放一次扫光。 */
   highspeedSweepActive?: boolean;
-  /** Highspeed card expiry; when set, a countdown shows between model and Think. */
+  /** Highspeed 卡片过期时间；有值时在模型与 Think 之间显示倒计时。 */
   highspeedExpiresAt?: number;
-  /** Model bound by the draw response; overrides the trigger copy only while locked. */
+  /** draw 响应绑定的模型；只覆盖锁定期的触发器文案。 */
   highspeedModel?: string;
-  // Exclusive owner of config pickers within one composer; renderer-local presentation only.
+  /** 单个 composer 内的配置 picker 排他 owner；只属于 renderer-local presentation。 */
   activeConfigPicker: V4ComposerConfigPicker | null;
   onConfigPickerOpenChange: (picker: V4ComposerConfigPicker, open: boolean) => void;
   /**
-   * Selected model (providerId/modelId decoded from the catalog value); updated and persisted by the Composer owner.
-   * sourceModel only tags this interaction's origin -- never backfill CAS or reasoning levels from the Session projection.
+   * 选中模型（providerId/modelId 来自目录 value 解码），由 Composer owner 更新并持久化。
+   * sourceModel 只表达这次用户操作的来源，不从 Session 投影补 CAS 或思考档位。
    */
   onSelectModel: (
     provider: string,
     model: string,
     sourceModel: ModelSelectionSource | null,
-  ) => void;
-  /** Selected reasoning depth; modelContext pins the model targeted by this interaction. */
+    reasoningLevel?: string,
+  ) => void | Promise<void>;
+  /** 选中思考深度；modelContext 固定本次用户操作的目标模型。 */
   onSelectThought: (thought: string, modelContext: { provider: string; model: string }) => void;
   onSwitchMode: (mode: string) => void;
-  /** On prepare/configOptions failure, custom-provider choices enter the workspace recovery chain. */
+  /** prepare/configOptions 失败时，custom provider 选择走 workspace recovery 链。 */
   onRecoverCustomModelSelection?: (
     value: string,
     sourceModel: ModelSelectionSource | null,
   ) => Promise<void> | void;
   onSendCompressionCommand?: (command: string) => void;
+  /** 模型按钮上的一次性引导气泡；设置页覆盖工作区时不显示。 */
+  modelGuide?: ModelConfigSelectGuide | null;
 }
 
-/** Model / reasoning / context-usage cluster (left of the send button, as in the old UI). */
+/** 模型 / 思考深度 / context usage 簇（渲染在发送键左侧，与旧 UI 同位）。 */
 function V4ComposerModelControlsImpl({
   workspacePath,
   workspaceIdentity,
   modelSelectionView = null,
   modelSelectionState = MODEL_SELECTION_LOADING_STATE,
   modelSelectionReload,
+  modelSelectionRefresh,
+  sessionId,
   provider,
   isWebRemoteControl = false,
   isMobileViewport = false,
@@ -436,6 +463,8 @@ function V4ComposerModelControlsImpl({
   draftConfig,
   usage,
   disabled,
+  modelSelectionPending = false,
+  onConnectionPendingChange,
   modelLocked = false,
   highspeedPresented = false,
   highspeedEntranceAnimated = false,
@@ -448,11 +477,12 @@ function V4ComposerModelControlsImpl({
   onSelectThought,
   onSendCompressionCommand,
   onRecoverCustomModelSelection,
+  modelGuide = null,
 }: V4ComposerToolbarProps) {
   const { intl, locale } = useZCodeIntl();
   const { openCodingPlanUpgrade } = useCodingPlanUpgradeDialog();
   const displayProvider = provider ?? ZCODE_AGENT_PROVIDER;
-  // Config-plane read: the workspace default catalog (taskId=null), never legacy session state.
+  // 配置面读取：workspace 缺省目录（taskId=null），不读旧会话态。
   const { error: configOptionsError } = useToolbarConfigOptions(
     workspacePath,
     null,
@@ -462,8 +492,9 @@ function V4ComposerModelControlsImpl({
   const providerSettingsView =
     providerSettingsRead.state.status === "ready" ? providerSettingsRead.state.view : null;
   const providerSourcesLoading = providerSettingsRead.state.status !== "ready";
-  // Config-plane live-service read (interim home: v4-ifying the config plane): the connection selection key feeds the BigModel Team Plan gating exemption.
-  const { settings: sharedSettings } = useSettings();
+  // 配置面存活服务读（过渡归宿 = 配置面 v4 化）：连接方式选中键喂 BigModel Team Plan 门控豁免。
+  const baseServices = useBaseWorkspaceServices();
+  const { settings: sharedSettings } = useSettings({ services: baseServices });
   const {
     entitlements,
     enabledStartPlanProviderIds,
@@ -471,15 +502,25 @@ function V4ComposerModelControlsImpl({
   } = useCodingPlanEntitlements({
     providerSettingsView,
     connectionSelections: sharedSettings?.providerFamilyConnectionSelections,
-    // Context refreshes only on user hover/open; never request quota on composer mount.
+    // Context 只在用户 hover/open 时刷新，不在 composer 挂载时请求额度。
     suppressProviderFingerprintAutoRefresh: true,
   });
   const openSettingsTab = useTabStore((state) => state.openSettingsTab);
+  // 气泡 Portal 位于 body，工作区的 opacity/inert 隐藏不了它；必须跟随设置标签的可见性。
+  const isWorkspaceVisible = useTabStore(
+    (state) => !state.tabs.some((tab) => tab.id === state.activeTabId && isSettingsTab(tab)),
+  );
   const modelTriggerRef = useRef<HTMLSpanElement | null>(null);
   const thoughtTriggerRef = useRef<HTMLSpanElement | null>(null);
-  // Ctrl+M hotkey: bump openRequestKey to ask ModelConfigSelect to open (old handleOpenModelMenuShortcut semantics).
+  // Ctrl+M 热键：递增 openRequestKey 请求 ModelConfigSelect 打开菜单（旧 handleOpenModelMenuShortcut 语义）。
   const [modelMenuOpenRequestKey, setModelMenuOpenRequestKey] = useState(0);
   const [recoveryPending, setRecoveryPending] = useState(false);
+  // 独立档位下拉沿用选中关闭；合并模型面板不能因 ACK 等待收起，否则选模和滑杆都会中断。
+  useEffect(() => {
+    if (modelSelectionPending) {
+      onConfigPickerOpenChange("thought", false);
+    }
+  }, [modelSelectionPending, onConfigPickerOpenChange]);
   const handleOpenModelMenuShortcut = useCallback(() => {
     setModelMenuOpenRequestKey((current) => current + 1);
   }, []);
@@ -507,8 +548,8 @@ function V4ComposerModelControlsImpl({
       } satisfies ZCodeConfigOption)
     : undefined;
 
-  // Empty model/level used to be backfilled from stale Session values, contradicting the actual unsubmittable state.
-  // The Composer owner already initialized; display consumes it and must not backfill again.
+  // 空模型/档位曾被 Session 旧值补回，界面显示与实际不可提交状态矛盾。
+  // 初始化已经由 Composer owner 完成；显示层只消费它，不能再次补值。
   const effectiveConfig = useMemo<SessionConfigState | null>(() => {
     return resolveDraftDisplayedConfig(draftConfig ?? {});
   }, [draftConfig]);
@@ -537,8 +578,8 @@ function V4ComposerModelControlsImpl({
       if (sourceId) {
         writeSidebarUsageCodingPlanProviderPreference(sourceId);
       }
-      // Remaining-quota More goes straight to Coding Plan usage stats (plan preselected via the source preference written above),
-      // not app usage; the generic Usage entry still goes through setPendingSettingsUsageIntent.
+      // 剩余额度「更多」直达 Coding Plan 使用统计（按上面写入的来源偏好选中当前套餐），
+      // 不落到应用用量；通用 Usage 入口仍走 setPendingSettingsUsageIntent。
       setPendingSettingsUsageCodingPlanIntent();
       openSettingsTab();
     },
@@ -568,16 +609,16 @@ function V4ComposerModelControlsImpl({
       return undefined;
     }
     const entitlement = entitlements[contextPlanConnection.providerId];
-    // Start Plan mounts the hover query entry only with its own Account Access.
+    // Start Plan 只有具备独立 Account Access 时才挂载 hover 查询入口。
     const startPlanEntitlementEnabled = enabledStartPlanProviderIds.includes(
       contextPlanConnection.providerId,
     );
     return {
       loading: entitlement?.loading ?? providerSourcesLoading,
-      // The hover access-refresh hook cannot exist only on the Coding Plan config (onAccess):
-      // start-plan users never refresh the daily balance from the context hover, waiting passively for settings/sidebar
-      // refreshes. Wire the same silent access refresh as Coding Plan; the 60s access window
-      // and in-flight merge come from the refresh-policy layer, so hover spam cannot amplify billing/balance calls.
+      // hover access 刷新入口不能只在 Coding Plan 配置上（onAccess）：
+      // start plan 用户 hover context 面板从不主动刷新今日余额，只能等设置页/侧栏
+      // 刷新后被动同步。接入与 Coding Plan 相同的静默 access 刷新；60s access 窗口
+      // 与 in-flight 合并由刷新策略层自动生效，不会因反复 hover 放大 billing/balance 请求。
       ...(startPlanEntitlementEnabled
         ? {
             onAccess: () => refreshCodingPlanEntitlements({ silent: true, reason: "access" }),
@@ -601,36 +642,64 @@ function V4ComposerModelControlsImpl({
     ? contextStartPlanBalanceConfig
     : undefined;
 
-  // The hook used to omit family and pull bigmodel enterprise pricing only, so zai team plans
-  // got no subscription products and the team model group never built. Pass
-  // contextPlanConnection.family so the hook pulls that family's team products.
+  // 按当前连接 family 拉取团队产品，避免 zai 团队误用 bigmodel 产品目录。
+  const connectionFamily =
+    resolveModelProviderFamilySpecByProviderId(effectiveConfig?.provider ?? "")?.id ??
+    sharedSettings?.providerFamilyDomain ??
+    "bigmodel";
+  const user = useZCodeStoreWithDefault((state) => state.user, undefined);
+  const connectionAuthenticated =
+    user !== null &&
+    Boolean(
+      providerSettingsView?.providers.some(
+        (p) =>
+          p.effectiveConfig.access?.type === "zhipu-account" &&
+          p.effectiveConfig.access.accountType === connectionFamily &&
+          p.enabled &&
+          p.accountState?.unavailableReason !== "not-authenticated" &&
+          (p.effectiveConfig.access.mode === "team-coding-plan" ||
+            p.accountState?.availability === "available"),
+      ),
+    );
   const enterpriseProducts = useEnterpriseCodingPlanProducts({
     enabled:
       !providerSourcesLoading &&
-      contextPlanConnection.kind === "teamCoding" &&
-      Boolean(contextAccountProviderAccess),
-    authenticated: true,
-    family: contextPlanConnection.kind === "teamCoding" ? contextPlanConnection.family : undefined,
+      (contextPlanConnection.kind === "teamCoding" || activeConfigPicker === "model") &&
+      connectionAuthenticated,
+    authenticated: connectionAuthenticated,
+    family: connectionFamily,
   });
   const subscribedTeamProducts = useMemo(
     () =>
-      enterpriseProducts.snapshot?.productList.filter((product) => product.subscribed === true) ??
-      [],
-    [enterpriseProducts.snapshot?.productList],
+      (connectionAuthenticated
+        ? enterpriseProducts.snapshot?.productList.filter((product) => product.subscribed === true)
+        : undefined) ?? [],
+    [connectionAuthenticated, enterpriseProducts.snapshot?.productList],
   );
-  const contextTeamUsageSourceCacheRef = useRef<CodingPlanUsageSource[]>([]);
+  const authSessionSeq = useZCodeStoreWithDefault((state) => state.authSessionSeq, 0);
+  const teamUsageScope = useMemo(
+    () => ({}),
+    [baseServices, connectionFamily, user?.id, authSessionSeq],
+  );
+  const contextTeamUsageSourceCacheRef = useRef<{
+    scope: object;
+    sources: CodingPlanUsageSource[];
+  }>({ scope: teamUsageScope, sources: [] });
+  // 原因：独立来源缓存可复活已清空的目录；鉴权边界要在本次渲染就隔离，不能等待 Provider 刷新。
+  if (contextTeamUsageSourceCacheRef.current.scope !== teamUsageScope || !connectionAuthenticated)
+    contextTeamUsageSourceCacheRef.current = { scope: teamUsageScope, sources: [] };
   const contextCodingPlanUsageProviderId =
     contextPlanConnection.kind === "personalCoding" || contextPlanConnection.kind === "teamCoding"
       ? contextPlanConnection.providerId
       : undefined;
   const contextCodingPlanUsageTeamSource = useMemo(
     () =>
-      contextPlanConnection.kind === "teamCoding"
+      connectionAuthenticated && contextPlanConnection.kind === "teamCoding"
         ? resolveContextCodingPlanUsageSource({
             accountAccess: contextAccountProviderAccess?.access,
-            cachedTeamSources: contextTeamUsageSourceCacheRef.current,
-            // The old code hard-fetched the bigmodelCodingPlan entitlement snapshot, finding no
-            // quota for zai team plans; fetch by connection.providerId instead.
+            cachedTeamSources: contextTeamUsageSourceCacheRef.current.sources,
+            // 原硬取 bigmodelCodingPlan 的 entitlement snapshot，
+            // zai team plan 查不到额度。改为按 connection.providerId 取对应 snapshot。
             entitlementSnapshot: entitlements[contextPlanConnection.providerId]?.snapshot ?? null,
             providerId: contextPlanConnection.providerId,
             teamSelection: contextPlanConnection.selection,
@@ -638,6 +707,8 @@ function V4ComposerModelControlsImpl({
           })
         : null,
     [
+      connectionAuthenticated,
+      teamUsageScope,
       contextAccountProviderAccess?.access,
       contextPlanConnection,
       entitlements,
@@ -648,13 +719,16 @@ function V4ComposerModelControlsImpl({
     if (!contextCodingPlanUsageTeamSource) {
       return;
     }
-    const cache = contextTeamUsageSourceCacheRef.current;
+    const cache = contextTeamUsageSourceCacheRef.current.sources;
     const nextCache = cache.filter((source) => source.id !== contextCodingPlanUsageTeamSource.id);
     nextCache.unshift(contextCodingPlanUsageTeamSource);
-    // During Team -> Personal(no_plan) -> Team the org product or personal snapshot can briefly vanish.
-    // Keep the last resolved team source so the composer context balance does not flicker with hydration order.
-    contextTeamUsageSourceCacheRef.current = nextCache.slice(0, 8);
-  }, [contextCodingPlanUsageTeamSource]);
+    // Team -> Personal(no_plan) -> Team 期间企业商品或个人 snapshot 可能短暂缺失。
+    // 保留最近解析过的团队 source，避免输入框 context 余额跟随水合顺序闪断。
+    contextTeamUsageSourceCacheRef.current = {
+      scope: teamUsageScope,
+      sources: nextCache.slice(0, 8),
+    };
+  }, [contextCodingPlanUsageTeamSource, teamUsageScope]);
   const contextCodingPlanUsageSelectedSourceId: SidebarUsageCodingPlanSourceId | undefined =
     contextPlanConnection.kind === "teamCoding"
       ? contextCodingPlanUsageTeamSource?.id
@@ -662,12 +736,12 @@ function V4ComposerModelControlsImpl({
   const teamEntitlement = useUsageEntitlement({
     enabled: !providerSourcesLoading && Boolean(contextCodingPlanUsageTeamSource),
     includeSubscription: true,
-    // The old hardcode always sent bigmodelCodingPlan: with a zai-family team plan selected,
-    // contextCodingPlanUsageTeamSource.providerId is zaiCodingPlan, so the server's
-    // pickQuotaProvider exact match found no zai provider, resolveAuthorization returned null,
-    // and the zai team plan never showed input context usage. Follow the team source's
-    // providerId instead (resolveContextTeamUsageSourceFromEntitlementSnapshot /
-    // resolveV4ContextPlanConnection already produce zai/bigmodelCodingPlan by family).
+    // 原硬编码 bigmodelCodingPlan，zai family team plan 选中时
+    // contextCodingPlanUsageTeamSource.providerId 是 zaiCodingPlan，但这里仍传 bigmodelCodingPlan
+    // → 服务端 pickQuotaProvider 按 providerId 精确匹配选不到 zai provider →
+    // resolveAuthorization 返回 null → zai team plan 的输入框上下文用量区域不显示额度。
+    // 改为跟随 team source 的 providerId（已在 resolveContextTeamUsageSourceFromEntitlementSnapshot
+    // / resolveV4ContextPlanConnection 按 family 正确产出 zaiCodingPlan/bigmodelCodingPlan）。
     preferredProviderId:
       contextCodingPlanUsageTeamSource?.providerId ??
       BUILTIN_MODEL_PROVIDER_IDS.bigmodelIndividualCodingPlan,
@@ -680,8 +754,8 @@ function V4ComposerModelControlsImpl({
   });
   const refreshTaskEntitlements = useCallback(
     async (options?: UsageEntitlementRefreshOptions) => {
-      // The Team Plan context panel isolates its freshness key by sourceId; on task-boundary refresh it publishes
-      // alongside the global entitlement, and the request layer merges same-team keys.
+      // Team Plan 的 context 面板使用 sourceId 隔离自己的 freshness key；任务边界刷新时
+      // 与全局 entitlement 一起发布，底层 request key 会合并相同团队请求。
       await Promise.all([refreshCodingPlanEntitlements(options), teamEntitlement.refresh(options)]);
     },
     [refreshCodingPlanEntitlements, teamEntitlement.refresh],
@@ -786,7 +860,7 @@ function V4ComposerModelControlsImpl({
       ? codingPlanUsageRemainingConfig
       : undefined;
 
-  // High-frequency interaction diagnostics stay at debug so production log volume does not grow per selection.
+  // 高频交互排障只走 debug，避免生产日志量随每次选择增长。
   useEffect(() => {
     if (!draftMode) return;
     logger.debug("[v4-toolbar] draft effectiveConfig changed", {
@@ -797,9 +871,8 @@ function V4ComposerModelControlsImpl({
     });
   }, [draftMode, effectiveConfig, modelSelectionView?.revision]);
 
-  const modelSelectGroups = useMemo<ModelSelectGroup[]>(() => {
-    if (!modelSelectionView) return [];
-    return buildRegistryModelSelectGroups(displayProvider, modelSelectionView, {
+  const modelGroupLabels = useMemo(
+    () => ({
       apiKeyLabel: intl.formatMessage({ id: "settings.modelProvider.apiKey" }),
       apiKeyBadgeLabel: intl.formatMessage({
         id: "settings.modelProvider.connectionMode.apiKeyBadge",
@@ -822,10 +895,15 @@ function V4ComposerModelControlsImpl({
       teamPlanFallbackLabel: intl.formatMessage({
         id: "settings.modelProvider.connectionMode.teamPlan",
       }),
-    });
-  }, [displayProvider, intl, modelSelectionView]);
+    }),
+    [intl],
+  );
+  const modelSelectGroups = useMemo<ModelSelectGroup[]>(() => {
+    if (!modelSelectionView) return [];
+    return buildRegistryModelSelectGroups(displayProvider, modelSelectionView, modelGroupLabels);
+  }, [displayProvider, modelGroupLabels, modelSelectionView]);
 
-  // Fix: restore the Manage Models entry (old onManageModels = open settings at the model providers section).
+  // 修复：恢复「管理模型」入口（老版 onManageModels = 打开设置页并定位模型供应商区）。
   const handleOpenModelProviderSettings = useCallback(() => {
     setPendingSettingsSectionIntent("modelProvider");
     openSettingsTab();
@@ -835,7 +913,7 @@ function V4ComposerModelControlsImpl({
     id: "chat.toolbar.model.manageModels",
   });
 
-  // Encoded value of the current projected model: custom-model encoding when the provider is in the catalog, else the bare model id.
+  // 当前投影模型的编码值：provider 命中目录则按自定义模型编码，否则回落裸 model id。
   const rawModelValue = useMemo(() => {
     if (!effectiveConfig || !effectiveConfig.model) return "";
     const providerExists = modelSelectionView?.providers.some(
@@ -847,9 +925,9 @@ function V4ComposerModelControlsImpl({
     return effectiveConfig.model;
   }, [effectiveConfig, modelSelectionView]);
 
-  // Trigger display fallback -- a `<synthetic>` model (SDK-restore placeholder) or a current model
-  // missing from selectable groups (invalid/offline/signed-out) -> fall back to the placeholder/default Select-model copy
-  // instead of leaking protocol placeholders or dead ids. Reuse the surviving resolveModelSelectTriggerDisplay.
+  // 触发器显示兜底——`<synthetic>`（SDK 恢复时合成的占位模型）或当前模型
+  // 不在可选组（失效/下线/退登）→ 回落占位/默认「选择模型」，不直显协议内部占位符或失效
+  // 模型 id。复用存活的 resolveModelSelectTriggerDisplay。
   const triggerDisplay = useMemo(
     () =>
       resolveModelSelectTriggerDisplay(
@@ -863,7 +941,7 @@ function V4ComposerModelControlsImpl({
   const normalizedModelValue = triggerDisplay.value ?? "";
 
   const modelTriggerDisplay = useMemo(() => {
-    // Non-selectable value (unset/synthetic/unavailable): placeholder copy or the default Select a model.
+    // 非可选值（未选 / synthetic / 不可用）：占位文案或默认「选择模型」。
     const fallbackLabel =
       triggerDisplay.placeholder ?? intl.formatMessage({ id: "chat.toolbar.model.label" });
     const providerName =
@@ -886,11 +964,11 @@ function V4ComposerModelControlsImpl({
     triggerDisplay.placeholder,
   ]);
   const handleModelValueChange = useCallback(
-    (value: string) => {
+    (value: string, reasoningLevel?: string) => {
       if (modelLocked) return;
       const decoded = decodeCustomModelValue(value);
-      // A draft's at-click visible model may exist only in the catalog, or was already overridden by the newest draft
-      // intent -- SessionPane must not re-derive it from a late prewarm projection.
+      // 草稿的点击时可见模型可能只存在于 catalog，或已经被最新 draft
+      // intent 覆盖，不能让 SessionPane 再从迟到的 prewarm projection 反推。
       const sourceModel =
         effectiveConfig?.provider && effectiveConfig.model
           ? {
@@ -898,7 +976,7 @@ function V4ComposerModelControlsImpl({
               model: effectiveConfig.model,
             }
           : null;
-      // Debug log (draft model-switch diagnostics): clicked value + decode branch.
+      // debug 日志（草稿态切模型排障）：点击值 + 解码分支。
       logger.debug("[v4-toolbar] model select onValueChange", {
         value,
         decodedProviderId: decoded?.providerId ?? null,
@@ -931,16 +1009,21 @@ function V4ComposerModelControlsImpl({
         return;
       }
       if (decoded) {
-        onSelectModel(decoded.providerId, decoded.modelName ?? "", sourceModel);
-        return;
+        if (reasoningLevel !== undefined)
+          return onSelectModel(
+            decoded.providerId,
+            decoded.modelName ?? "",
+            sourceModel,
+            reasoningLevel,
+          );
+        else return onSelectModel(decoded.providerId, decoded.modelName ?? "", sourceModel);
       }
       const slashIndex = value.indexOf("/");
       if (slashIndex > 0) {
-        onSelectModel(value.slice(0, slashIndex), value.slice(slashIndex + 1), sourceModel);
-        return;
+        return onSelectModel(value.slice(0, slashIndex), value.slice(slashIndex + 1), sourceModel);
       }
-      // Bare model id: keep the current provider (host backfills from the latest projection).
-      onSelectModel("", value, sourceModel);
+      // 裸 model id：provider 沿用当前（宿主从最新投影补齐）。
+      return onSelectModel("", value, sourceModel);
     },
     [
       configOptionsError,
@@ -957,6 +1040,63 @@ function V4ComposerModelControlsImpl({
     ],
   );
 
+  const planGroups = useMemo(
+    () =>
+      buildComposerPlanGroups(
+        modelSelectGroups,
+        subscribedTeamProducts,
+        providerSettingsView,
+        displayProvider,
+        modelGroupLabels,
+        sharedSettings?.providerFamilyConnectionSelections,
+      ),
+    [
+      modelSelectGroups,
+      subscribedTeamProducts,
+      providerSettingsView,
+      displayProvider,
+      modelGroupLabels,
+      sharedSettings?.providerFamilyConnectionSelections,
+    ],
+  );
+  const connectionSwitch = useComposerConnectionSwitch({
+    scopeId: sessionId ?? undefined,
+    onPendingChange: onConnectionPendingChange,
+    workspacePath,
+    workspaceIdentity,
+    agentProvider: displayProvider,
+    normalizedValue: normalizedModelValue,
+    currentReasoningLevel: effectiveConfig?.thought,
+    onSelectModel: handleModelValueChange,
+    waitForPresentation: true,
+    refreshPresentation: modelSelectionRefresh,
+    presentationStatus: modelSelectionState.status,
+    presentationRevision: modelSelectionView?.revision,
+    presentationErrorRevision:
+      modelSelectionState.status === "ready"
+        ? modelSelectionState.refreshError?.revision
+        : undefined,
+  });
+  const selectedProviderId = decodeCustomModelValue(normalizedModelValue)?.providerId;
+  const selectedPlanGroup = planGroups.find((group) => {
+    const connection = group.connection;
+    if (!connection || connection.providerId !== selectedProviderId) return false;
+    const selection = sharedSettings?.providerFamilyConnectionSelections?.[connection.family];
+    return (
+      connection.selection?.kind !== "team-coding-plan" ||
+      (selection && composerConnectionKey(connection.family, selection) === connection.key)
+    );
+  });
+  const selectedPlanKey = connectionSwitch.pending
+    ? connectionSwitch.previousKey
+    : (selectedPlanGroup?.key ??
+      // 团队共用模型 value；当前过期行隐藏后，不能误选另一团队并阻止用户点击它。
+      planGroups.find(
+        (group) =>
+          group.connection?.selection?.kind !== "team-coding-plan" &&
+          group.items.some((item) => item.value === normalizedModelValue),
+      )?.key);
+
   const draftModelThoughtOption = useMemo(
     () =>
       effectiveConfig
@@ -969,7 +1109,7 @@ function V4ComposerModelControlsImpl({
     [effectiveConfig, modelSelectionView],
   );
 
-  // Candidate tiers come only from the target Host ModelSelectionView; the selected tier only from the Composer.
+  // 候选档位只来自目标 Host 的 ModelSelectionView，已选档位只来自 Composer。
   const thoughtOption = useMemo<ZCodeConfigOption | null>(() => {
     if (!effectiveConfig) return null;
     if (!draftModelThoughtOption) return null;
@@ -986,8 +1126,8 @@ function V4ComposerModelControlsImpl({
     (value: string) => {
       if (!effectiveConfig) return;
       if (!value.trim()) {
-        // A controlled Select rebuilt across models can fire once with an empty value; that is not a user choice --
-        // propagating it would mark the model intent superseded and block the accepted model from the global tuple.
+        // 跨模型受控 Select 重建时可能抛出一次空 value；它不是用户选择，
+        // 若继续上抛会把模型 intent 标成 superseded，导致 accepted 模型无法写入全局元组。
         logger.debug("[v4-toolbar] ignore synthetic empty thought change", {
           model: effectiveConfig.model,
           provider: effectiveConfig.provider,
@@ -1002,7 +1142,7 @@ function V4ComposerModelControlsImpl({
     [effectiveConfig, onSelectThought],
   );
 
-  // Ctrl+T hotkey: cycle the next Submission's reasoning depth in catalog order.
+  // Ctrl+T 热键：按目录顺序循环下一次 Submission 的思考深度。
   const handleCycleThoughtLevel = useCallback(() => {
     if (!thoughtOption || thoughtOption.type !== "select") {
       return;
@@ -1028,27 +1168,101 @@ function V4ComposerModelControlsImpl({
       ...(contextWindow.breakdown ? { breakdown: contextWindow.breakdown } : {}),
     };
   }, [usage?.contextWindow]);
-  // Toolbar hotkeys are now first-class command-table commands: tooltip shortcut copy reads
-  // the effective table, so button hints follow rebinding live (no hardcoded copy).
+  // 工具条热键已转正为命令表命令：tooltip 快捷键文案读生效表，
+  // 改绑后按钮提示即时跟随（不能用硬编码文案）。
   const modelShortcutLabel = useShortcutCommandLabel("openModelMenu");
   const thoughtShortcutLabel = useShortcutCommandLabel("cycleThoughtLevel");
+  const selectConnection = connectionSwitch.select;
+  // 原因：内联对象会在无关渲染时使 memo 选择器失效；按展示事实和回调缓存选项。
+  const composerOptions = useMemo<ComposerModelOptions>(
+    () => ({
+      providerMenu: {
+        groups: planGroups,
+        selectedKey: selectedPlanKey,
+        pending: connectionSwitch.pending || modelSelectionPending,
+        // 团队目录查询不是用户的连接切换操作，不能把登录错误挂到 API 菜单。
+        error: connectionSwitch.error,
+        onSelect: (group) => {
+          // 原因：展示失败时设置可能已成功；已选连接仍须允许重试，不能被同 key 短路。
+          if (group.key === selectedPlanKey && !connectionSwitch.error) return;
+          if (group.connection) {
+            void selectConnection(group.connection, selectedPlanKey);
+          } else {
+            const model = chooseConnectionModel(
+              group.items,
+              decodeCustomModelValue(normalizedModelValue)?.modelName,
+            );
+            const providerId = decodeCustomModelValue(model?.value ?? "")?.providerId;
+            // 原因：普通 API 原先绕过连接切换 owner，缺少 loading 且会暴露旧目录。
+            if (providerId)
+              void selectConnection(
+                {
+                  key: group.key,
+                  label: group.label,
+                  providerId,
+                  family: connectionFamily,
+                  items: group.items,
+                },
+                selectedPlanKey,
+              );
+          }
+        },
+      },
+      providerLabel: intl.formatMessage({ id: "chat.toolbar.combined.provider" }),
+      modelsLabel: intl.formatMessage({ id: "chat.toolbar.combined.models" }),
+      effortLabel: intl.formatMessage({ id: "chat.toolbar.combined.effort" }),
+      effortShortcutLabel: thoughtShortcutLabel,
+      selectModelLabel: intl.formatMessage({ id: "chat.toolbar.combined.selectModel" }),
+      levels:
+        thoughtOption?.options?.map((entry) => ({
+          value: entry.value,
+          label: getThoughtLevelLabel(intl, displayProvider, thoughtOption, entry),
+        })) ?? [],
+      value: String(thoughtOption?.currentValue ?? ""),
+      onValueChange: handleThoughtValueChange,
+    }),
+    [
+      planGroups,
+      selectedPlanKey,
+      connectionSwitch.pending,
+      modelSelectionPending,
+      connectionSwitch.error,
+      selectConnection,
+      normalizedModelValue,
+      connectionFamily,
+      intl,
+      thoughtShortcutLabel,
+      thoughtOption,
+      displayProvider,
+      handleThoughtValueChange,
+    ],
+  );
   const isModelOptionLocked = useCallback(() => false, []);
 
-  // Keyboard shortcuts (old useToolbarShortcutBindings): Ctrl+M model menu, Ctrl+T cycle reasoning depth.
-  // Mode cycling (Ctrl+Shift+M) binds in V4ComposerModeSwitch (modeOption lives there).
-  // An empty model is a normal awaiting-choice state, live sessions included; never hide the picker for it.
-  // Show normally with selectable groups; also show with none but a Manage-models entry, so zero-model users keep an entry.
+  // 键盘热键（旧 useToolbarShortcutBindings）：Ctrl+M 打开模型菜单、Ctrl+T 循环思考深度。
+  // 模式循环（Ctrl+Shift+M）由 V4ComposerModeSwitch 单独绑定（modeOption 在彼处）。
+  // 模型留空是正常的待选择状态，包括已有会话；不能因为没有已选模型隐藏重选入口。
+  // 有可选组时正常显示；无组但有「管理模型」入口时也显示，避免用户零模型入口。
   const modelMenuVisible = modelSelectGroups.length > 0 || showManageModelsAction;
-  // Root cause: mobile's fixed-width submenus ignored Radix's measured available width per side,
-  // and shared min-w-32 blocked shrinking further. Keep the submenu; clamp hard at the window edge.
+  // 配置恢复不是用户改选：未知时不显示“选择模型”，首次恢复不播放新旧标签滚动。
+  const sessionConfigPending = sessionId !== null && draftConfig?.mode === undefined;
+  // Bug 根因：手机端固定宽度的二级菜单没有消费 Radix 测得的当前方向可用宽度，
+  // 共享 min-w-32 还会阻止极窄空间继续收缩。保持二级交互，同时把窗口边缘作为硬上限。
   const providerSubmenuClassName =
     isWebRemoteControl && isMobileViewport
       ? "w-40 min-w-0 max-w-(--radix-dropdown-menu-content-available-width)"
       : undefined;
   useToolbarShortcutBindings({
     hasAnyOption: Boolean(modelOption) || Boolean(thoughtOption),
-    toolbarDisabled: disabled || recoveryPending,
-    modelMenuDisabled: disabled || recoveryPending || modelLocked || !modelMenuVisible,
+    toolbarDisabled:
+      disabled || recoveryPending || connectionSwitch.pending || modelSelectionPending,
+    modelMenuDisabled:
+      disabled ||
+      recoveryPending ||
+      modelLocked ||
+      connectionSwitch.pending ||
+      modelSelectionPending ||
+      !modelMenuVisible,
     modelOption,
     thoughtOption: thoughtOption ?? undefined,
     onOpenModelMenu: handleOpenModelMenuShortcut,
@@ -1059,10 +1273,10 @@ function V4ComposerModelControlsImpl({
   return (
     <>
       {/*
-                e2e contract (TID_V4_MODEL_CONFIG): data-* anchors for composer/usage state.
-                Cause: cross-model switches clear the source model's explicit thought; the visible control already shows the target
-           // model's Option Spec default, while the stale anchor exposed the empty raw projection. data-thought must match the
-           // controlled value the user actually sees -- no parallel draft state.
+        e2e 契约（TID_V4_MODEL_CONFIG）：Composer/usage 状态的 data-* 属性锚点。
+        Bug 原因：跨模型切换会主动清除源模型的显式 thought；此时可见控件已按目标模型
+        Option Spec 展示默认档位，但旧锚点仍暴露空的原始投影。data-thought 必须与用户
+        实际看到的受控值一致，不能重新引入一份草稿状态。
       */}
       <span
         data-testid={TID_V4_MODEL_CONFIG}
@@ -1085,7 +1299,7 @@ function V4ComposerModelControlsImpl({
         data-usage-max={usage?.contextWindow?.maxTokens ?? ""}
         className="hidden"
       />
-      {/* A Highspeed card locks the model on activation; hide before the handoff completes or the usage spinner flashes. */}
+      {/* Highspeed 卡激活即锁定模型；不能等动效交接完成才隐藏，否则 usage 圈圈会短暂闪现。 */}
       {!modelLocked ? (
         <ChatContextUsage
           codingPlanUsageRemaining={codingPlanUsageRemaining}
@@ -1098,7 +1312,7 @@ function V4ComposerModelControlsImpl({
           compressionDisabled={disabled || recoveryPending}
         />
       ) : null}
-      {/* The boost turn's model is decided by this card and the picker is unavailable -- the indicator outranks picker loading. */}
+      {/* 加速轮的模型由本次卡决定，选型菜单此时不可用，所以指示器优先于选型加载态。 */}
       {highspeedPresented && highspeedModel ? (
         <HighspeedModelIndicator
           model={highspeedModel}
@@ -1125,14 +1339,35 @@ function V4ComposerModelControlsImpl({
                 : "chat.toolbar.model.targetMissing",
           })}
         </span>
+      ) : modelMenuVisible &&
+        !providerSourcesLoading &&
+        planGroups.length === 0 &&
+        !connectionSwitch.pending ? (
+        // 空配置是正常状态；直接复用 Provider 设置入口，不展开无名称、无模型的菜单。
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="h-7 px-2 text-ui-sm"
+          data-testid="chat-model-select-trigger"
+          onClick={handleOpenModelProviderSettings}
+        >
+          {manageModelsLabel}
+        </Button>
       ) : modelMenuVisible ? (
         <ModelConfigSelect
+          key={JSON.stringify([
+            workspaceIdentity?.trim() || workspacePath,
+            sessionId,
+            sessionConfigPending,
+          ])}
           modelGroups={modelSelectGroups}
+          contentAlign="center"
           normalizedValue={normalizedModelValue}
-          triggerLabel={modelTriggerDisplay.fullLabel}
-          triggerLabelPrefix={modelTriggerDisplay.providerPrefix}
-          triggerLabelValue={modelTriggerDisplay.modelLabel}
-          triggerLabelPrefixClassName="composer-provider-prefix inline group-data-[composer-provider-compact=true]/toolbar:hidden"
+          triggerLabel={
+            sessionConfigPending && !effectiveConfig?.model ? "" : modelTriggerDisplay.modelLabel
+          }
+          composerOptions={composerOptions}
           showManageModelsAction={showManageModelsAction}
           manageModelsLabel={manageModelsLabel}
           onManageModels={handleOpenModelProviderSettings}
@@ -1143,10 +1378,17 @@ function V4ComposerModelControlsImpl({
           })}
           isItemLocked={isModelOptionLocked}
           onValueChange={handleModelValueChange}
+          pending={modelSelectionPending || connectionSwitch.pending}
           disabled={
-            disabled || recoveryPending || modelLocked || modelSelectionState.status !== "ready"
+            disabled ||
+            modelSelectionPending ||
+            recoveryPending ||
+            modelLocked ||
+            (modelSelectionState.status !== "ready" &&
+              !(modelSelectionState.status === "loading" && modelSelectionState.catalog))
           }
           tooltipTitle={modelTriggerDisplay.fullLabel}
+          guide={isWorkspaceVisible ? modelGuide : null}
           shortcutLabel={modelShortcutLabel}
           triggerRef={modelTriggerRef}
           open={!modelLocked && activeConfigPicker === "model"}
@@ -1155,7 +1397,7 @@ function V4ComposerModelControlsImpl({
           labelVisibilityClassName="hidden @sm/composer:inline-flex"
           indicatorClassName="block group-data-[composer-model-icon=true]/toolbar:hidden"
           triggerLabelClassName="block min-w-0 text-left group-data-[composer-model-icon=true]/toolbar:hidden [&>span]:max-w-full [&>span>span]:block [&>span>span]:truncate"
-          triggerClassName="composer-model-trigger group-data-[composer-model-icon=true]/toolbar:size-7 group-data-[composer-model-icon=true]/toolbar:p-0 group-data-[composer-model-icon=true]/toolbar:gap-0 group-data-[composer-model-icon=true]/toolbar:justify-center"
+          triggerClassName="composer-model-trigger group-data-[composer-model-icon=true]/toolbar:px-1.5 group-data-[composer-model-icon=true]/toolbar:justify-center"
           triggerIconClassName="hidden group-data-[composer-model-icon=true]/toolbar:inline-flex"
           focusSelectorOnClose={V4_COMPOSER_INPUT_SELECTOR}
           providerSubmenuClassName={providerSubmenuClassName}
@@ -1164,7 +1406,7 @@ function V4ComposerModelControlsImpl({
       {highspeedPresented && highspeedExpiresAt !== undefined ? (
         <HighspeedCountdown expiresAt={highspeedExpiresAt} />
       ) : null}
-      {thoughtOption ? (
+      {thoughtOption && (modelLocked || highspeedPresented) ? (
         <ThoughtLevelCycleControl
           composerCollapsePriority={3}
           labelVisibilityClassName="inline-flex"
@@ -1172,12 +1414,12 @@ function V4ComposerModelControlsImpl({
           triggerClassName={cn(highspeedPresented && "text-ui-caption")}
           option={thoughtOption}
           onValueChange={handleThoughtValueChange}
-          disabled={disabled || recoveryPending}
+          disabled={disabled || recoveryPending || modelSelectionPending}
           intl={intl}
           provider={displayProvider}
           shortcutLabel={thoughtShortcutLabel}
           triggerRef={thoughtTriggerRef}
-          open={activeConfigPicker === "thought"}
+          open={!modelSelectionPending && activeConfigPicker === "thought"}
           onOpenChange={handleThoughtPickerOpenChange}
           restoreFocusSelector={V4_COMPOSER_INPUT_SELECTOR}
         />

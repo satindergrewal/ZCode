@@ -1,10 +1,27 @@
+import { GitBranchActionsHost } from "@/GitBranchSwitcher.js";
+import { completeNewModelSelection } from "@zcode/provider";
+import { useSubagents } from "@/hooks/useSubagents.js";
+import { ToolPresentationCapabilitiesProvider } from "@/ToolCallBlocks/presentationCapabilities.js";
+import { V4_PRIMARY_PANE_ID } from "@/v4/paneLayoutStore.js";
+import { useConfirmDialog } from "@/hooks/useConfirmDialog.js";
+import { useSessionRuntimeRestart } from "@/app-shell/useWorkspaceSessionReload.js";
+import { isRequestVerificationConfigNetworkError } from "@/request-security-edition/errors.js";
+import { useShallow } from "zustand/react/shallow";
+import { remoteHostIdFromWorkspaceIdentity } from "@zcode/shared";
+import { useRemoteConversationAvailable } from "@/v4/RemoteConversationAvailability.js";
+import {
+  createRemoteWorkspaceDisconnectedError,
+  getRemoteConnectionFailureCode,
+} from "@/lib/remoteWorkspaceServiceError.js";
+import { buildConversationShareItems } from "@/v4/conversationShareItems.js";
 import { resolveSelectionSideInheritedModel } from "@/lib/selectionSideInheritedModel.js";
 import { useStartPlanRecommendation } from "@/hooks/useStartPlanRecommendation.js";
 import type { SessionCreateSource } from "@zcode/shared";
 import { reportSessionCreate } from "@/lib/sessionCreateTelemetry.js";
-import { getLocalTtftObserver } from "@/v4/telemetry/localTtftObserver.js";
+import { getLocalTtftObserver } from "@/v4/telemetry/local-ttft/contract.js";
 import { BotGroupDeliveryProvider } from "@/v4/BotGroupDeliveryAction.js";
 /* oxlint-disable eslint(max-lines) -- SessionPane is the single-pane vertical slice owning command orchestration (subscribe/send/stop/fork/edit/retry/queue/slash), same granularity as the old ChatView; HEAD already exceeds the limit (693 by count) and splitting the command groups would break the dispatchCommand/snapshotRef closure discipline. */
+import { useOptionalProjectDirectoryActions } from "@/project-sidebar/index.js";
 import { useIsOfficeMode } from "@/hooks/useInterfaceMode.js";
 import {
   useCallback,
@@ -20,13 +37,13 @@ import { Hand } from "lucide-react";
 import {
   BUILTIN_MODEL_PROVIDER_IDS,
   buildCustomSupplierKey,
-  TID_CHAT_EMPTY,
-  TID_V4_SESSION_PANE,
-  testId,
+  isRemoteWorkspaceIdentity,
   ZCODE_AGENT_PROVIDER,
 } from "@zcode/shared";
+import { TID_CHAT_EMPTY, TID_V4_SESSION_PANE, testId } from "@zcode/shared/test-ids";
 import type {
   ConversationShareAccessMode,
+  ConversationShareTtlOptions,
   GitChangeSourceId,
   HighspeedCardSnapshot,
   HighspeedPrepareTurnResult,
@@ -44,11 +61,16 @@ import type {
   ConversationRowTarget,
   SessionErrorInfo,
   SessionModelTransition,
-  UserInputRow,
   V4ConversationFileChangesResult,
 } from "@zcode/shared/zcode-protocol-v4";
+import { submissionModeSchema } from "@zcode/shared/zcode-protocol-v4";
 import { logger } from "@/logger.js";
-import { PluginUiSessionProvider } from "@/plugin-ui/index.js";
+import {
+  PluginUiSessionProvider,
+  registerPluginUiPaneSession,
+  useOpenPluginUi,
+} from "@/plugin-ui/index.js";
+import { useExtensionWorkbenchPane } from "@/extension-slots/index.js";
 import {
   getConversationShareErrorDetails,
   resolveConversationShareFallbackIssueCode,
@@ -56,6 +78,7 @@ import {
   sanitizeConversationShareWarnings,
 } from "@/lib/conversationShareError.js";
 import { localizeConversationShareUrl } from "@zcode/shared";
+import { resolveConversationSharePublishTtlMs } from "@/conversation-share-interaction/ConversationShareExpiryPicker.js";
 import type {
   ConversationShareAllowedArtifact,
   ConversationShareTurnPreflightResult,
@@ -88,12 +111,19 @@ import {
 } from "@/highspeed/highspeedSavedTime.js";
 import { buildHighspeedShareNotice } from "@/highspeed/highspeedShare.js";
 import {
+  findTurnHeaderBySourceCommandId,
+  findUserInputBySourceCommandId,
+  listHighspeedInputRows,
+} from "@/highspeed/highspeedConversationRows.js";
+import {
   claimHighspeedCardAutoShare,
   claimHighspeedHealthyAttempt,
+  releaseHighspeedHealthyAttempt,
+  resetHighspeedHealthyAttempts,
   completeHighspeedTurn,
   discardHighspeedTurn,
   getHighspeedCardTps,
-  getHighspeedTurnVersion,
+  getHighspeedSessionDependencies,
   hydrateHighspeedTurnsFromTranscript,
   listExpiredHighspeedCardsAwaitingTps,
   listHighspeedCardAutoShareCandidates,
@@ -106,7 +136,11 @@ import {
   setHighspeedCardTps,
   subscribeHighspeedTurns,
 } from "@/highspeed/highspeedTurnStore.js";
-import { claimHighspeedFallbackToast } from "@/highspeed/highspeedToastClaims.js";
+import {
+  claimHighspeedCardInvalidation,
+  claimHighspeedFallbackToast,
+  releaseHighspeedCardInvalidation,
+} from "@/highspeed/highspeedToastClaims.js";
 import {
   collectHighspeedCardShareBlockers,
   listHighspeedCardsAwaitingAutoShare,
@@ -121,7 +155,7 @@ import {
 import { useWorkflowRunJournalSummaries } from "@/hooks/useWorkflowRunJournalSummaries.js";
 import { usePlanIdentitySnapshot } from "@/hooks/usePlanIdentitySnapshot.js";
 import { useBaseWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
-import { buildGenUiModelContext } from "@zcode/shared/gen-ui";
+import { selectGenUiModelContext } from "@zcode/shared/gen-ui";
 import { useWorkspaceHomePath } from "@/hooks/useWorkspaceHomePath.js";
 import { prepareWorkspaceWithZCodeSessionService } from "@/hooks/useWorkspacePrepare.js";
 import {
@@ -130,7 +164,13 @@ import {
 } from "@/lib/codingPlanFunnelTelemetry.js";
 import { decodeCustomModelValue, encodeCustomModelValue } from "@/lib/zcodeCustomModelValue.js";
 import { parseModelPickerValue } from "@/lib/zcodeSessionProjection.js";
-import { captureComposerRecentSubmission } from "@/lib/composerRecent.js";
+import { prepareComposerRecentReceipt } from "@/lib/composerRecent.js";
+import { useComposerClientNamespace } from "@/hooks/useServices.js";
+import {
+  readPendingTaskDraft,
+  resolveComposerScope,
+  composerScopeKey,
+} from "@/v4/composer/composerDraftStore.js";
 import { resolveProviderLabel } from "@/lib/registryProviderView.js";
 import { resolveEntitledAccountProviderAccess } from "@/lib/accountProviderAccess.js";
 import { getProviderSettingsSnapshot } from "@/lib/providerSettingsSnapshot.js";
@@ -138,11 +178,13 @@ import {
   buildDraftCreateConfigPayload,
   useDraftConfigControl,
 } from "@/v4/composer/useDraftConfigControl.js";
+import { resolveDraftModelMigrationNoticeText } from "@/v4/composer/draftModelMigration.js";
 import type { ModelSelectionSource } from "@/v4/composer/V4ComposerToolbar.js";
 import { formatModelChangeLabel } from "@/v4/composer/modelTriggerDisplay.js";
 import { resolveAppFollowupMode } from "@/v4/composer/followupModeSettings.js";
 import {
   createComposerSubmissionConfig,
+  resolveSessionModelUnavailable,
   type ComposerSubmissionConfig,
 } from "@/v4/composer/composerSubmissionConfig.js";
 import { useDraftSessionPrewarm } from "@/v4/composer/useDraftSessionPrewarm.js";
@@ -157,19 +199,31 @@ import {
   DEFAULT_CONVERSATION_SHARE_DOCK_STATE,
   getConversationShareDockState,
   getConversationShareSelectedProductTurnIds,
-  getConversationShareSelectedRowIds,
   useConversationShareSelectionStore,
   type ConversationShareDisplayWarnings,
 } from "@/store/conversationShareSelectionStore.js";
-import type { GroupedDraftTaskState } from "@/store/zcodeSessionStoreTypes.js";
 import {
   ConversationComposer,
-  type ComposerRestoreRequest,
   type ConversationComposerSendOptions,
   type ConversationComposerSendResult,
 } from "@/v4/ConversationComposer.js";
-import type { ConversationDropTargetController } from "@/v4/composer/conversationDropTarget.js";
+import {
+  useConversationDropTarget,
+  type RegisterConversationDropTarget,
+  type ConversationDropTargetController,
+} from "@/v4/composer/conversationDropTarget.js";
 import { shouldIgnoreEscapeForStopGeneration } from "@/v4/composer/escapeStop.js";
+import {
+  ComposerEditBar,
+  composerEditSessionKey,
+  getComposerEditSession,
+  useComposerEditMode,
+  useComposerEditStore,
+  type ComposerEditSession,
+  useQueueConfigApplyPrompt,
+} from "@/composer-edit-mode/index.js";
+import { ConversationFileRewindDialog } from "@/v4/ConversationFileRewindDialog.js";
+import { useConversationPanePresentation } from "@/side-pane-full-view/index.js";
 import { ConversationDraftEmptyState } from "@/v4/ConversationDraftEmptyState.js";
 import { ConversationDraftSuggestedPromptsContainer } from "@/v4/ConversationDraftSuggestedPromptsContainer.js";
 import { ConversationHeader, type PaneWorkspaceBadge } from "@/v4/ConversationHeader.js";
@@ -177,47 +231,37 @@ import { ConversationQueuePanel } from "@/v4/ConversationQueuePanel.js";
 import { projectPendingGuideQueue } from "@/v4/pendingGuideProjection.js";
 import { ConversationQuotaBanner } from "@/v4/ConversationQuotaBanner.js";
 import { PendingCommandRecoveryBanner } from "@/v4/PendingCommandRecoveryBanner.js";
-import { WorkspaceHookPendingBanner } from "@/v4/WorkspaceHookPendingBanner.js";
-import { ConversationStatusPanel } from "@/v4/ConversationStatusPanel.js";
+import { AgentRuntimeExitBanner, useAgentRuntimeExitNotice } from "@/v4/AgentRuntimeExitBanner.js";
+import { ComposerStatusRow, ConversationStatusPanel } from "@/v4/ConversationStatusPanel.js";
 import { SessionSubscriptionErrorPanel } from "@/v4/SessionSubscriptionErrorPanel.js";
 import { ConversationTimeline } from "@/v4/ConversationTimeline.js";
+import type { ConversationLatestTurnSummary } from "@/v4/conversationTimelineLiveTail.js";
 import { ConversationShareImportNotice } from "@/v4/ConversationShareImportNotice.js";
 import { ConversationShareConfirmationDock } from "@/v4/ConversationShareConfirmationDock.js";
 import { ConversationShareSuccessDock } from "@/v4/ConversationShareSuccessDock.js";
 import {
-  ConversationShareSelectionDock,
-  type ConversationShareSelectionPreflightState,
-} from "@/v4/ConversationShareSelectionDock.js";
+  ConversationSharePreflightStatus,
+  type ConversationSharePreflightState,
+} from "@/conversation-share-interaction/ConversationSharePreflightStatus.js";
 import { ConversationShareSelectionPanel } from "@/v4/ConversationShareSelectionPanel.js";
-import { ConversationShareSelectionReopenTab } from "@/v4/ConversationShareSelectionReopenTab.js";
-import { ConversationShareSelectionScrim } from "@/v4/ConversationShareSelectionScrim.js";
+import { ConversationSharePopover } from "@/conversation-share-interaction/ConversationSharePopover.js";
 import {
-  buildConversationSharePreflightCacheEntries,
   conversationSharePreflightCacheKey,
   conversationShareTurnFingerprint,
   dedupeConversationShareIssues,
   aggregateConversationShareBlockingIssues,
   getMissingConversationSharePreflightTurnIds,
-} from "@/v4/conversationSharePreflightCache.js";
+} from "@/conversation-share-interaction/conversationSharePreflightCache.js";
+import { createConversationSharePreflightResponseHandlers } from "@/conversation-share-interaction/conversationSharePreflightResponse.js";
+import { scheduleConversationSharePreflightRequest } from "@/conversation-share-interaction/conversationSharePreflightRequest.js";
 import { ConversationBottomDockTransition } from "@/v4/ConversationBottomDockTransition.js";
-import { ensureConversationShareAttempt } from "@/v4/conversationShareAttempt.js";
-import { useConversationShareSelectionOutsideDismiss } from "@/v4/useConversationShareSelectionOutsideDismiss.js";
 import {
-  resolveConversationSelectionTooltipEnabled,
-  resolveConversationShareBackgroundScrollLocked,
-  resolveConversationShareSelectionPanelVisible,
-} from "@/v4/conversationShareModePolicy.js";
+  ensureConversationShareAttempt,
+  retainConversationShareAttemptAfterFailure,
+} from "@/v4/conversationShareAttempt.js";
+import { resolveConversationSelectionTooltipEnabled } from "@/v4/conversationShareModePolicy.js";
 import { buildConversationTurnRenderUnits } from "@/v4/conversationTurnRenderUnits.js";
-import { buildConversationTurnNavigatorItems } from "@/v4/conversationTurnNavigatorHelpers.js";
 import { SessionPluginReferenceIconBoundary } from "@/v4/SessionPluginReferenceIconProvider.js";
-import {
-  resolveConversationStatusPanelVariant,
-  shouldUseConversationStatusPanelInlineLayout,
-} from "@/v4/conversationLayout.js";
-import {
-  buildConversationStatusPanelModel,
-  resolveSoleRunningWorkflowRunTarget,
-} from "@/v4/conversationStatusPanelModel.js";
 import type { ConversationStatusPanelWorkflowRunTarget } from "@/v4/conversationStatusPanelModel.js";
 import {
   buildWorkflowRunByRunId,
@@ -226,6 +270,7 @@ import {
   buildWorkflowRunPendingQuestionsByRunId,
   buildWorkflowFillGraphByRunId,
   buildWorkflowGraphByToolCallId,
+  selectWorkflowJoinRowsInPartition,
 } from "@/v4/workflowRunCardJoin.js";
 import { buildWorkflowDraftByToolCallId } from "@/v4/workflowDraftJoin.js";
 import {
@@ -234,7 +279,9 @@ import {
   workflowRunDirectoryRefreshKey,
 } from "@/v4/workflowRunDirectoryModel.js";
 import {
+  getConversationRowsPartition,
   hasOlderRows,
+  requiresAcceptedInputProjection,
   shouldAutoLoadIncompleteLeadingTurn,
 } from "@/v4/conversationProjectionStore.js";
 import type {
@@ -249,17 +296,20 @@ import {
   type AssistantPreviewPptxAutoOpenTarget,
 } from "@/v4/assistantPreviewPptxAutoOpen.js";
 import {
-  hasPluginReferenceUserRows,
+  hasPluginReferenceRowsInPartition,
   isSessionPluginCatalogReady,
 } from "@/v4/pluginReferenceIconProjection.js";
 import { shouldResyncForStaleAuthority } from "@/v4/staleAuthorityRecovery.js";
 import { createCommandEnvelope } from "@/v4/commandFactory.js";
+import { ForkDestinationContext, useTaskWorktreePlacement } from "@/managed-worktrees/index.js";
+import { useWorktreeSupport } from "@/managed-worktrees/index.js";
+import { useSelectionCommentSupport } from "@/selection-comment/index.js";
+import { formatManagedWorktreeError } from "@/managed-worktrees/index.js";
 import { createConfigCommandBarrier } from "@/v4/configCommandBarrier.js";
 import { recordV4CommandAck } from "@/v4/commandAckObservability.js";
 import { pendingCommandRegistry } from "@/v4/pendingCommandRegistry.js";
 import type {
   ChatSearchResultHighlightRequest,
-  ChatViewSummaryPanelVariant,
   ConversationFindMatchState,
 } from "@/v4/legacyChatViewTypes.js";
 import type { SessionLease } from "@/v4/sessionDataLayer.js";
@@ -269,13 +319,17 @@ import {
   useScopedConversationTelemetrySupervisor,
 } from "@/v4/telemetry/ConversationTelemetryAttachment.js";
 import type { ConversationPromptTelemetrySeed } from "@/v4/telemetry/conversationTelemetrySupervisor.js";
-import { resolveSendAckSettlement } from "@/v4/telemetry/conversationTelemetrySupervisor.js";
+import {
+  buildConversationRewindTelemetryEvent,
+  resolveConversationRewindTarget,
+  resolveSendAckSettlement,
+} from "@/v4/telemetry/conversationTelemetrySupervisor.js";
+import { reportAppTelemetryEvent } from "@/lib/appTelemetry.js";
 import { useSessionSubscriptionErrorTelemetry } from "@/v4/telemetry/useSessionSubscriptionErrorTelemetry.js";
 import { useSessionOpenArmsTelemetry } from "@/v4/telemetry/useSessionOpenArmsTelemetry.js";
 import {
   parseV4VisibleSlashCommand,
   parseSelectionSideSlashCommand,
-  v4QueuedCommandText,
   type V4VisibleSlashCommand,
 } from "@/v4/slashCommands.js";
 import { useSlashCommands } from "@/hooks/useSlashCommands.js";
@@ -283,13 +337,17 @@ import { useV4Conversation } from "@/v4/V4ConversationContext.js";
 import { useConversationProjection } from "@/v4/useConversationProjection.js";
 import { usePendingCommandRecovery } from "@/v4/usePendingCommandRecovery.js";
 import { useV4SessionQuotaBanner } from "@/v4/useV4SessionQuotaBanner.js";
-import { resolveMcpUnavailableNotice } from "@/v4/mcpUnavailableBannerNotice.js";
+import { resolveMcpUnavailableNoticeInPartition } from "@/v4/mcpUnavailableBannerNotice.js";
 import { shouldFocusTimelineAfterComposerSend } from "@/v4/promptScrollFocusPolicy.js";
 import {
   hasChatLoadingBlockingActiveWork,
   hasChatLoadingBlockingInteraction,
 } from "@/v4/chatLoadingVisibility.js";
 import type { ZCodeUiError } from "@/lib/zcodeUiError.js";
+import {
+  isModelNotInRegistryError,
+  type ChatErrorBannerModelConfigTarget,
+} from "@/ChatErrorBanner.js";
 import { isProviderNotReadyError } from "@/lib/chatPrepareError.js";
 import { useOptionalCodingPlanUpgradeDialog } from "@/settings/CodingPlanUpgradeDialogProvider.js";
 import { setPendingSettingsSectionIntent } from "@/lib/settingsNavigation.js";
@@ -343,6 +401,8 @@ export interface SessionPaneProps {
   rootSessionId?: string;
   /** Observer views such as the subagent side detail: no composer/input and no inline-edit commands. */
   readOnly?: boolean;
+  /** Why the workspace is read-only; plain subagent observer views omit it to avoid a false stale-directory report. */
+  readOnlyReason?: string;
   /** Explicit observer-view exception: the file summary may restore the workspace, but session editing stays disabled. */
   allowWorkspaceFileRewind?: boolean;
   /** Selection side pane: keeps the normal composer/tools but hides and disables edit/retry/fork/goal. */
@@ -356,7 +416,7 @@ export interface SessionPaneProps {
   isDesktop?: boolean;
   compactForRemoteControl?: boolean;
   provider?: ZCodeProvider;
-  onSessionCreated?: (sessionId: string) => void;
+  onSessionCreated?: (sessionId: string, origin?: "draft-promotion") => void;
   /** deleteSession: return to a draft after deleting the current session (the shell starts a fresh draft). */
   onSessionDeleted?: () => void;
   /** When a hidden side pane's child no longer exists, the host removes its tab. */
@@ -366,15 +426,13 @@ export interface SessionPaneProps {
    * the focused pane. Single-pane consumers (V4ChatPane) default to true.
    */
   focused?: boolean;
+  /** With the side panel closed, the primary focused pane may receive pane-external Esc keys. */
+  allowEscapeStopOutsidePane?: boolean;
   /**
    * Whether the pane is actually visible. Non-focused split panes still pass true; forceMounted hidden sidebar tabs pass false.
    * Affects foreground UI telemetry only, never the live subscription or background /event/report.
    */
   telemetryVisible?: boolean;
-  /** Split a new draft pane to the right (the host omits it at the leaf limit). */
-  onSplitRight?: () => void;
-  /** Split a new draft pane downward. */
-  onSplitDown?: () => void;
   /** Close this pane (non-primary panes only; closing a pane never stops the session). */
   onClosePane?: () => void;
   /** Ownership badge for cross-workspace panes (present when the pane workspace differs from the shell workspace). */
@@ -386,14 +444,12 @@ export interface SessionPaneProps {
    */
   draftComposerHeader?: ReactNode;
   /** The primary draft exposes its drop controller to the app-shell title bar; other panes consume it only on their own surface. */
-  onDropTargetControllerChange?: (controller: ConversationDropTargetController | null) => void;
+  onDropTargetControllerChange?: RegisterConversationDropTarget;
   gitSummary?: GitRepositorySummary | null;
   gitDirtyFileCount?: number;
   gitWorktreeReviewSourceId?: GitChangeSourceId | null;
   gitWorktreeChangeSummary?: { added: number; removed: number } | null;
   activeTaskChangeSummary?: ZCodeTaskChangeSummary | null;
-  summaryPanelVariantOverride?: ChatViewSummaryPanelVariant | null;
-  onSummaryPanelVariantOverrideChange?: (variant: ChatViewSummaryPanelVariant | null) => void;
   onRefreshGit?: () => void;
   onOpenGitReview?: (sourceId?: GitChangeSourceId) => void;
   onOpenBrowserUrl?: (url: string) => void;
@@ -496,40 +552,18 @@ function isConversationFileDrag(dataTransfer: DataTransfer): boolean {
   );
 }
 
-export interface QueuedComposerRestoreTarget {
-  baseRevision: number;
-  queueItemId: string;
-  sourceCommandId: string;
-  inputKind: "sendText" | "sendGoalCommand";
-  text: string;
-  attachments: readonly AttachmentRef[];
-  config?: ComposerRestoreRequest["config"];
-}
-
-export function resolveQueuedComposerRestore(
-  snapshot: ConversationSnapshot,
-  queueItemId: string,
-): QueuedComposerRestoreTarget | null {
-  const item = snapshot.queue.items.find((candidate) => candidate.queueItemId === queueItemId);
-  if (!item || item.kind === "compact") return null;
-  const config = {
-    ...(item.mode ? { mode: item.mode } : {}),
-    ...(typeof item.planEnabled === "boolean" ? { planEnabled: item.planEnabled } : {}),
-    ...(item.modelSelection ? { modelSelection: item.modelSelection } : {}),
-  };
-  return {
-    baseRevision: snapshot.revision,
-    queueItemId,
-    sourceCommandId: item.sourceCommandId,
-    inputKind: item.kind,
-    text: v4QueuedCommandText(item.kind, item.text),
-    attachments: item.attachments.map((attachment) => ({ ...attachment })),
-    ...(Object.keys(config).length > 0 ? { config } : {}),
-  };
-}
-
-export function shouldRestoreQueuedComposerFromAck(status: CommandAck["status"]): boolean {
-  return status === "accepted" || status === "duplicate";
+/**
+ * While editing a queued message the kind stays (docs/ui/composer-edit-mode.md): a goal item keeps /goal,
+ * a plain item must not become a /goal command, or after the CLI's in-place replacement the consumption semantics diverge from the text the user sees.
+ */
+export function composerEditQueueKindMismatch(
+  inputKind: ComposerEditSession["inputKind"],
+  text: string,
+): "goal" | "text" | null {
+  const isGoal = parseV4VisibleSlashCommand(text.trim())?.kind === "sendGoalCommand";
+  if (inputKind === "sendGoalCommand" && !isGoal) return "goal";
+  if (inputKind === "sendText" && isGoal) return "text";
+  return null;
 }
 
 /**
@@ -543,13 +577,76 @@ interface HighspeedPaneOrigin {
   draftId: string | null;
 }
 
+interface SessionPaneLeaseBinding {
+  sessionId: string | null;
+  layer: object;
+  lease: SessionLease | null;
+}
+
+// The raw binding stays in this hook's scope; SessionPane event closures must never capture a stale owner.
+export function useSessionPaneLease(sessionId: string | null, layer: object) {
+  const [binding, setBinding] = useState<SessionPaneLeaseBinding>({
+    sessionId,
+    layer,
+    lease: null,
+  });
+  if (binding.sessionId !== sessionId || binding.layer !== layer) {
+    // Root cause: if a new session's first frame reads the old lease, stable callbacks capture the old snapshot/store,
+    // and shared render closures across generations chain into a retention cycle. Tighten the owner first, then let the acquire effect take over.
+    // Draft promotion keeps the same prewarm lease; the Composer is not remounted and the previous effect's resources are not released early.
+    const promoted =
+      binding.layer === layer &&
+      binding.sessionId === null &&
+      binding.lease?.sessionId === sessionId;
+    const lease = promoted ? binding.lease : null;
+    setBinding({ sessionId, layer, lease });
+    return [lease, setBinding] as const;
+  }
+  return [binding.lease, setBinding] as const;
+}
+
+// The config reader captures only the config ref/model projection; reuse must not retain SessionPane's old lease.
+function createSubmissionConfigReader(
+  draftConfigRef: ReturnType<typeof useDraftConfigControl>["draftConfigRef"],
+  modelSelectionView: Parameters<typeof createComposerSubmissionConfig>[1],
+) {
+  return () => createComposerSubmissionConfig(draftConfigRef.current, modelSelectionView);
+}
+
+function createDraftConfigReader(
+  draftConfigRef: ReturnType<typeof useDraftConfigControl>["draftConfigRef"],
+) {
+  return () => {
+    const config = draftConfigRef.current;
+    const mode = submissionModeSchema.safeParse(config.mode);
+    return {
+      ...(mode.success ? { mode: mode.data } : {}),
+      planEnabled: config.planEnabled ?? false,
+      ...(config.modelSelection ? { modelSelection: config.modelSelection } : {}),
+    };
+  };
+}
+
+// Root cause: the cached agentColor used to retain SessionPane's old lease; the factory captures display data only.
+function createAgentPresentationCapabilities(agents: ReturnType<typeof useSubagents>["agents"]) {
+  return {
+    agentColor: (name: string) => {
+      const key = name.trim().toLowerCase();
+      return agents.find(
+        (agent) => agent.name.trim().toLowerCase() === key || agent.id.trim().toLowerCase() === key,
+      )?.color;
+    },
+  };
+}
+
 /**
  * Single-pane vertical slice: subscribe -> render rows -> composer send/stop (06-ui, SessionPane).
  *
  * React performance (vercel-react-best-practices):
  * - Leaf components (Header/Timeline/QueuePanel/InputControls/Composer/GoalBanner) are memoized;
- * - all callbacks are useCallback and **do not depend on high-frequency snapshots** -- snapshot/composer text is read via refs,
- *   keeping callback identities stable across streaming deltas so memoized children never re-render needlessly;
+ * - long-lived callbacks are reused via standalone factories or useCallback and do not depend on high-frequency
+ *   snapshots -- snapshot/composer text is read via refs, keeping callback identities stable across streaming
+ *   deltas so memoized children never re-render needlessly;
  * - local input state for the model form lives in the child components, so typing never re-renders the whole pane.
  */
 export function SessionPane({
@@ -557,7 +654,8 @@ export function SessionPane({
   sessionId,
   openTrigger,
   rootSessionId,
-  readOnly = false,
+  readOnly: workspaceReadOnly = false,
+  readOnlyReason: workspaceReadOnlyReason,
   allowWorkspaceFileRewind = false,
   selectionSideChat = false,
   activeSelectionSideChatSessionId = null,
@@ -570,9 +668,8 @@ export function SessionPane({
   onSessionCreated,
   onSelectionSideChatUnavailable,
   focused = true,
+  allowEscapeStopOutsidePane = false,
   telemetryVisible = true,
-  onSplitRight,
-  onSplitDown,
   onClosePane,
   workspaceBadge,
   draftComposerHeader,
@@ -582,8 +679,6 @@ export function SessionPane({
   gitWorktreeReviewSourceId,
   gitWorktreeChangeSummary,
   activeTaskChangeSummary,
-  summaryPanelVariantOverride,
-  onSummaryPanelVariantOverrideChange,
   onRefreshGit,
   onOpenGitReview,
   onOpenBrowserUrl,
@@ -609,6 +704,8 @@ export function SessionPane({
   searchResultHighlightRequest,
   onSearchResultHighlightDone,
 }: SessionPaneProps) {
+  const paneRef = useRef<HTMLDivElement>(null);
+  const remoteAvailable = useRemoteConversationAvailable();
   const {
     layer,
     sendCommand,
@@ -624,14 +721,50 @@ export function SessionPane({
   const {
     conversationShareService,
     highspeedCardService,
+    oauthService,
     modelSelectionService,
     usageStatsService,
     zcodeSessionService,
     zcodeTaskService,
   } = useServices();
-  const { intl, locale } = useZCodeIntl();
+  const { intl, locale, localeResolved } = useZCodeIntl();
   const slashCommands = useSlashCommands(workspacePath, workspaceIdentity);
   const baseWorkspaceServices = useBaseWorkspaceServices();
+  const composerClientNamespace = useComposerClientNamespace();
+  const composerProjectId = useZCodeSessionStore(
+    (store) => store.getWorkspaceState(workspacePath, workspaceIdentity).draftProjectId,
+  );
+  const draftWorktreeEnabled = useZCodeSessionStore((store) =>
+    Boolean(store.getWorkspaceState(workspacePath, workspaceIdentity).draftWorktree),
+  );
+  const viewWorktreeCreation = useZCodeSessionStore((state) => state.viewWorktreeCreation);
+  // After its worktree is deleted the task is read-only under the missing-workspace-directory rule (docs/git/worktree.md 3.12).
+  const {
+    cwd: sessionCwd,
+    worktreeRoot: sessionWorktreeRoot,
+    worktreeAvailable,
+  } = useTaskWorktreePlacement({ workspacePath, workspaceIdentity, remoteSessionId, sessionId });
+  const readOnly = workspaceReadOnly || !worktreeAvailable;
+  const readOnlyReason =
+    workspaceReadOnlyReason ??
+    (worktreeAvailable
+      ? undefined
+      : intl.formatMessage({ id: "workspaceSidebar.unavailableLocalDirectory" }));
+  const newTaskComposerScope = useMemo(
+    () => resolveComposerScope(composerProjectId, workspaceIdentity, composerClientNamespace),
+    [composerProjectId, workspaceIdentity, composerClientNamespace],
+  );
+  const composerDraftGeneration = useZCodeSessionStore(
+    (store) => store.getWorkspaceState(workspacePath, workspaceIdentity).draftFocusVersion,
+  );
+  const pendingAtEntry = useMemo(() => {
+    if (sessionId !== null || newTaskComposerScope.projectId !== null) return null;
+    const pending = readPendingTaskDraft(newTaskComposerScope);
+    return pending?.workspacePath === workspacePath && pending.commandId ? pending : null;
+  }, [sessionId, workspacePath, newTaskComposerScope, composerDraftGeneration]);
+  const [resolvedDraftCommand, setResolvedDraftCommand] = useState<string | null>(null);
+  const recoveringDraft =
+    pendingAtEntry?.commandId !== resolvedDraftCommand ? pendingAtEntry : null;
   const workspaceHomePath = useWorkspaceHomePath({
     workspacePath,
     workspaceIdentity,
@@ -664,9 +797,49 @@ export function SessionPane({
       sessionId,
     );
   }, [conversationTelemetry, conversationTelemetryForegroundEnabled, sessionId, telemetryVisible]);
-  const [lease, setLease] = useState<SessionLease | null>(null);
+  const [lease, setLease] = useSessionPaneLease(sessionId, layer);
   const state = useConversationProjection(lease);
   const snapshot = state.snapshot;
+  useEffect(() => {
+    if (!lease || lease.sessionId !== sessionId || readOnly || selectionSideChat || !onRefreshGit)
+      return;
+    let previous = lease.store.getState();
+    // File watching debounces for 60s, so a completed turn must refresh immediately; subscribe to the authoritative projection directly instead of React
+    // batching, which can drop the running edge. Mount history, disconnects, and log generations only reset the baseline; they never pose as fresh completions.
+    return lease.store.subscribe(() => {
+      const next = lease.store.getState();
+      const completed =
+        previous.status === "live" &&
+        next.status === "live" &&
+        previous.snapshot?.sessionId === sessionId &&
+        next.snapshot?.sessionId === sessionId &&
+        previous.snapshot?.logEpoch === next.snapshot?.logEpoch &&
+        previous.snapshot?.control.phase === "running" &&
+        next.snapshot?.control.phase === "completedSuccess";
+      previous = next;
+      if (completed) {
+        logger.debug("[v4-pane] full turn completed; refreshing git", { sessionId, workspacePath });
+        onRefreshGit();
+      }
+    });
+  }, [lease, onRefreshGit, readOnly, selectionSideChat, sessionId, workspacePath]);
+  // The frozen-history + tail-turn partition (spec: docs/ui/chat-virtual-scroll.md, per-frame derivation cost):
+  // every per-frame row scan below caches the history segment by its array identity and scans the tail turn only.
+  const rowsPartition = snapshot ? getConversationRowsPartition(snapshot.rows.window) : null;
+  const confirmLifecycleRecovery = useConfirmDialog();
+  const taskRestart = useSessionRuntimeRestart(
+    workspacePath,
+    sessionId,
+    remoteSessionId,
+    workspaceIdentity,
+  );
+  const runtimeReady =
+    sessionId === null ||
+    (state.status === "live" &&
+      state.projectionReady !== false &&
+      (!state.lifecycle || state.lifecycle.state === "ready") &&
+      snapshot?.sessionId === sessionId &&
+      (!snapshot.runtimeInitialization || snapshot.runtimeInitialization.status === "ready"));
   const newlyCreatedSessionIdRef = useRef<string | null>(null);
   const shareDraft = useConversationShareSelectionStore((storeState) =>
     sessionId ? storeState.drafts[sessionId] : undefined,
@@ -684,68 +857,75 @@ export function SessionPane({
   const publishedShareUrl = shareDock.publishedShareUrl;
   const shareError = shareDock.error;
   const shareWarnings = shareDock.warnings;
-  const shareActive = shareDraft?.scope === "partial";
-  const shareInSelectionStage = shareActive && (shareDraft?.stage ?? "selection") === "selection";
-  // Overlay, selection panel, and background scroll lock must share one decision, or the overlay lingers after the panel collapses.
-  const shareSelectionPanelVisible = resolveConversationShareSelectionPanelVisible({
-    partialShareActive: shareActive,
-    stage: shareDraft?.stage ?? "selection",
-    view: shareDraft?.view,
-  });
-  const finishShare = useConversationShareSelectionStore((value) => value.finishSelection);
+  const shareActive = shareDraft?.open === true;
+  // A pending draft's presence means scope editing is active; no second stage/view state to maintain.
+  const shareSelectionPanelVisible = shareActive && shareDraft?.pendingExcludedRowIds != null;
+  const closeShare = useConversationShareSelectionStore((value) => value.closeShare);
   const updateShareDockState = useConversationShareSelectionStore((value) => value.updateDockState);
-  const goToShareConfiguration = useConversationShareSelectionStore(
-    (value) => value.goToConfiguration,
+  const confirmShareSelection = useConversationShareSelectionStore(
+    (value) => value.confirmSelectionEdit,
   );
-  const goToShareSelection = useConversationShareSelectionStore((value) => value.goToSelection);
+  const beginShareSelection = useConversationShareSelectionStore(
+    (value) => value.beginSelectionEdit,
+  );
   const syncAvailableTurns = useConversationShareSelectionStore(
     (value) => value.syncAvailableTurns,
   );
-  const toggleShareRow = useConversationShareSelectionStore((value) => value.toggleRow);
+  const toggleShareRow = useConversationShareSelectionStore((value) => value.togglePendingRow);
+  const setAllPendingShareRows = useConversationShareSelectionStore(
+    (value) => value.setAllPendingRowsSelected,
+  );
   const deselectShareProductTurn = useConversationShareSelectionStore(
     (value) => value.deselectProductTurn,
   );
-  const setAllShareRowsSelected = useConversationShareSelectionStore(
-    (value) => value.setAllRowsSelected,
-  );
   const setShareAccessMode = useConversationShareSelectionStore((value) => value.setAccessMode);
-  const showShareTimeline = useConversationShareSelectionStore((value) => value.showTimeline);
-  const showShareSelectionPanel = useConversationShareSelectionStore(
-    (value) => value.showSelectionPanel,
+  const setShareTtlMs = useConversationShareSelectionStore((value) => value.setTtlMs);
+  const cancelShareSelection = useConversationShareSelectionStore(
+    (value) => value.cancelSelectionEdit,
   );
   const dismissShareSelectionPanel = useCallback(() => {
-    if (sessionId) showShareTimeline(sessionId);
-  }, [sessionId, showShareTimeline]);
-  useConversationShareSelectionOutsideDismiss({
-    enabled: shareSelectionPanelVisible,
-    onDismiss: dismissShareSelectionPanel,
-  });
+    if (sessionId) cancelShareSelection(sessionId);
+  }, [sessionId, cancelShareSelection]);
+  const pendingShareRowIds = useMemo(
+    () =>
+      new Set(
+        (shareDraft?.availableRowIds ?? []).filter(
+          (id) =>
+            !(shareDraft?.pendingExcludedRowIds ?? shareDraft?.excludedRowIds ?? []).includes(id),
+        ),
+      ),
+    [shareDraft],
+  );
+  const pendingShareTurnCount = useMemo(
+    () =>
+      new Set([...pendingShareRowIds].map((id) => shareDraft?.productTurnIdByRowId[id] ?? id)).size,
+    [pendingShareRowIds, shareDraft],
+  );
   const shareRenderUnits = useMemo(
-    () => buildConversationTurnRenderUnits(snapshot?.rows.window ?? []),
-    [snapshot?.rows.window],
+    // No table is needed while share is closed; every text delta used to rebuild the full history and share summary.
+    () => (shareActive ? buildConversationTurnRenderUnits(snapshot?.rows.window ?? []) : null),
+    [shareActive, snapshot?.rows.window],
   );
   const shareItems = useMemo(
     () =>
-      buildConversationTurnNavigatorItems(shareRenderUnits, {
-        assistantEmptyPreview: intl.formatMessage({
-          id: "chat.turnNavigator.emptyAssistant",
-        }),
-        assistantRunningPreview: intl.formatMessage({
-          id: "chat.turnNavigator.runningAssistant",
-        }),
-        userFallbackPreview: intl.formatMessage({
-          id: "chat.turnNavigator.userFallback",
-        }),
-      }),
+      shareRenderUnits
+        ? buildConversationShareItems(shareRenderUnits, {
+            assistantEmptyPreview: intl.formatMessage({
+              id: "chat.turnNavigator.emptyAssistant",
+            }),
+            assistantRunningPreview: intl.formatMessage({
+              id: "chat.turnNavigator.runningAssistant",
+            }),
+            userFallbackPreview: intl.formatMessage({
+              id: "chat.turnNavigator.userFallback",
+            }),
+          })
+        : [],
     [intl, shareRenderUnits],
   );
   const eligibleShareItems = useMemo(
     () => shareItems.filter((item) => !item.isRunning),
     [shareItems],
-  );
-  const eligibleShareRowIds = useMemo(
-    () => new Set(eligibleShareItems.map((item) => item.rowId)),
-    [eligibleShareItems],
   );
   useEffect(() => {
     if (!sessionId || !shareActive) return;
@@ -758,18 +938,6 @@ export function SessionPane({
       }),
     );
   }, [eligibleShareItems, sessionId, shareActive, snapshot?.rows.window, syncAvailableTurns]);
-  const selectedShareRowIds = useMemo(
-    () =>
-      new Set(
-        sessionId
-          ? getConversationShareSelectedRowIds(
-              useConversationShareSelectionStore.getState(),
-              sessionId,
-            )
-          : [],
-      ),
-    [sessionId, shareDraft],
-  );
   const selectedShareProductTurnIds = useMemo(
     () =>
       sessionId
@@ -780,11 +948,25 @@ export function SessionPane({
         : [],
     [sessionId, shareDraft],
   );
+  const preflightShareProductTurnIds = useMemo(
+    // The picker preflight reads the pending draft; cancelling returns to the confirmed selection without committing early.
+    () =>
+      sessionId
+        ? getConversationShareSelectedProductTurnIds(
+            useConversationShareSelectionStore.getState(),
+            sessionId,
+            "pending",
+          )
+        : [],
+    [sessionId, shareDraft],
+  );
   const sharePreflightMetaRef = useRef<{
     revision: number;
     logEpoch: string;
     capabilitiesFingerprint: string;
     supportedArtifactTypes: readonly ConversationShareAllowedArtifact[];
+    /** TTL scope and publishing share one authority (local Host or remote Source Server), refreshed with the preflight. */
+    ttlOptions?: ConversationShareTtlOptions;
   }>({
     revision: 0,
     logEpoch: "",
@@ -795,7 +977,7 @@ export function SessionPane({
   const selectedShareTurnFingerprints = useMemo(
     () =>
       new Map(
-        selectedShareProductTurnIds.map((productTurnId) => [
+        preflightShareProductTurnIds.map((productTurnId) => [
           productTurnId,
           conversationShareTurnFingerprint(
             snapshot?.rows.window ?? [],
@@ -814,7 +996,7 @@ export function SessionPane({
       ),
     [
       remoteSessionId,
-      selectedShareProductTurnIds,
+      preflightShareProductTurnIds,
       sessionId,
       sharePreflightVersion,
       snapshot?.logEpoch,
@@ -825,6 +1007,7 @@ export function SessionPane({
     ],
   );
   const eligibleShareProductTurnIds = useMemo(() => {
+    if (eligibleShareItems.length === 0) return [];
     const rowsById = new Map((snapshot?.rows.window ?? []).map((row) => [row.rowId, row]));
     const seen = new Set<string>();
     return eligibleShareItems.flatMap((item) => {
@@ -846,21 +1029,21 @@ export function SessionPane({
     [sharePreflightScopeKey],
   );
   const retrySharePreflight = useCallback(() => {
-    for (const productTurnId of selectedShareProductTurnIds) {
+    for (const productTurnId of preflightShareProductTurnIds) {
       sharePreflightCacheRef.current.delete(sharePreflightCacheKey(productTurnId));
     }
     setSharePreflightRetryToken((token) => token + 1);
     setSharePreflightVersion((version) => version + 1);
-  }, [selectedShareProductTurnIds, sharePreflightCacheKey]);
+  }, [preflightShareProductTurnIds, sharePreflightCacheKey]);
   const shareHydratedSessionRef = useRef<string | null>(null);
-  const sharePreflight = useMemo<ConversationShareSelectionPreflightState>(() => {
-    if (!shareInSelectionStage || !sessionId || compactForRemoteControl) {
+  const sharePreflight = useMemo<ConversationSharePreflightState>(() => {
+    if (!shareActive || !sessionId || compactForRemoteControl) {
       return { status: "idle" };
     }
-    if (selectedShareProductTurnIds.length === 0) {
+    if (preflightShareProductTurnIds.length === 0) {
       return { status: "idle" };
     }
-    const entries = selectedShareProductTurnIds.map((productTurnId) => {
+    const entries = preflightShareProductTurnIds.map((productTurnId) => {
       const entry = sharePreflightCacheRef.current.get(sharePreflightCacheKey(productTurnId));
       return entry?.turnFingerprint === selectedShareTurnFingerprints.get(productTurnId)
         ? entry
@@ -887,10 +1070,10 @@ export function SessionPane({
   }, [
     compactForRemoteControl,
     sessionId,
-    selectedShareProductTurnIds,
+    preflightShareProductTurnIds,
     selectedShareTurnFingerprints,
     sharePreflightCacheKey,
-    shareInSelectionStage,
+    shareActive,
     sharePreflightVersion,
   ]);
 
@@ -924,24 +1107,24 @@ export function SessionPane({
     // change triggers the RPC. Publishing still runs its own authoritative stat/read/SHA checks; this cache is never the final word.
     const requestScopeKey = sharePreflightScopeKey;
     if (
-      !shareInSelectionStage ||
+      !shareActive ||
       !sessionId ||
       compactForRemoteControl ||
-      selectedShareProductTurnIds.length === 0
+      preflightShareProductTurnIds.length === 0
     ) {
       return undefined;
     }
     const missingProductTurnIds = getMissingConversationSharePreflightTurnIds(
       sharePreflightScopeKey,
-      selectedShareProductTurnIds,
+      preflightShareProductTurnIds,
       sharePreflightCacheRef.current,
       selectedShareTurnFingerprints,
     );
     if (missingProductTurnIds.length === 0) return undefined;
     const requestRows = snapshot?.rows.window ?? [];
-    const timer = setTimeout(() => {
-      void conversationShareService
-        .preflight({
+    return scheduleConversationSharePreflightRequest({
+      request: () =>
+        conversationShareService.preflight({
           workspacePath,
           ...(workspaceIdentity ? { workspaceIdentity } : {}),
           ...(remoteSessionId ? { remoteSessionId } : {}),
@@ -950,102 +1133,33 @@ export function SessionPane({
             kind: "productTurns",
             productTurnIds: missingProductTurnIds,
           },
-        })
-        .then(
-          (result) => {
-            if (!shareActive || requestScopeKey !== sharePreflightScopeKeyRef.current) return;
-            sharePreflightMetaRef.current = {
-              revision: result.revision,
-              logEpoch: result.logEpoch,
-              capabilitiesFingerprint: result.capabilitiesFingerprint,
-              supportedArtifactTypes: result.supportedArtifactTypes,
-            };
-            // In dev the host process does not restart with services; results from an older host lack
-            // turnResults, so a bare .map throws and the downstream catch reports a server preflight failure.
-            // Per-entry downgrade logic lives in the helper, see conversationSharePreflightCache.
-            const resultTurnFingerprints = new Map(
-              missingProductTurnIds.map((productTurnId) => [
-                productTurnId,
-                conversationShareTurnFingerprint(requestRows, productTurnId, workspacePath, {
-                  workspaceKey: workspaceIdentity?.trim() || workspacePath,
-                  remoteSessionId: remoteSessionId ?? "",
-                  sessionId,
-                  revision: result.revision,
-                  logEpoch: result.logEpoch,
-                  capabilitiesFingerprint: result.capabilitiesFingerprint,
-                }),
-              ]),
-            );
-            const entries = buildConversationSharePreflightCacheEntries(
-              result,
-              missingProductTurnIds,
-              resultTurnFingerprints,
-            );
-            for (const entry of entries) {
-              sharePreflightCacheRef.current.set(
-                sharePreflightCacheKey(entry.productTurnId),
-                entry,
-              );
-            }
-            setSharePreflightVersion((version) => version + 1);
-          },
-          (error: unknown) => {
-            // Only real RPC/server failures land here; render-layer exceptions inside the success callback are caught by the final catch,
-            // no longer masquerading as preflight verdicts. Missing issues fall back to unknown; the log is the only diagnostic trail.
-            const details = getConversationShareErrorDetails(error);
-            logger.warn("[v4-share] conversation share preflight failed", {
-              sessionId,
-              turnCount: missingProductTurnIds.length,
-              name: details.name,
-              kind: details.kind,
-              reasonCode: details.reasonCode,
-              issueCount: details.issueCount ?? 0,
-              message: error instanceof Error ? error.message : String(error),
-            });
-            if (!shareActive || requestScopeKey !== sharePreflightScopeKeyRef.current) return;
-            const issues =
-              details.issues && details.issues.length > 0
-                ? details.issues
-                : [
-                    {
-                      code: resolveConversationShareFallbackIssueCode(details),
-                      scope: "transport" as const,
-                    },
-                  ];
-            for (const productTurnId of missingProductTurnIds) {
-              sharePreflightCacheRef.current.set(sharePreflightCacheKey(productTurnId), {
-                productTurnId,
-                turnFingerprint: selectedShareTurnFingerprints.get(productTurnId),
-                blockingIssues: issues,
-                skippableWarnings: [],
-                deferredIssues: [],
-              });
-            }
-            setSharePreflightVersion((version) => version + 1);
-          },
-        )
-        .catch((error: unknown) => {
-          // Render-layer exceptions: log only, never enter the preflight cache, so a frontend bug is not showcased as a share failure again.
-          logger.error("[v4-share] conversation share preflight result handling failed", {
-            sessionId,
-            message: error instanceof Error ? error.message : String(error),
-            stack: error instanceof Error ? error.stack : undefined,
-          });
-        });
-    }, 150);
-    return () => clearTimeout(timer);
+        }),
+      ...createConversationSharePreflightResponseHandlers({
+        sessionId,
+        workspacePath,
+        workspaceIdentity,
+        remoteSessionId,
+        missingProductTurnIds,
+        requestRows,
+        selectedShareTurnFingerprints,
+        sharePreflightCacheRef,
+        sharePreflightMetaRef,
+        sharePreflightCacheKey,
+        isCurrent: () => shareActive && requestScopeKey === sharePreflightScopeKeyRef.current,
+        onUpdated: () => setSharePreflightVersion((version) => version + 1),
+      }),
+    });
   }, [
     compactForRemoteControl,
     conversationShareService,
     remoteSessionId,
-    selectedShareProductTurnIds,
+    preflightShareProductTurnIds,
     selectedShareTurnFingerprints,
     sharePreflightCacheKey,
     sharePreflightRetryToken,
     sharePreflightScopeKey,
     sessionId,
     shareActive,
-    shareInSelectionStage,
     snapshot?.rows.window,
     workspaceIdentity,
     workspacePath,
@@ -1114,19 +1228,24 @@ export function SessionPane({
   );
   const pluginReferenceIconsEnabled =
     isSessionPluginCatalogReady(state.status, sessionId, snapshot?.sessionId) &&
-    hasPluginReferenceUserRows(snapshot?.rows.window ?? []);
-  // The send_result settlement signal: the user message is actually painted into the history. z-code has no optimistic rendering;
-  // the bubble appears only once the projection echoes a userInput row, so an accepted ACK is not send completion.
-  // useEffect, not a store subscription callback: the effect runs after the DOM commit, when the bubble is on screen.
+    rowsPartition !== null &&
+    hasPluginReferenceRowsInPartition(rowsPartition);
+  // The send_result settlement signal: the user message is actually painted into the history. z-code has no
+  // optimistic rendering; the bubble appears only once the projection echoes a userInput row, so an accepted
+  // ACK is not send completion.
+  // useEffect, not a store subscription callback -- the effect runs after the DOM commit, when the bubble is on screen.
   useEffect(() => {
     const rows = snapshot?.rows.window;
     if (!rows || rows.length === 0) return;
-    // Do not just take the last userInput: a background result row may be appended right after it,
-    // and a tail-only check misses the user row and misjudges it as render_timeout. The supervisor filters in O(1) against the
-    // pending-render set, so backfill/session-switch rows never false-trigger.
+    // Root cause: every streaming frame used to rescan the full history; with no send awaiting a render the
+    // notification is a guaranteed no-op, so skip it.
+    if (!conversationTelemetry?.hasPendingSendRenders()) return;
+    // Do not just take the last userInput: a background result row may be appended right after it, and a
+    // tail-only check misses the user's own row and misjudges it as render_timeout. The supervisor filters in
+    // O(1) against the pending-render set, so backfill/session-reload rows never false-trigger.
     for (const row of rows) {
       if (row.kind === "userInput" && row.sourceCommandId) {
-        conversationTelemetry?.notifyUserInputRendered(row.sourceCommandId);
+        conversationTelemetry.notifyUserInputRendered(row.sourceCommandId);
       }
     }
   }, [conversationTelemetry, snapshot]);
@@ -1136,19 +1255,8 @@ export function SessionPane({
   );
   const [dismissedErrorKeys, setDismissedErrorKeys] = useState<readonly string[]>([]);
   const [sendSubmissionError, setSendSubmissionError] = useState<ZCodeUiError | null>(null);
-  const [paneLocalSummaryPanelVariantOverride, setPaneLocalSummaryPanelVariantOverride] =
-    useState<ChatViewSummaryPanelVariant | null>(null);
-  const [terminalSectionOpen, setTerminalSectionOpen] = useState(false);
-  const [agentSectionOpen, setAgentSectionOpen] = useState(false);
-  const [workflowSectionOpen, setWorkflowSectionOpen] = useState(false);
-  const [dropTargetController, setDropTargetController] =
-    useState<ConversationDropTargetController | null>(null);
-  const handleDropTargetControllerChange = useCallback(
-    (controller: ConversationDropTargetController | null) => {
-      setDropTargetController(controller);
-      onDropTargetControllerChange?.(controller);
-    },
-    [onDropTargetControllerChange],
+  const [dropTargetController, handleDropTargetControllerChange] = useConversationDropTarget(
+    onDropTargetControllerChange,
   );
   const readOnlyDropTargetController = useMemo<ConversationDropTargetController>(
     () => ({
@@ -1176,18 +1284,69 @@ export function SessionPane({
   // Stable callbacks read the latest values through refs, never depending on the fast-changing snapshot/text.
   const snapshotRef = useRef<ConversationSnapshot | null>(snapshot);
   const sessionIdRef = useRef(sessionId);
+  const [highspeedOwner, setHighspeedOwner] = useState<{ key: string | null; generation: number }>({
+    key: null,
+    generation: 0,
+  });
+  useEffect(() => {
+    let generation = 0;
+    let disposed = false;
+    const refresh = (changed = false) => {
+      const current = ++generation;
+      if (changed) resetHighspeedHealthyAttempts();
+      void highspeedCardService
+        .getCurrentOwnerKey()
+        .then((key) => {
+          if (!disposed && current === generation) setHighspeedOwner({ key, generation: current });
+        })
+        .catch(() => {
+          if (!disposed && current === generation)
+            setHighspeedOwner({ key: null, generation: current });
+        });
+    };
+    const subscription = oauthService.onDidChangeSession(() => refresh(true));
+    refresh();
+    return () => {
+      disposed = true;
+      subscription.dispose();
+    };
+  }, [highspeedCardService, oauthService]);
   const [activeHighspeedCard, setActiveHighspeedCard] = useState<HighspeedCardSnapshot | null>(
     null,
+  );
+  const invalidateActiveHighspeedCard = useCallback(
+    (cardId: string, failureKey: string) => {
+      if (!claimHighspeedCardInvalidation(failureKey)) return;
+      void highspeedCardService
+        .invalidateCard(cardId)
+        .then(() => {
+          // Root cause: when a Highspeed failure leaves the card in the service, the Composer keeps
+          // showing the boosted state and locks model selection. The service invalidates the single
+          // source of truth by cardId, then clears that card's display projection; a stale failure
+          // must not clear a newly drawn card.
+          setActiveHighspeedCard((current) => (current?.cardId === cardId ? null : current));
+        })
+        .catch((error) => {
+          releaseHighspeedCardInvalidation(failureKey);
+          logger.warn("[highspeed] failed to invalidate highspeed card", {
+            cardId,
+            error: error instanceof Error ? error.message : String(error),
+            sessionId,
+          });
+        });
+    },
+    [highspeedCardService, sessionId],
   );
   // One-shot activation-animation request: registered only by a fresh send-path draw hit, consumed once the composer locks the entrance style.
   const [highspeedActivationCardId, setHighspeedActivationCardId] = useState<string | null>(null);
   // Identity of the card this pane last presented: sends restoring/reusing the same card use it to rule out a fresh hit.
   const presentedHighspeedCardIdRef = useRef<string | null>(null);
   const highspeedMetricsInFlightRef = useRef(new Set<string>());
-  const highspeedTurnVersion = useSyncExternalStore(
+  const selectHighspeed = useShallow(getHighspeedSessionDependencies);
+  const highspeedState = useSyncExternalStore(
     subscribeHighspeedTurns,
-    getHighspeedTurnVersion,
-    getHighspeedTurnVersion,
+    () => selectHighspeed(sessionId),
+    () => selectHighspeed(sessionId),
   );
   const [highspeedAutoShareClock, refreshHighspeedAutoShareClock] = useState(0);
   const dispatchCommandRef = useRef<
@@ -1217,36 +1376,15 @@ export function SessionPane({
     [onAutoOpenAssistantPptx],
   );
   const composerDraftStateRef = useRef({ hasContent: false, busy: false });
-  const [queueEditOperation, setQueueEditOperation] = useState<{
-    queueItemId: string;
-    sessionId: string;
-    workspaceKey: string;
-  } | null>(null);
-  const queueEditOperationRef = useRef(queueEditOperation);
-  queueEditOperationRef.current = queueEditOperation;
-  const [composerRestoreRequest, setComposerRestoreRequest] =
-    useState<ComposerRestoreRequest | null>(null);
-  const nextComposerRestoreRequestIdRef = useRef(1);
+  // In composer edit mode this decides whether anything changed: read only when the edit target switches.
+  const composerTextRef = useRef("");
+  const composerEditWorkspaceModeRef = useRef<"preserve" | "rewind">("preserve");
+  const [composerEditSubmitRequest, setComposerEditSubmitRequest] = useState(0);
   const timelineScrollToBottomRef = useRef<(() => void) | null>(null);
   const timelineScrollToQueryRef = useRef<
     ((target: { unitIndex: number; rowId: number }) => void) | null
   >(null);
   const conversationLayoutContainerRef = useRef<HTMLDivElement>(null);
-  const hasExternalSummaryPanelVariantControl = Boolean(onSummaryPanelVariantOverrideChange);
-  const effectiveSummaryPanelVariantOverride = hasExternalSummaryPanelVariantControl
-    ? (summaryPanelVariantOverride ?? null)
-    : paneLocalSummaryPanelVariantOverride;
-  const handleSummaryPanelVariantChange = useCallback(
-    (variant: ChatViewSummaryPanelVariant | null) => {
-      if (onSummaryPanelVariantOverrideChange) {
-        onSummaryPanelVariantOverrideChange(variant);
-        return;
-      }
-      setPaneLocalSummaryPanelVariantOverride(variant);
-    },
-    [onSummaryPanelVariantOverrideChange],
-  );
-
   const workspaceKey = workspaceIdentity?.trim() || workspacePath;
   // Generation incremented on every Task/workspace rebind: A -> B -> A keeps the sessionId but bumps the generation.
   // Synced during render like sessionIdRef, so send callbacks across awaits read the latest binding.
@@ -1341,7 +1479,7 @@ export function SessionPane({
       delayMs,
     );
     return () => window.clearTimeout(timer);
-  }, [highspeedTurnVersion, sessionId]);
+  }, [highspeedState, sessionId]);
   useEffect(() => {
     if (!sessionId) return;
     // Root cause (2026-08-31): expiry wakeups rely on renderer setTimeout; a hidden/occluded window gets frozen by Chromium,
@@ -1363,33 +1501,30 @@ export function SessionPane({
   useEffect(() => {
     if (!sessionId || snapshot?.sessionId !== sessionId) return;
     const terminalStates = new Set(["completedSuccess", "completedInterrupted", "failed"]);
+    const partition = getConversationRowsPartition(snapshot.rows.window);
+    // Only rows carrying highspeed metadata and a sourceCommandId are adopted by hydration; the history-segment index caches by reference.
     hydrateHighspeedTurnsFromTranscript(
       sessionId,
-      snapshot.rows.window
-        .filter((row): row is UserInputRow => row.kind === "userInput")
-        .map((row) => ({
-          sourceCommandId: row.sourceCommandId,
-          createdAt: row.createdAt,
-          highspeed: row.highspeed,
-        })),
+      listHighspeedInputRows(partition).map((row) => ({
+        sourceCommandId: row.sourceCommandId,
+        createdAt: row.createdAt,
+        highspeed: row.highspeed,
+      })),
     );
     const pendingTurns = listPendingHighspeedTurns(sessionId);
     for (const record of pendingTurns) {
-      const userRow = snapshot.rows.window.find(
-        (row) => row.kind === "userInput" && row.sourceCommandId === record.sourceCommandId,
-      );
-      if (userRow?.kind === "userInput" && !userRow.highspeed) {
-        // Root cause: the Highspeed queue registers stats at admission ACK; if the card has expired by promotion time,
-        // the CLI drops the Highspeed intent and uses the original model. Revoke the pre-registration via the authoritative user row so regular
-        // output is not miscounted into the Highspeed share.
+      const userRow = findUserInputBySourceCommandId(partition, record.sourceCommandId);
+      if (userRow && !userRow.highspeed) {
+        // Root cause: the Highspeed queue registers stats at admission ACK; if the card has expired by
+        // promotion time, the CLI drops the Highspeed intent and uses the original model. Revoke the
+        // pre-registration via the authoritative user row so regular output is not miscounted into the
+        // Highspeed share.
         discardHighspeedTurn(record.sourceCommandId);
         continue;
       }
-      const header = snapshot.rows.window.find(
-        (row) => row.kind === "turnHeader" && row.sourceCommandId === record.sourceCommandId,
-      );
+      const header = findTurnHeaderBySourceCommandId(partition, record.sourceCommandId);
       // Diagnostic (debug, high-frequency with snapshots): when completion stats never settle, the log names the missing piece.
-      if (!header || header.kind !== "turnHeader") {
+      if (!header) {
         logger.debug("[highspeed] turn stats incomplete: turnHeader missing from rows.window", {
           sourceCommandId: record.sourceCommandId,
         });
@@ -1426,8 +1561,11 @@ export function SessionPane({
 
     const autoShareNow = Date.now();
     for (const card of listExpiredHighspeedCardsAwaitingTps(sessionId, autoShareNow)) {
-      if (!claimHighspeedHealthyAttempt(card.cardId, card.allTurnsCompleted)) {
-        // Diagnostic (debug): once per card expiry plus one post-completion retry; if the chances run out with no TPS, the share path is stuck.
+      if (card.ownerKey !== highspeedOwner.key) continue;
+      const attempt = claimHighspeedHealthyAttempt(card.cardId, card.allTurnsCompleted);
+      if (!attempt) {
+        // Diagnostic (debug): once per card expiry plus one post-completion retry; if the chances run
+        // out with no TPS, the share path is stuck.
         logger.debug("[highspeed] card-level healthy checks exhausted, still no valid TPS", {
           cardId: card.cardId,
           allTurnsCompleted: card.allTurnsCompleted,
@@ -1435,8 +1573,12 @@ export function SessionPane({
         continue;
       }
       void highspeedCardService
-        .healthy(card.cardId)
+        .healthy(card.cardId, card.ownerKey)
         .then((usage) => {
+          if (!usage) {
+            releaseHighspeedHealthyAttempt(attempt);
+            return;
+          }
           if (usage.completionTokens <= 0 || usage.durationSeconds <= 0) {
             logger.warn(
               "[highspeed] card-level healthy returned no valid TPS; re-check after the turn completes",
@@ -1467,10 +1609,7 @@ export function SessionPane({
         if (!record.metrics || highspeedMetricsInFlightRef.current.has(record.sourceCommandId)) {
           continue;
         }
-        const userRow = snapshot.rows.window.find(
-          (row): row is UserInputRow =>
-            row.kind === "userInput" && row.sourceCommandId === record.sourceCommandId,
-        );
+        const userRow = findUserInputBySourceCommandId(partition, record.sourceCommandId);
         const regularTps = record.card.regularTps ?? userRow?.highspeed?.regularTps;
         const highspeedTps = getHighspeedCardTps(record.card.cardId);
         // Diagnostic (debug): a missing persistence precondition parks the turn in the queue forever; silent skips are undiagnosable.
@@ -1569,7 +1708,14 @@ export function SessionPane({
         });
       }
     }
-  }, [highspeedAutoShareClock, highspeedCardService, highspeedTurnVersion, sessionId, snapshot]);
+  }, [
+    highspeedAutoShareClock,
+    highspeedCardService,
+    highspeedOwner,
+    highspeedState,
+    sessionId,
+    snapshot,
+  ]);
   const workspaceConfigOptions = useZCodeSessionStore(
     (store) => store.getWorkspaceState(workspacePath, workspaceIdentity).configOptions,
   );
@@ -1651,14 +1797,62 @@ export function SessionPane({
     },
     [workspaceIdentity, workspacePath],
   );
-  const composerBindingRef = useRef({ sessionId, workspaceKey });
-  composerBindingRef.current = { sessionId, workspaceKey };
-  const configCommandBarrier = useMemo(() => createConfigCommandBarrier(), []);
+  // Command/send ordering belongs to the current session only; A's slow receipt must never block B.
+  const configCommandBarrier = useMemo(
+    () => createConfigCommandBarrier(),
+    [workspaceKey, sessionId],
+  );
   // Soft review is not a blocking interaction: never hide the Composer or disable selection quotes.
   const blockingInteractionId =
     snapshot?.pendingInteractions.find(
       (interaction) => interaction.payload.kind !== "workspaceHookReview",
     )?.interactionId ?? null;
+  const panePresentation = useConversationPanePresentation();
+  const isFloatingPresentation = panePresentation.presentation === "floating";
+  const isRunning = Boolean(snapshot?.control.canStop);
+  const { reportFloatingStatus } = panePresentation;
+  const floatingOwnerKey = sessionId ?? "__draft__";
+  // In floating form the timeline reports the last turn (same render unit's running state, duration, and final answer);
+  // the report carries its owner so a previous session's summary never leaks into the new one after a switch.
+  const [floatingLatestTurn, setFloatingLatestTurn] = useState<{
+    ownerKey: string;
+    summary: ConversationLatestTurnSummary;
+  } | null>(null);
+  const handleFloatingLatestTurnSummaryChange = useCallback(
+    (summary: ConversationLatestTurnSummary) =>
+      setFloatingLatestTurn({ ownerKey: floatingOwnerKey, summary }),
+    [floatingOwnerKey],
+  );
+  const floatingLatestTurnSummary =
+    isFloatingPresentation && floatingLatestTurn?.ownerKey === floatingOwnerKey
+      ? floatingLatestTurn.summary
+      : null;
+  const floatingTurnKey = floatingLatestTurnSummary?.turnKey ?? null;
+  const floatingTurnRunning = floatingLatestTurnSummary?.running ?? false;
+  const floatingTurnAnswer = floatingLatestTurnSummary?.answer ?? null;
+  const hasFloatingLatestTurn = floatingLatestTurnSummary !== null;
+  useEffect(() => {
+    // The floating full-view window shows only the focused pane's status; docked, reportFloatingStatus is a noop.
+    if (!focused) return;
+    reportFloatingStatus({
+      running: isRunning,
+      blockingInteractionId,
+      ownerKey: floatingOwnerKey,
+      latestTurn: hasFloatingLatestTurn
+        ? { turnKey: floatingTurnKey, running: floatingTurnRunning, answer: floatingTurnAnswer }
+        : null,
+    });
+  }, [
+    blockingInteractionId,
+    floatingOwnerKey,
+    floatingTurnAnswer,
+    floatingTurnKey,
+    floatingTurnRunning,
+    focused,
+    hasFloatingLatestTurn,
+    isRunning,
+    reportFloatingStatus,
+  ]);
   const selectionSideChatKey = sessionId
     ? buildSelectionSideChatKey(workspaceKey, sessionId)
     : null;
@@ -1679,7 +1873,7 @@ export function SessionPane({
   });
 
   const {
-    agentStartupAllowed: draftAgentStartupAllowed,
+    agentStartupAllowed: providerAgentStartupAllowed,
     error: draftModelReadinessError,
     dismissError: dismissDraftModelReadinessError,
     ensureReadyForSend: ensureDraftModelReadyForSend,
@@ -1692,9 +1886,27 @@ export function SessionPane({
     modelSelectionService,
   });
 
+  // A cold restore may reach the remote before project ownership recovers; the prewarm would then
+  // create without a projectId and fail in a loop. Gate creation on the draft owner's ownership; it
+  // resolves naturally once a project is picked. Live sessions and unfiled local drafts are unrestricted.
+  const draftProjectReady =
+    sessionId !== null ||
+    !isRemoteWorkspaceIdentity(workspaceIdentity ?? "") ||
+    Boolean(composerProjectId);
+  const draftAgentStartupAllowed =
+    providerAgentStartupAllowed && remoteAvailable && draftProjectReady;
+
+  // Composer edit state: the draft switches to the edit scope (docs/ui/composer-edit-mode.md); the
+  // original draft stays in its own scope.
+  const composerEditScopeId = useComposerEditStore((store) =>
+    sessionId
+      ? store.sessions[composerEditSessionKey(workspaceKey, sessionId)]?.scopeId
+      : undefined,
+  );
   // The Composer holds the renderer intent for the next Submission; the prewarm session only carries draft prewarming.
   const {
     composerDraft,
+    composerDraftScopeToken,
     modelSelectionRead,
     draftConfig,
     draftConfigRef,
@@ -1702,50 +1914,142 @@ export function SessionPane({
     handleDraftSelectModel,
     handleDraftSelectThought,
     handleDraftSwitchMode,
+    observeDraftPermissionGrant,
     promoteComposerDraft,
     captureAcceptedModelSelection,
     replaceComposerDraft,
+    stageComposerContent,
+    captureComposerContentLifecycleCommit,
+    captureComposerSubmissionDraftTransaction,
     updateComposerContent,
+    persistComposerContent,
+    keepEditConfigOnExit,
+    modelMigrationNotice,
+    markModelMigrationNoticeShown,
+    dismissModelMigrationNotice,
   } = useDraftConfigControl({
     workspacePath,
     workspaceIdentity,
     provider,
     sessionId,
-    sessionConfig: snapshot?.sessionId === sessionId ? snapshot.config : null,
+    sessionConfig: runtimeReady && snapshot?.sessionId === sessionId ? snapshot.config : null,
     agentStartupAllowed: draftAgentStartupAllowed,
     modelSelectionService,
+    editScopeId: composerEditScopeId ?? null,
   });
+  // Toast after the server-side rule migrates the draft model: copy comes from the server only, localized by this device's UI language;
+  // with no copy available, no toast and no shown-once mark. The copy renders verbatim, without placeholder formatting.
+  // Before the language setting loads, locale is a placeholder; never toast nor mark shown-once based on it.
+  const modelGuideMessage =
+    modelMigrationNotice && localeResolved
+      ? resolveDraftModelMigrationNoticeText(modelMigrationNotice, locale)
+      : null;
+  const modelGuide = useMemo(
+    () =>
+      modelGuideMessage
+        ? {
+            message: modelGuideMessage,
+            dismissLabel: intl.formatMessage({ id: "common.close" }),
+            onShown: markModelMigrationNoticeShown,
+            onDismiss: dismissModelMigrationNotice,
+          }
+        : null,
+    [dismissModelMigrationNotice, intl, markModelMigrationNoticeShown, modelGuideMessage],
+  );
+  useEffect(() => {
+    if (
+      !sessionId ||
+      snapshot?.sessionId !== sessionId ||
+      snapshot.control.phase !== "error" ||
+      !snapshot.control.lastError ||
+      activeHighspeedCard?.taskId !== sessionId
+    ) {
+      return;
+    }
+    const lastError = snapshot.control.lastError;
+    const attribution = lastError.attribution;
+    if (attribution?.highspeedCardId !== undefined) {
+      // The new Agent states per-turn Highspeed usage as string/null and publishes highspeedFallbackUnavailable when a creation- or request-phase failure declares a fallback
+      // but no fallback target can be created (spec 2.2, fail means drop the card).
+      // Root cause: only the provider_not_found/model_not_found catalog codes were honored. On a request-phase 3402 or network failure with nowhere to fall back
+      // there was no fallback event; TurnError's code is the provider code "3402", missing from the allowlist,
+      // so the card kept locking the model picker and the next turn reused a dead card. Card drops now trust only the structured fact Core publishes, never error-code
+      // inference: non-fallback errors such as over-window or local runtime failures omit the field and can never invalidate a card by mistake.
+      if (
+        attribution.highspeedCardId !== activeHighspeedCard.cardId ||
+        attribution.highspeedFallbackUnavailable !== true
+      ) {
+        return;
+      }
+    } else if (
+      !["provider_not_found", "model_not_found"].includes(lastError.code) ||
+      lastError.at < activeHighspeedCard.issuedAt
+    ) {
+      // Legacy Agents (no highspeedCardId field): only catalog model errors count as the recovery boundary, so tool or local-runtime
+      // failures never invalidate the card by accident. The error terminal state stays in the projection until the next turn starts, and because the draw happens before the send, that lower time bound keeps the previous turn's
+      // catalog error from clearing the freshly drawn card (the claim key carries the new cardId; dedupe alone cannot guarantee it).
+      return;
+    }
+    // Invalidation still goes through the service owner by cardId, keeping the nextDrawAt cooldown.
+    invalidateActiveHighspeedCard(
+      activeHighspeedCard.cardId,
+      `turn-error:${sessionId}:${lastError.at}:${activeHighspeedCard.cardId}`,
+    );
+  }, [activeHighspeedCard, invalidateActiveHighspeedCard, sessionId, snapshot]);
+
   useEffect(() => {
     if (!sessionId || snapshot?.sessionId !== sessionId) return;
     const now = Date.now();
-    for (const row of snapshot.rows.window) {
+    // Only userInput rows with highspeed metadata and a sourceCommandId can carry fallbackAt; history segments cache by reference.
+    for (const row of listHighspeedInputRows(getConversationRowsPartition(snapshot.rows.window))) {
+      if (row.highspeed.fallbackAt === undefined) continue;
+      const sourceCommandId = row.sourceCommandId;
       if (
-        row.kind !== "userInput" ||
-        !row.sourceCommandId ||
-        row.highspeed?.fallbackAt === undefined
+        !compactForRemoteControl &&
+        activeHighspeedCard?.taskId === sessionId &&
+        activeHighspeedCard.cardId === row.highspeed.cardId
       ) {
-        continue;
+        // Root cause: historical fallback rows used to invalidate the current card unconditionally -- a stale card's event cleared a new one, and mobile even invoked
+        // write RPCs it had no right to. Entitlement writes accept only the service's current card's exact identity; the toast still reports the historical fact independently.
+        invalidateActiveHighspeedCard(
+          row.highspeed.cardId,
+          `fallback:${sourceCommandId}:${row.highspeed.cardId}`,
+        );
       }
       if (
         focused &&
         now - row.highspeed.fallbackAt >= -5_000 &&
         now - row.highspeed.fallbackAt <= 15_000 &&
-        claimHighspeedFallbackToast(row.sourceCommandId)
+        claimHighspeedFallbackToast(sourceCommandId)
       ) {
         // Card expiry and unavailable-boost get distinct copy; legacy data lacks fallbackReason, so treat it as expiry.
         toast(
           intl.formatMessage({
             id:
-              row.highspeed.fallbackReason === "highspeed_request_failed"
-                ? "chat.highspeed.requestFailedFallback"
-                : "chat.highspeed.cardExpiredFallback",
+              row.highspeed.fallbackReason === "highspeed_card_expired" ||
+              row.highspeed.fallbackReason === undefined
+                ? "chat.highspeed.cardExpiredFallback"
+                : "chat.highspeed.requestFailedFallback",
           }),
         );
       }
     }
-  }, [focused, intl, sessionId, snapshot]);
+  }, [
+    activeHighspeedCard,
+    compactForRemoteControl,
+    focused,
+    intl,
+    invalidateActiveHighspeedCard,
+    sessionId,
+    snapshot,
+  ]);
   const modelSelectionView =
     modelSelectionRead.state.status === "ready" ? modelSelectionRead.state.view : null;
+  // A selection re-read does not mean the provider catalog went stale. Historical names reuse the same-host directory kept by the hook,
+  // avoiding the fallback to raw ids and the jump back to names; submitted config still uses only the ready full View.
+  const modelSelectionDisplayView =
+    modelSelectionView ??
+    (modelSelectionRead.state.status === "loading" ? modelSelectionRead.state.catalog : null);
   const draftModelSelectionRevisionRef = useRef<number | null>(null);
   useEffect(() => {
     if (sessionId !== null) {
@@ -1770,20 +2074,47 @@ export function SessionPane({
     useZCodeSessionStore.getState().invalidateDraftRuntime(workspacePath, workspaceIdentity);
   }, [draftConfigRef, modelSelectionView?.revision, sessionId, workspaceIdentity, workspacePath]);
   const recommendStartPlan = useStartPlanRecommendation(modelSelectionView);
-  const createSubmissionFromComposer = useCallback(
-    () => createComposerSubmissionConfig(draftConfigRef.current, modelSelectionView),
+  const createSubmissionFromComposer = useMemo(
+    () => createSubmissionConfigReader(draftConfigRef, modelSelectionView),
     [draftConfigRef, modelSelectionView],
   );
   const composerSubmissionReady = useMemo(
     () => createComposerSubmissionConfig(draftConfig, modelSelectionView) !== null,
     [draftConfig, modelSelectionView],
   );
+  // When the session's resident model left the Registry (plan expired / account switched), the View carries only selectionIssue and draftConfig has no model,
+  // so the send gate silently disables sending. The same selectionIssue is derived into a dismissable banner telling the user to pick a model again.
+  const [dismissedModelUnavailableKey, setDismissedModelUnavailableKey] = useState<string | null>(
+    null,
+  );
+  const sessionModelUnavailable = useMemo(
+    () =>
+      resolveSessionModelUnavailable({
+        sessionId,
+        // composerDraft.modelSelection is the session's original choice and the resolution input of modelSelectionRead;
+        // draftConfig.modelSelection is the resolution result, already empty once invalid, so it cannot identify which choice went stale.
+        modelSelection: composerDraft.modelSelection,
+        modelSelectionState: modelSelectionRead.state,
+      }),
+    [composerDraft.modelSelection, modelSelectionRead.state, sessionId],
+  );
   const codingPlanUpgradeDialog = useOptionalCodingPlanUpgradeDialog();
   const openSettingsTab = useOptionalTabStore((state) => state.openSettingsTab);
   const billingDiscount = useCodingPlanBillingDiscountFromService(
     baseWorkspaceServices.codingPlanSubscriptionService,
   );
-  const promoteGroupedDraftTask = useZCodeSessionStore((state) => state.promoteGroupedDraftTask);
+  const projectDirectory = useOptionalProjectDirectoryActions();
+  const commitCreatedTask = projectDirectory?.commitCreatedTask;
+  const refreshTaskGroups = projectDirectory?.refreshTaskGroups;
+  const draftNavigation = useMemo(
+    () => ({ controller: new AbortController() }),
+    [workspaceKey, sessionId],
+  );
+  useEffect(() => {
+    // StrictMode replays effects; each scope's requests keep their own cancellation signal.
+    draftNavigation.controller = new AbortController();
+    return () => draftNavigation.controller.abort();
+  }, [draftNavigation]);
   // The first-send commandId already exists at accepted time and is also the completion message_id; no need to wait for the reply.
   const reportDraftCreated = useCallback(
     (createdSessionId: string, source: SessionCreateSource, messageId: string) => {
@@ -1807,46 +2138,82 @@ export function SessionPane({
     ],
   );
   const handleDraftSessionCreated = useCallback(
-    (
+    async (
       createdSessionId: string,
-      groupedDraftTask: GroupedDraftTaskState | null | undefined,
       createSource?: SessionCreateSource,
       messageId?: string,
+      taskGroupId?: string | null,
     ) => {
-      if (messageId) {
-        reportDraftCreated(
-          createdSessionId,
-          createSource ?? (groupedDraftTask ? "group" : "session"),
-          messageId,
+      if (messageId) reportDraftCreated(createdSessionId, createSource ?? "session", messageId);
+      const commit = () => {
+        // A late first-send acceptance must not steal back a page the user already left; navigation and the draft handoff share the owner's generation check.
+        if (!promoteComposerDraft(createdSessionId)) return;
+        // Root cause: the session-open metric measures existing sessions, yet a draft first-send used to hand the freshly created/prewarm-promoted
+        // sessionId straight to the same hook. The prewarm lease kept the draft-era startedAt and empty-snapshot timing,
+        // inflating idle hours into total/react. The creation boundary marks this pane's first binding; after leaving,
+        // explicitly reopening the same session clears the mark and restores normal existing-session open metrics.
+        newlyCreatedSessionIdRef.current = createdSessionId;
+        onSessionCreated?.(createdSessionId, "draft-promotion");
+      };
+      const organize =
+        taskGroupId !== undefined
+          ? async () => {
+              const task = {
+                taskId: createdSessionId,
+                workspacePath,
+                ...(workspaceIdentity ? { workspaceIdentity } : {}),
+                hostId: remoteHostIdFromWorkspaceIdentity(workspaceIdentity ?? "") ?? "local",
+              };
+              const attempt = async () => {
+                try {
+                  if (!baseWorkspaceServices.taskGroupService)
+                    throw new Error("task-group.service-unavailable");
+                  await baseWorkspaceServices.taskGroupService.admit({
+                    tasks: [task],
+                    placement: {
+                      task,
+                      groupId: taskGroupId,
+                      creationId: messageId ?? createdSessionId,
+                    },
+                  });
+                  // Grouping is an independent projection; re-read lag must not extend the completion of an accepted first send or the organize write.
+                  void refreshTaskGroups?.();
+                } catch (cause) {
+                  // The session exists; an organize failure must not throw into the send layer, or the user is tempted to send again.
+                  // The retry closure holds only this creation's address and placement and never calls createSession.
+                  logger.error("[task-groups] new-task ownership commit failed", cause);
+                  toast(intl.formatMessage({ id: "taskGroup.failed" }), {
+                    durationMs: 0,
+                    actionLabel: intl.formatMessage({ id: "taskGroup.retryPlacement" }),
+                    onAction: () => void attempt(),
+                    dedupeKey: `task-group:${createdSessionId}`,
+                  });
+                }
+              };
+              await attempt();
+            }
+          : undefined;
+      if (commitCreatedTask) {
+        await commitCreatedTask(
+          { taskId: createdSessionId, workspacePath, workspaceIdentity },
+          commit,
+          draftNavigation.controller.signal,
+          organize,
         );
+      } else {
+        void organize?.();
+        commit();
       }
-      // Root cause: the session-open metric measures existing sessions, yet draft first-send used to hand the freshly created/prewarm-promoted
-      // sessionId to the same hook. The prewarm lease kept the draft-era startedAt and empty-snapshot timing,
-      // inflating idle hours into total/react. Mark this pane's first binding at creation; after leaving,
-      // re-opening the same session clears the mark and restores normal existing-session open metrics.
-      newlyCreatedSessionIdRef.current = createdSessionId;
-      promoteComposerDraft(createdSessionId);
-      // Only the draft create/promote accepted boundary inherits grouped placement. Fork and
-      // plain task navigation still reuse onSessionCreated without polluting existing task grouping.
-      if (groupedDraftTask) {
-        promoteGroupedDraftTask(
-          workspacePath,
-          createdSessionId,
-          groupedDraftTask,
-          workspaceIdentity,
-        );
-        logger.debug("[v4-pane] grouped draft explicitly promoted", {
-          createdSessionId,
-          draftId: groupedDraftTask.draftId,
-        });
-      }
-      onSessionCreated?.(createdSessionId);
     },
     [
+      commitCreatedTask,
+      baseWorkspaceServices.taskGroupService,
+      refreshTaskGroups,
+      intl,
+      draftNavigation,
       reportDraftCreated,
       onSessionCreated,
       promoteComposerDraft,
-      promoteGroupedDraftTask,
       workspaceIdentity,
       workspacePath,
     ],
@@ -1862,9 +2229,6 @@ export function SessionPane({
   const appFollowupMode = resolveAppFollowupMode(sharedSettings);
   const messageStreamShowReasoning = sharedSettings?.messageStreamShowReasoning ?? true;
   const messageStreamShowTodos = sharedSettings?.messageStreamShowTodos ?? false;
-  const toolGroupingExploreEnabled = sharedSettings?.toolGroupingExploreEnabled ?? true;
-  const toolGroupingTerminalEnabled = sharedSettings?.toolGroupingTerminalEnabled ?? true;
-  const toolGroupingChangesEnabled = sharedSettings?.toolGroupingChangesEnabled ?? false;
   const snapshotSessionId = snapshot?.sessionId ?? null;
   const snapshotFollowupMode = snapshot?.config.followupMode ?? null;
   const snapshotRevision = snapshot?.revision ?? null;
@@ -1888,6 +2252,33 @@ export function SessionPane({
     },
     [onSessionCreated, sessionId],
   );
+  const resolveRecentScope = useCallback(
+    async (targetSessionId: string) => {
+      if (!sessionId) return newTaskComposerScope;
+      const projectService = baseWorkspaceServices.projectService;
+      if (!projectService) throw new Error("project.service-unavailable");
+      // Assistant sessions live outside the primary task index; plain sessions and forks always use their own ownership.
+      const taskId =
+        selectionSideChat && targetSessionId === sessionId && rootSessionId
+          ? rootSessionId
+          : targetSessionId;
+      const { projectId } = await projectService.resolveSessionDirectories(
+        { workspacePath, workspaceIdentity, taskId },
+        newTaskComposerScope.hostId,
+      );
+      return { ...newTaskComposerScope, projectId };
+    },
+    [
+      sessionId,
+      newTaskComposerScope,
+      baseWorkspaceServices.projectService,
+      selectionSideChat,
+      rootSessionId,
+      workspacePath,
+      workspaceIdentity,
+    ],
+  );
+
   const dispatchCommand = useCallback(
     async (
       type: CommandType,
@@ -1898,17 +2289,37 @@ export function SessionPane({
       telemetrySeed?: ConversationPromptTelemetrySeed,
       highspeedCard?: HighspeedCardSnapshot,
       onEnvelopeCreated?: (envelope: CommandEnvelope) => void,
+      creationProjectId?: string | null,
       sessionCreateSource?: SessionCreateSource,
       recentSubmissionOverride?: ComposerSubmissionConfig | null,
+      creationTaskGroupId?: string | null,
+      submittedDraftText?: string,
     ): Promise<CommandAck> => {
+      // Offline clicks/shortcuts must not enter the accepted-command recovery ledger, let alone auto-send after reconnect.
+      if (!remoteAvailable) throw createRemoteWorkspaceDisconnectedError();
       const submission = submissionConfigFromCommand(type, payload);
-      // A boosted turn's payload modelSelection gets overwritten by the execution materials to the hidden boost provider; Recent records
-      // the user's original Composer choice (the new-task draft's model seed); the boosted turn must receive the submission
-      // frozen by the caller before sending (spec 5.1). captureComposerRecentSubmission separately guards boost identity.
+      // A boosted turn's payload modelSelection gets overwritten by the execution materials to the hidden
+      // boost provider; Recent records the user's original Composer choice (the new-task draft's model
+      // seed). The boosted turn must receive the submission frozen by the caller before sending (spec 5.1).
+      // Accepted-side writes have a separate boost-identity fallback guard.
       const recentSubmission = recentSubmissionOverride ?? submission;
-      const acceptRecent = recentSubmission
-        ? captureComposerRecentSubmission(workspacePath, recentSubmission, workspaceIdentity)
+      // Ownership is fixed at send time; one cwd can belong to several projects, and tab switches or late ACKs must not rewrite the target.
+      let recentScope =
+        creationProjectId === undefined
+          ? newTaskComposerScope
+          : { ...newTaskComposerScope, projectId: creationProjectId };
+      // Freeze the selection and issue order before the async ownership query so a slow query cannot rank an earlier command as newest.
+      const recentReceipt = recentSubmission
+        ? prepareComposerRecentReceipt(recentScope, recentSubmission)
         : undefined;
+      if (recentSubmission && sessionId && targetSessionId) {
+        recentScope = await resolveRecentScope(targetSessionId);
+      }
+      if (recentReceipt) recentReceipt.scope = recentScope;
+      const pendingDraft =
+        sessionId === null && recentScope.projectId === null
+          ? readPendingTaskDraft(recentScope)
+          : null;
       const acceptSelection =
         submission && (sessionId === null || targetSessionId === sessionId)
           ? captureAcceptedModelSelection(submission.modelSelection)
@@ -1921,12 +2332,14 @@ export function SessionPane({
         ...(baseLogEpoch ? { baseLogEpoch } : {}),
       });
       onEnvelopeCreated?.(envelope);
-      // Must run before the first upstream send: keeps a queryable clue across transport errors/renderer refreshes.
-      const groupedDraftTask =
+      const projectId =
         type === "createSession"
-          ? useZCodeSessionStore.getState().getWorkspaceState(workspacePath, workspaceIdentity)
-              .groupedDraftTask
-          : null;
+          ? creationProjectId !== undefined
+            ? creationProjectId
+            : useZCodeSessionStore.getState().getWorkspaceState(workspacePath, workspaceIdentity)
+                .draftProjectId
+          : undefined;
+      // Must run before the first upstream write: a queryable clue survives transport errors/renderer refreshes.
       pendingCommandRegistry.record(
         envelope,
         type === "createSession"
@@ -1935,164 +2348,226 @@ export function SessionPane({
                 workspacePath,
                 ...(workspaceIdentity ? { workspaceIdentity } : {}),
               },
-              ...(groupedDraftTask ? { groupedDraftTask } : {}),
+              ...(projectId !== undefined ? { projectId } : {}),
+              ...(recentReceipt
+                ? {
+                    composer: {
+                      ...recentReceipt,
+                      submittedText: submittedDraftText,
+                      ...(pendingDraft?.workspacePath === workspacePath
+                        ? { draftId: pendingDraft.draftId }
+                        : {}),
+                    },
+                  }
+                : {}),
+              taskGroupId:
+                creationTaskGroupId !== undefined
+                  ? creationTaskGroupId
+                  : useZCodeSessionStore
+                      .getState()
+                      .getWorkspaceState(workspacePath, workspaceIdentity).draftTaskGroupId,
               sessionCreateSource:
                 sessionCreateSource ??
                 useZCodeSessionStore.getState().getWorkspaceState(workspacePath, workspaceIdentity)
                   .draftCreateSource,
             }
-          : undefined,
+          : recentReceipt
+            ? {
+                workspace: { workspacePath, ...(workspaceIdentity ? { workspaceIdentity } : {}) },
+                ...(sessionId === null
+                  ? {
+                      projectId: recentScope.projectId,
+                      taskGroupId:
+                        creationTaskGroupId ??
+                        useZCodeSessionStore
+                          .getState()
+                          .getWorkspaceState(workspacePath, workspaceIdentity).draftTaskGroupId,
+                      sessionCreateSource:
+                        sessionCreateSource ??
+                        useZCodeSessionStore
+                          .getState()
+                          .getWorkspaceState(workspacePath, workspaceIdentity).draftCreateSource,
+                    }
+                  : {}),
+                composer: {
+                  ...recentReceipt,
+                  submittedText: submittedDraftText,
+                  ...(pendingDraft?.workspacePath === workspacePath
+                    ? { draftId: pendingDraft.draftId }
+                    : {}),
+                },
+              }
+            : undefined,
       );
-      if (lease?.store && type !== "createSession") {
-        lease.store.markCommandPending({
-          commandId: envelope.commandId,
-          type: envelope.type,
-          issuedAt: envelope.issuedAt,
-        });
-      }
-      let ack: CommandAck;
+      // While the first send waits for the prewarm, the closure's pane lease may still be empty; resolve the same projection owner by command target,
+      // so pending-projection input is not missed (placeholder flash-back) and command state never lands in another session after a switch.
+      const commandLease =
+        targetSessionId && type !== "createSession" ? layer.acquire(targetSessionId) : null;
       try {
-        if (telemetrySeed?.localTtft && !workspaceIdentity?.trim()) {
-          envelope.ttft = getLocalTtftObserver()?.dispatch(
-            telemetrySeed.localTtft,
-            workspacePath,
-            envelope.commandId,
-            targetSessionId,
-          );
-        }
-        ack = await sendCommand(envelope);
-        if (telemetrySeed?.localTtft && ack.reasonCode === "guard.heldQueueConfirmationStale")
-          getLocalTtftObserver()?.confirmationRetry(telemetrySeed.localTtft);
-        else if (telemetrySeed?.localTtft)
-          getLocalTtftObserver()?.ack(telemetrySeed.localTtft, ack.status, ack.ttftExcluded);
-      } catch (error) {
-        if (telemetrySeed?.localTtft)
-          getLocalTtftObserver()?.exclude(telemetrySeed.localTtft, "failed");
-        if (lease?.store) {
-          lease.store.settleCommand(envelope.commandId);
-        }
-        if (isProviderNotReadyError(error)) {
-          // provider_not_ready deterministically rejects before Host getClient, so the CLI cannot have been
-          // admitted yet. Keeping a renderer-side recovery ledger guarantees a reconnect query returns unknown; even though
-          // unknown now clears silently, a deterministic rejection must not leave a dead recovery record.
-          pendingCommandRegistry.settle(envelope.sessionId, envelope.commandId);
-        }
-        recordV4CommandAck({
-          type,
-          status: "transport-error",
-          reasonCode: String(error),
-          at: Date.now(),
-        });
-        // Send-funnel settlement: only real user sends carry telemetrySeed; two-step
-        // createSession and background tasks have no seed and cannot fake send_result.
-        if (telemetrySeed) {
-          conversationTelemetry?.settleSendResult({
-            seed: telemetrySeed,
-            sessionId: targetSessionId,
+        if (commandLease) {
+          commandLease.store.markCommandPending({
             commandId: envelope.commandId,
-            status: "fail",
-            reasonCode: isProviderNotReadyError(error) ? "provider_not_ready" : "transport_error",
+            type: envelope.type,
+            issuedAt: envelope.issuedAt,
           });
         }
-        throw error;
-      }
-      pendingCommandRegistry.applyAck(envelope, ack);
-      if (ack.status === "accepted") {
-        acceptSelection?.();
-        acceptRecent?.();
-      }
-      if (
-        lease?.store &&
-        type === "sendText" &&
-        (ack.status === "accepted" || ack.status === "duplicate")
-      ) {
-        // The ACK only proves CLI admission; if the conversation topic goes quiet afterwards, the store watchdog
-        // reuses the same owned subscription after the grace period to restore authoritative row/queue without replaying the command.
-        lease.store.expectAcceptedInputProjection(envelope.commandId);
-      }
-      if (ack.status === "accepted" && telemetrySeed) {
-        const acceptedSessionId =
-          ack.result?.type === "createSelectionSideSession"
-            ? ack.result.sessionId
-            : (targetSessionId ??
-              (ack.result?.type === "createSession" ? ack.result.sessionId : null));
-        if (acceptedSessionId) {
-          conversationTelemetry?.acceptPromptSeed({
-            ...telemetrySeed,
-            sessionId: acceptedSessionId,
-            sourceCommandId: envelope.commandId,
-            memoryEnabled: ack.memoryEnabled,
+        let ack: CommandAck;
+        try {
+          if (telemetrySeed?.localTtft && !workspaceIdentity?.trim()) {
+            envelope.ttft = getLocalTtftObserver()?.dispatch(
+              telemetrySeed.localTtft,
+              workspacePath,
+              envelope.commandId,
+              targetSessionId,
+            );
+          }
+          ack =
+            projectId !== undefined
+              ? await sendCommand(envelope, { projectId })
+              : await sendCommand(envelope);
+          if (telemetrySeed?.localTtft && ack.reasonCode === "guard.heldQueueConfirmationStale")
+            getLocalTtftObserver()?.confirmationRetry(telemetrySeed.localTtft);
+          else if (telemetrySeed?.localTtft)
+            getLocalTtftObserver()?.ack(telemetrySeed.localTtft, ack.status, ack.ttftExcluded);
+        } catch (error) {
+          if (telemetrySeed?.localTtft)
+            getLocalTtftObserver()?.exclude(telemetrySeed.localTtft, "failed");
+          if (commandLease) {
+            commandLease.store.settleCommand(envelope.commandId);
+          }
+          if (isProviderNotReadyError(error)) {
+            // provider_not_ready rejects deterministically before Host getClient, so the CLI cannot have been
+            // admitted yet. unknown queries keep only the pending state, so the rejected record must be cleared right here.
+            pendingCommandRegistry.rejectCommand(envelope.sessionId, envelope.commandId);
+          }
+          recordV4CommandAck({
+            type,
+            status: "transport-error",
+            reasonCode: String(error),
+            at: Date.now(),
           });
+          // Send-funnel settlement: only real user sends carry telemetrySeed; two-step createSession and
+          // background tasks have none, so they can never fake a send_result.
+          if (telemetrySeed) {
+            conversationTelemetry?.settleSendResult({
+              seed: telemetrySeed,
+              sessionId: targetSessionId,
+              commandId: envelope.commandId,
+              status: "fail",
+              reasonCode: isProviderNotReadyError(error) ? "provider_not_ready" : "transport_error",
+            });
+          }
+          throw error;
         }
-      }
-      if (ack.status === "accepted" && highspeedCard && targetSessionId) {
-        recordHighspeedTurn({
-          sessionId: targetSessionId,
-          sourceCommandId: envelope.commandId,
-          card: highspeedCard,
-          createdAt: Date.now(),
-        });
-      }
-      if (telemetrySeed) {
-        // The queue double-confirm ACK returns null (non-terminal); settling there would let first-wins swallow the real result.
-        const outcome = resolveSendAckSettlement(ack);
-        if (outcome) {
-          const settledSessionId =
+        pendingCommandRegistry.applyAck(envelope, ack);
+        const editBlocked =
+          ack.result?.type === "editUserQuery" && ack.result.disposition === "blocked";
+        if (ack.status === "accepted") {
+          acceptSelection?.();
+        }
+        if (
+          commandLease &&
+          !editBlocked &&
+          requiresAcceptedInputProjection(type) &&
+          (ack.status === "accepted" || ack.status === "duplicate")
+        ) {
+          // Root cause: editUserQuery publishes the branch cut first; if the replacement user row's topic projection
+          // stays silent the UI shows only the truncated result. After the ACK it must await the authoritative input projection like sendText;
+          // the watchdog only re-subscribes -- it never fabricates messages, restores old branches, or replays commands.
+          commandLease.store.expectAcceptedInputProjection(envelope.commandId);
+        }
+        // A file-conflict edit issues no new turn: no seed, or the funnel would report a send_btn with no completion.
+        if (ack.status === "accepted" && telemetrySeed && !editBlocked) {
+          const acceptedSessionId =
             ack.result?.type === "createSelectionSideSession"
               ? ack.result.sessionId
               : (targetSessionId ??
                 (ack.result?.type === "createSession" ? ack.result.sessionId : null));
-          if (outcome.kind === "awaitRender") {
-            // The ACK only proves the Host accepted the command; the user bubble is not painted yet.
-            // Settle end-to-end latency once the projection echoes a userInput row (or on the 30s timeout).
-            conversationTelemetry?.awaitSendRender({
-              seed: telemetrySeed,
-              sessionId: settledSessionId,
-              commandId: envelope.commandId,
-              ackStatus: outcome.ackStatus,
-            });
-          } else {
-            conversationTelemetry?.settleSendResult({
-              seed: telemetrySeed,
-              sessionId: settledSessionId,
-              commandId: envelope.commandId,
-              status: outcome.status,
-              ackStatus: outcome.ackStatus,
-              reasonCode: outcome.reasonCode,
+          if (acceptedSessionId) {
+            conversationTelemetry?.acceptPromptSeed({
+              ...telemetrySeed,
+              sessionId: acceptedSessionId,
+              sourceCommandId: envelope.commandId,
+              memoryEnabled: ack.memoryEnabled,
             });
           }
         }
+        if (ack.status === "accepted" && highspeedCard && targetSessionId) {
+          recordHighspeedTurn({
+            sessionId: targetSessionId,
+            sourceCommandId: envelope.commandId,
+            card: highspeedCard,
+            createdAt: Date.now(),
+          });
+        }
+        if (telemetrySeed) {
+          // The queued double-confirm ACK returns null (non-terminal); settling there would let first-wins swallow the real result.
+          const outcome = resolveSendAckSettlement(ack);
+          if (outcome) {
+            const settledSessionId =
+              ack.result?.type === "createSelectionSideSession"
+                ? ack.result.sessionId
+                : (targetSessionId ??
+                  (ack.result?.type === "createSession" ? ack.result.sessionId : null));
+            if (outcome.kind === "awaitRender") {
+              // The ACK only proves the Host accepted the command; the user bubble is not painted yet --
+              // end-to-end latency settles once the projection echoes a userInput row (or on the 30s timeout).
+              conversationTelemetry?.awaitSendRender({
+                seed: telemetrySeed,
+                sessionId: settledSessionId,
+                commandId: envelope.commandId,
+                ackStatus: outcome.ackStatus,
+              });
+            } else {
+              conversationTelemetry?.settleSendResult({
+                seed: telemetrySeed,
+                sessionId: settledSessionId,
+                commandId: envelope.commandId,
+                status: outcome.status,
+                ackStatus: outcome.ackStatus,
+                reasonCode: outcome.reasonCode,
+              });
+            }
+          }
+        }
+        // Production renderer logs are off; the ack summary goes to a bounded debug buffer for e2e/field probes.
+        recordV4CommandAck({
+          type,
+          status: ack.status,
+          ...(ack.reasonCode ? { reasonCode: ack.reasonCode } : {}),
+          revisionAtDecision: ack.revisionAtDecision,
+          at: Date.now(),
+        });
+        if (shouldResyncForStaleAuthority(ack)) {
+          // When epoch/entity authority changed, clearing only the optimistic overlay keeps sending commands at the old
+          // target; only the unified same-subscription recovery allows a fresh verdict based on same-generation rowId/entityId.
+          commandLease?.store?.recoverFromStaleAuthority();
+        }
+        // Without settle on rejected/stale/failed the optimistic overlay lingers forever.
+        if (
+          commandLease &&
+          (editBlocked || (ack.status !== "accepted" && ack.status !== "duplicate"))
+        ) {
+          commandLease.store.settleCommand(envelope.commandId);
+        }
+        if (commandLease && type === "editUserQuery") {
+          // While the ACK lands before the replacement, keep the inline editor open so its early collapse cannot cause an extra height jump.
+          await commandLease.store.waitForEditPresentation(envelope.commandId);
+        }
+        return ack;
+      } finally {
+        commandLease?.release();
       }
-      // Production renderer logs are off; the ack summary goes to a bounded debug buffer for e2e/field probes.
-      recordV4CommandAck({
-        type,
-        status: ack.status,
-        ...(ack.reasonCode ? { reasonCode: ack.reasonCode } : {}),
-        revisionAtDecision: ack.revisionAtDecision,
-        at: Date.now(),
-      });
-      if (shouldResyncForStaleAuthority(ack)) {
-        // When epoch/entity authority changed, clearing only the optimistic overlay keeps sending to the stale
-        // target; only unified same-sub recovery may re-adjudicate on same-generation rowId/entityId.
-        lease?.store?.recoverFromStaleAuthority();
-      }
-      // Without settling on rejected/stale/failed, the optimistic overlay lingers forever.
-      if (
-        lease?.store &&
-        type !== "createSession" &&
-        ack.status !== "accepted" &&
-        ack.status !== "duplicate"
-      ) {
-        lease.store.settleCommand(envelope.commandId);
-      }
-      return ack;
     },
     [
       captureAcceptedModelSelection,
+      newTaskComposerScope,
+      resolveRecentScope,
       conversationTelemetry,
-      lease,
+      layer,
       provider,
       sendCommand,
+      remoteAvailable,
       sessionId,
       workspaceIdentity,
       workspacePath,
@@ -2199,20 +2674,41 @@ export function SessionPane({
   );
 
   const handleApplyFileRewind = useCallback(
-    (target: ConversationRowTarget) => {
+    async (target: ConversationRowTarget) => {
       const current = snapshotRef.current;
       if (!sessionId || !current) {
         throw new Error("Cannot apply file rewind without an active session revision");
       }
-      return dispatchCommand(
+      const rewindTarget = resolveConversationRewindTarget(current.rows.window, target.rowId);
+      let commandId: string | null = null;
+      const ack = await dispatchCommand(
         "applyFileRewind",
         { target },
         sessionId,
         current.revision,
         current.logEpoch,
+        undefined,
+        undefined,
+        (envelope) => {
+          commandId = envelope.commandId;
+        },
       );
+      if (platform && commandId) {
+        void reportAppTelemetryEvent(
+          platform,
+          buildConversationRewindTelemetryEvent({
+            action: "file_only",
+            sessionId,
+            commandId,
+            target: rewindTarget,
+            ack,
+          }),
+          "SessionPane",
+        );
+      }
+      return ack;
     },
-    [dispatchCommand, sessionId],
+    [dispatchCommand, platform, sessionId],
   );
 
   const handleOpenSubagentSession = useCallback(
@@ -2322,17 +2818,18 @@ export function SessionPane({
   //   subscribing to the projection `revision` would turn one paged read into a stream chasing node events.
   const workflowRunJournalSummaries = useWorkflowRunJournalSummaries({
     sessionId,
-    // Root cause (observed 2026-08-24): nested read-only transcripts (dwf actor/subagent) are SessionPanes too,
-    // and blind queries ask a parent-session-keyed journal with a child id; the CLI cold-session prestep
-    // then materializes a second ghost runtime for the running detached actor, double-writing event logs,
-    // and the live view freezes at worked-xx-seconds. Read-only panes consume neither the join fallback nor the task-list footer -- skip them entirely.
-    enabled: !readOnly,
-    live: state.status === "live",
+    // Root cause (observed 2026-08-24): nested read-only transcripts (dwf actor/subagent) are SessionPanes
+    // too; blind queries ask a parent-session-keyed journal with a child id, and the CLI cold-session
+    // prestep then materializes a second ghost runtime for the running detached actor, double-writing event
+    // logs while the live view freezes at worked-xx-seconds. Read-only panes consume neither the join
+    // fallback nor the task-list footer -- skip them entirely.
+    enabled: !readOnly && runtimeReady,
+    live: state.status === "live" && runtimeReady,
     limit: WORKFLOW_RUN_DIRECTORY_LIMIT,
     refreshKey: workflowRunDirectoryRefreshKey(snapshot?.workflowRuns?.runs),
   });
   const endedWorkflowRunCount = useMemo(
-    () => countEndedWorkflowRuns(workflowRunJournalSummaries),
+    () => countEndedWorkflowRuns(workflowRunJournalSummaries ?? null),
     [workflowRunJournalSummaries],
   );
   const workflowRunByToolCallId = useMemo(
@@ -2347,27 +2844,29 @@ export function SessionPane({
   );
   // Origin toolCallId -> static graph: the graph belongs to the run, and run cards from all three origins
   // fetch it from this one table. Built in a single pass over the row window, rebuilt with it.
+  const selectWorkflowRows = useShallow(selectWorkflowJoinRowsInPartition);
+  const workflowRows = selectWorkflowRows(rowsPartition);
   const workflowGraphByToolCallId = useMemo(
-    () => buildWorkflowGraphByToolCallId(snapshot?.rows.window),
-    [snapshot?.rows.window],
+    () => buildWorkflowGraphByToolCallId(workflowRows),
+    [workflowRows],
   );
   // runId -> latest valid completed-script graph (docs/dynamic-workflow/presentation.md, Holes on the timeline): after completion,
   // the run card and side panel read it here. Built in a single pass over the row window, rebuilt with it.
   const workflowFillGraphByRunId = useMemo(
-    () => buildWorkflowFillGraphByRunId(snapshot?.rows.window),
-    [snapshot?.rows.window],
+    () => buildWorkflowFillGraphByRunId(workflowRows),
+    [workflowRows],
   );
   // Workflow tool row -> draft slot: both the draft number and
   // whether-a-newer-draft-follows are readable only from row order; built in a single pass over the row window, rebuilt with it.
   const workflowDraftByToolCallId = useMemo(
-    () => buildWorkflowDraftByToolCallId(snapshot?.rows.window),
-    [snapshot?.rows.window],
+    () => buildWorkflowDraftByToolCallId(workflowRows),
+    [workflowRows],
   );
   // runId -> SaveWorkflow candidates that claimed it in the transcript (docs/dynamic-workflow/transcript-and-notifications.md,
   // Which workflow a run is saved as, rule 1). Built in a single pass over the row window, rebuilt with it.
   const workflowSaveCandidatesByRunId = useMemo(
-    () => buildWorkflowSaveCandidatesByRunId(snapshot?.rows.window),
-    [snapshot?.rows.window],
+    () => buildWorkflowSaveCandidatesByRunId(workflowRows),
+    [workflowRows],
   );
   // Join table for Waiting->Answered upgrades in the Workflow notification manifest (runId -> parked qid set).
   const workflowRunPendingQuestionsByRunId = useMemo(
@@ -2397,8 +2896,9 @@ export function SessionPane({
   );
   const handleAddSelectionToCurrentTask = useCallback(
     (reference: ConversationSelectionReference) => {
-      if (!sessionId) return;
-      dispatchConversationSelectionAdd({
+      if (!sessionId) return undefined;
+      // Returns the append result: over the annotation budget the popup keeps the input and warns instead of silently dropping the user's note.
+      return dispatchConversationSelectionAdd({
         targetSessionId: sessionId,
         workspaceKey,
         reference,
@@ -2598,10 +3098,28 @@ export function SessionPane({
     [cliSlashCommandNames],
   );
 
-  // The `/side` app-level slash command. The CLI catalog stays authoritative; the renderer only injects the gated
-  // select-to-open-side-chat local command. Draft state (no parent session to attach a child), the side chat itself,
-  // read-only mode, and mobile viewports do not offer it.
+  // Picking a plan flips the standard Composer toggle immediately instead of parsing the text at send
+  // time; the local action entry is shared with /side.
   const appSlashCommands = useMemo<AppSlashCommand[] | undefined>(() => {
+    if (readOnly) return undefined;
+    const reloadActions: AppSlashCommand[] = sessionId
+      ? [
+          {
+            value: "reload",
+            recovery: true,
+            description: intl.formatMessage({ id: "chat.slash.app.reload.description" }),
+            keywords: ["reload", "restart", "重启"],
+            run: taskRestart.restart,
+          },
+        ]
+      : [];
+    const planAction: AppSlashCommand = {
+      value: "plan",
+      label: intl.formatMessage({ id: "chat.slash.app.plan.label" }),
+      description: intl.formatMessage({ id: "chat.slash.app.plan.description" }),
+      keywords: ["plan", "计划", "计划模式"],
+      run: () => handleDraftSwitchMode("plan"),
+    };
     if (
       !sessionId ||
       !onOpenSelectionSideChat ||
@@ -2612,7 +3130,7 @@ export function SessionPane({
         isMobileViewport: isMobileTextInputViewport,
       })
     ) {
-      return undefined;
+      return [...reloadActions, planAction];
     }
     const openNewSelectionSideChat = () => {
       void handleOpenSelectionSideConversation(undefined, true);
@@ -2622,11 +3140,17 @@ export function SessionPane({
     const sharedKeywords = ["side", "btw", "side chat", "auxiliary", "辅助对话", "辅助", "侧边"];
     const description = intl.formatMessage({ id: "chat.slash.app.side.description" });
     return [
-      { value: "side", description, keywords: sharedKeywords, run: openNewSelectionSideChat },
-      { value: "btw", description, keywords: sharedKeywords, run: openNewSelectionSideChat },
-    ].filter((command) => !cliSlashCommandNames.has(command.value));
+      ...reloadActions,
+      planAction,
+      ...[
+        { value: "side", description, keywords: sharedKeywords, run: openNewSelectionSideChat },
+        { value: "btw", description, keywords: sharedKeywords, run: openNewSelectionSideChat },
+      ].filter((command) => !cliSlashCommandNames.has(command.value)),
+    ];
   }, [
+    taskRestart.restart,
     cliSlashCommandNames,
+    handleDraftSwitchMode,
     handleOpenSelectionSideConversation,
     intl,
     isMobileTextInputViewport,
@@ -2642,10 +3166,19 @@ export function SessionPane({
   const chatLoadingBlockedByActiveWork = hasChatLoadingBlockingActiveWork(
     snapshot?.control.activeWorks ?? [],
   );
-  // Subagent detail conversation content stays read-only; file undo restores the workspace and is gated as its own capability.
-  const workspaceFileRewindEnabled = !readOnly || allowWorkspaceFileRewind;
+  // Subagent detail conversation content stays read-only; file undo restores the workspace and is
+  // gated as its own capability. The session lock (running/compact/pending interaction) lives only in
+  // availability.rewindFiles; a row's canRewindFiles only says whether that turn is rewindable at all
+  // (02-projection, session locks and per-row eligibility). Older CLIs omit the key with the lock still
+  // row-carried, so a missing key counts as allowed.
+  const fileRewindLocked = snapshot?.availability.rewindFiles?.allowed === false;
+  const fileRewindAllowedByPane = !readOnly || allowWorkspaceFileRewind;
+  const workspaceFileRewindEnabled = fileRewindAllowedByPane && !fileRewindLocked;
+  // The locked hint only targets the "unlock and immediately rewind" case; read-only panes and
+  // not-ready runtimes stay silent (docs/ui/task-file-change-summary.md).
+  const fileRewindLockedHint = runtimeReady && fileRewindAllowedByPane && fileRewindLocked;
   // cancelBackgroundWork: the Cancel entry on start/background task cards. Defined before the rowContext memo
-  // so the memo can bind it (onOpenWorkflowRun is likewise pre-memo); not dispatched in read-only mode (same as the 4213 site).
+  // so the memo can bind it (onOpenWorkflowRun is likewise pre-memo); not dispatched in read-only mode.
   const handleCancelBackgroundWork = useCallback(
     (workId: string) => {
       if (!sessionId) return;
@@ -2660,8 +3193,69 @@ export function SessionPane({
     [dispatchCommand, sessionId],
   );
 
-  // Dynamic-workflow rollout snapshot: a read-only store, fetched once in Root. While
-  // unavailable, enabled is false and it is treated as a miss.
+  const pendingSubagentStopsRef = useRef(
+    new Map<
+      string,
+      { sessionId: string; childSessionId: string; executionId: string; revision: number }
+    >(),
+  );
+  const [pendingSubagentStops, setPendingSubagentStops] = useState<
+    ReadonlyMap<
+      string,
+      { sessionId: string; childSessionId: string; executionId: string; revision: number }
+    >
+  >(pendingSubagentStopsRef.current);
+  const handleStopSubagent = useCallback(
+    (control: { taskId: string; executionId: string }) => {
+      const current = snapshotRef.current;
+      const row = current?.subagents?.running.find(
+        (candidate) =>
+          candidate.stopControl?.taskId === control.taskId &&
+          candidate.stopControl.executionId === control.executionId,
+      );
+      if (!sessionId || readOnly || current?.sessionId !== sessionId || !row) return;
+      const key = JSON.stringify([
+        sessionId,
+        row.childSessionId,
+        control.taskId,
+        control.executionId,
+      ]);
+      if (pendingSubagentStopsRef.current.has(key)) return;
+      // An accepted ACK is not a finished execution; the entry stays locked until the authoritative projection drops it, preventing double-stops from rapid clicks.
+      const next = new Map(pendingSubagentStopsRef.current);
+      next.set(key, {
+        sessionId,
+        childSessionId: row.childSessionId,
+        executionId: control.executionId,
+        revision: current.subagents?.revision ?? 0,
+      });
+      pendingSubagentStopsRef.current = next;
+      setPendingSubagentStops(next);
+      const reportFailure = (reason: unknown) => {
+        if (pendingSubagentStopsRef.current.has(key)) {
+          const next = new Map(pendingSubagentStopsRef.current);
+          next.delete(key);
+          pendingSubagentStopsRef.current = next;
+          setPendingSubagentStops(next);
+        }
+        logger.warn("[v4-pane] stopSubagent failed", { ...control, sessionId, reason });
+        if (sessionIdRef.current === sessionId) {
+          toast(intl.formatMessage({ id: "chat.summaryPanel.stopSubagentFailed" }));
+        }
+      };
+      void dispatchCommand("stopSubagent", control, sessionId)
+        .then((ack) => {
+          if (ack.status !== "accepted") {
+            reportFailure(`${ack.status} ${ack.reasonCode ?? ""}`);
+          }
+        })
+        .catch(reportFailure);
+    },
+    [dispatchCommand, intl, readOnly, sessionId],
+  );
+
+  // Dynamic-workflow rollout snapshot: a read-only store,
+  // fetched once in Root. While unavailable enabled is false and it counts as a miss.
   const { enabled: dynamicWorkflowEnabled } = useDynamicWorkflowAvailability();
 
   // resumeWorkflowRun: the Resume action on tool-card footers. Same v4 command as the
@@ -2717,7 +3311,7 @@ export function SessionPane({
       workspaceHomePath,
       workspaceIdentity,
       workspaceRemoteSessionId: remoteSessionId ?? undefined,
-      modelSelectionView,
+      modelSelectionView: modelSelectionDisplayView,
       logEpoch: snapshot?.logEpoch,
       theme,
       codePreviewSettings,
@@ -2728,46 +3322,51 @@ export function SessionPane({
       chatLoadingBlockedByInteraction,
       messageStreamShowReasoning,
       messageStreamShowTodos,
-      toolGroupingExploreEnabled,
-      toolGroupingTerminalEnabled,
-      toolGroupingChangesEnabled,
       onNavigateToRow: handleNavigateToRow,
       onOpenBrowserUrl,
       onOpenAutomationsMain,
       onOpenCodeViewer,
-      onAutoOpenAssistantPptx: handleAutoOpenAssistantPptx,
+      onAutoOpenAssistantPptx: runtimeReady ? handleAutoOpenAssistantPptx : undefined,
       assistantPreviewPptxAutoOpenTarget,
       onOpenFileLink,
-      onOpenSubagentSession: onOpenSubagentSession ? handleOpenSubagentSession : undefined,
-      onOpenPlanDetail: onOpenPlanDetail ? handleOpenPlanDetail : undefined,
-      onOpenWorkflowRun: onOpenWorkflowRun ? handleOpenWorkflowRun : undefined,
-      onOpenWorkflowActor: onOpenWorkflowActorSession ? handleOpenWorkflowActorSession : undefined,
-      onOpenWorkflowWorkspace: onOpenWorkflowWorkspace ? handleOpenWorkflowWorkspace : undefined,
-      onOpenWorkflowArtifact: onOpenWorkflowArtifact ? handleOpenWorkflowArtifact : undefined,
-      onCancelBackgroundWork: readOnly ? undefined : handleCancelBackgroundWork,
-      // The single supplier that brings Resume into session context; the rollout and read-only gates both live in resolveWorkflowResumeHandler,
-      // so breaking here hides the tool-card footer and summary-card buttons at once.
+      onOpenSubagentSession:
+        runtimeReady && onOpenSubagentSession ? handleOpenSubagentSession : undefined,
+      onOpenPlanDetail: runtimeReady && onOpenPlanDetail ? handleOpenPlanDetail : undefined,
+      onOpenWorkflowRun: runtimeReady && onOpenWorkflowRun ? handleOpenWorkflowRun : undefined,
+      onOpenWorkflowActor:
+        runtimeReady && onOpenWorkflowActorSession ? handleOpenWorkflowActorSession : undefined,
+      onOpenWorkflowWorkspace:
+        runtimeReady && onOpenWorkflowWorkspace ? handleOpenWorkflowWorkspace : undefined,
+      onOpenWorkflowArtifact:
+        runtimeReady && onOpenWorkflowArtifact ? handleOpenWorkflowArtifact : undefined,
+      onCancelBackgroundWork: readOnly || !runtimeReady ? undefined : handleCancelBackgroundWork,
+      // The single supplier that brings Resume into session context; the rollout and read-only gates
+      // both live in resolveWorkflowResumeHandler, so breaking here hides the tool-card footer and
+      // summary-card buttons at once.
       onResumeWorkflowRun: resolveWorkflowResumeHandler({
-        readOnly,
+        readOnly: readOnly || !runtimeReady,
         dynamicWorkflowEnabled,
         handler: handleResumeWorkflowRun,
       }),
-      onAmendWorkflowRunSettings: sessionId
-        ? resolveWorkflowResumeHandler({
-            readOnly,
-            dynamicWorkflowEnabled,
-            handler: handleAmendWorkflowRunSettings,
-          })
-        : undefined,
-      // Save shares Resume's gate and single supplier: writing the file and starting the engine both go wherever Resume goes
-      // (docs/dynamic-workflow/launch.md, Gray release). The chip bypasses the gate; it is a plain fact.
-      onSendWorkflowSaveRequest: sessionId
-        ? resolveWorkflowResumeHandler({
-            readOnly,
-            dynamicWorkflowEnabled,
-            handler: handleSendWorkflowSaveRequest,
-          })
-        : undefined,
+      onAmendWorkflowRunSettings:
+        runtimeReady && sessionId
+          ? resolveWorkflowResumeHandler({
+              readOnly,
+              dynamicWorkflowEnabled,
+              handler: handleAmendWorkflowRunSettings,
+            })
+          : undefined,
+      // Save shares Resume's gate and single supplier: writing the file and starting the engine both
+      // go wherever Resume goes (docs/dynamic-workflow/launch.md, "Gray release"). The chip bypasses
+      // the gate; it is a plain fact.
+      onSendWorkflowSaveRequest:
+        runtimeReady && sessionId
+          ? resolveWorkflowResumeHandler({
+              readOnly,
+              dynamicWorkflowEnabled,
+              handler: handleSendWorkflowSaveRequest,
+            })
+          : undefined,
       workflowSaveCandidatesByRunId,
       ...(workflowSessionModel === undefined ? {} : { workflowSessionModel }),
       workflowRunByToolCallId,
@@ -2776,18 +3375,21 @@ export function SessionPane({
       workflowGraphByToolCallId,
       workflowFillGraphByRunId,
       workflowDraftByToolCallId,
-      fetchFileChanges: handleFetchFileChanges,
-      previewFileRewind: workspaceFileRewindEnabled ? handlePreviewFileRewind : undefined,
-      applyFileRewind: workspaceFileRewindEnabled ? handleApplyFileRewind : undefined,
-      readAttachment: attachmentRead,
-      readAttachmentRange: attachmentReadRange,
+      fetchFileChanges: runtimeReady ? handleFetchFileChanges : undefined,
+      previewFileRewind:
+        runtimeReady && workspaceFileRewindEnabled ? handlePreviewFileRewind : undefined,
+      applyFileRewind:
+        runtimeReady && workspaceFileRewindEnabled ? handleApplyFileRewind : undefined,
+      fileRewindLocked: fileRewindLockedHint,
+      readAttachment: runtimeReady ? attachmentRead : undefined,
+      readAttachmentRange: runtimeReady ? attachmentReadRange : undefined,
     }),
     [
       workspacePath,
       workspaceHomePath,
       workspaceIdentity,
       remoteSessionId,
-      modelSelectionView,
+      modelSelectionDisplayView,
       snapshot?.logEpoch,
       theme,
       codePreviewSettings,
@@ -2798,9 +3400,6 @@ export function SessionPane({
       chatLoadingBlockedByInteraction,
       messageStreamShowReasoning,
       messageStreamShowTodos,
-      toolGroupingExploreEnabled,
-      toolGroupingTerminalEnabled,
-      toolGroupingChangesEnabled,
       handleNavigateToRow,
       onOpenBrowserUrl,
       onOpenAutomationsMain,
@@ -2821,6 +3420,7 @@ export function SessionPane({
       onOpenWorkflowArtifact,
       handleOpenWorkflowArtifact,
       readOnly,
+      runtimeReady,
       handleCancelBackgroundWork,
       dynamicWorkflowEnabled,
       handleResumeWorkflowRun,
@@ -2835,6 +3435,7 @@ export function SessionPane({
       workflowFillGraphByRunId,
       workflowDraftByToolCallId,
       workspaceFileRewindEnabled,
+      fileRewindLockedHint,
       handleFetchFileChanges,
       handlePreviewFileRewind,
       handleApplyFileRewind,
@@ -2846,8 +3447,11 @@ export function SessionPane({
   // -- Draft-state v4 draft session prewarm (m5) --
   // While the pane has no session, create a phase=draft session in the background as the prewarm carrier: config written via CAS, reused at first send.
   // External binding semantics are unchanged (shell activeTaskId stays null); the prewarm session is only the pane-internal effective subscription target.
-  const { binding: prewarmBinding } = useDraftSessionPrewarm({
-    enabled: sessionId === null && draftAgentStartupAllowed,
+  const { binding: prewarmBinding, waitForSession: waitForDraftSession } = useDraftSessionPrewarm({
+    // Worktree drafts do not prewarm: the session is created by the Host once the worktree exists and
+    // the cwd is fixed in one shot (spec 3.2).
+    enabled:
+      sessionId === null && draftAgentStartupAllowed && !recoveringDraft && !draftWorktreeEnabled,
     workspaceKey,
     paneId,
     invalidationVersion: draftRuntimeInvalidationVersion,
@@ -2874,7 +3478,168 @@ export function SessionPane({
   const ensureDraftPrewarmConfigBeforeSendRef = useRef<(targetSessionId: string) => Promise<void>>(
     async () => undefined,
   );
-  const effectiveSessionId = sessionId ?? prewarmSessionId;
+  const effectiveSessionId = sessionId ?? recoveringDraft?.sessionId ?? prewarmSessionId;
+  const pluginUiRuntimeReady = Boolean(
+    effectiveSessionId &&
+    lease?.sessionId === effectiveSessionId &&
+    snapshot?.sessionId === effectiveSessionId &&
+    (!snapshot.runtimeInitialization || snapshot.runtimeInitialization.status === "ready"),
+  );
+  useEffect(() => {
+    if (sessionId === null && effectiveSessionId && pluginUiRuntimeReady && snapshot) {
+      observeDraftPermissionGrant(effectiveSessionId, snapshot.config);
+    }
+  }, [
+    sessionId,
+    effectiveSessionId,
+    pluginUiRuntimeReady,
+    snapshot?.config,
+    observeDraftPermissionGrant,
+  ]);
+  useLayoutEffect(() => {
+    if (!effectiveSessionId || !pluginUiRuntimeReady || readOnly) return;
+    return registerPluginUiPaneSession(
+      paneId,
+      sessionId,
+      {
+        workspacePath,
+        workspaceIdentity,
+        remoteSessionId: remoteSessionId ?? undefined,
+        sessionId: effectiveSessionId,
+      },
+      sessionId === null ? prewarmBinding?.retain : undefined,
+    );
+  }, [
+    paneId,
+    sessionId,
+    effectiveSessionId,
+    pluginUiRuntimeReady,
+    workspacePath,
+    workspaceIdentity,
+    remoteSessionId,
+    readOnly,
+    prewarmBinding,
+  ]);
+  // Extension screen-session report (docs/plugins/extension-host.md 3.4, 9): only the local workspace's primary conversation pane reports,
+  // observer views and assistant panes do not. Drafts add the picked model: it lives only in the renderer, and the Window Host uses it to dry-run context.
+  useExtensionWorkbenchPane(
+    effectiveSessionId &&
+      !readOnly &&
+      !selectionSideChat &&
+      !rootSessionId &&
+      !remoteSessionId &&
+      !(workspaceIdentity && isRemoteWorkspaceIdentity(workspaceIdentity))
+      ? {
+          paneId,
+          sessionId: effectiveSessionId,
+          workspacePath,
+          ...(workspaceIdentity ? { workspaceIdentity } : {}),
+          isDraft: sessionId === null,
+          focused,
+          ...(sessionId === null && draftConfig.modelSelection
+            ? { draftModel: draftConfig.modelSelection }
+            : {}),
+        }
+      : null,
+  );
+  const openPluginUi = useOpenPluginUi();
+  const pluginUiOpenRequest = useZCodeSessionStore(
+    (store) => store.getWorkspaceState(workspacePath, workspaceIdentity).pluginUiOpenRequest,
+  );
+  useEffect(() => {
+    if (
+      !pluginUiOpenRequest ||
+      paneId !== V4_PRIMARY_PANE_ID ||
+      !focused ||
+      sessionId !== null ||
+      readOnly
+    )
+      return;
+    const store = useZCodeSessionStore.getState();
+    // The request belongs to the original draft generation; StrictMode replays and config changes must not let an old request open the new session.
+    if (
+      store.getWorkspaceState(workspacePath, workspaceIdentity).pluginUiOpenRequest !==
+      pluginUiOpenRequest
+    )
+      return;
+    if (pluginUiOpenRequest.invalidationVersion !== draftRuntimeInvalidationVersion) {
+      store.clearPluginUiOpenRequest(
+        workspacePath,
+        pluginUiOpenRequest.requestId,
+        workspaceIdentity,
+      );
+      return;
+    }
+    if (!pluginUiRuntimeReady || !effectiveSessionId || !openPluginUi) return;
+    store.clearPluginUiOpenRequest(workspacePath, pluginUiOpenRequest.requestId, workspaceIdentity);
+    const {
+      requestId: _requestId,
+      invalidationVersion: _version,
+      ...request
+    } = pluginUiOpenRequest;
+    openPluginUi({ ...request, parentSessionId: effectiveSessionId });
+  }, [
+    pluginUiOpenRequest,
+    paneId,
+    focused,
+    sessionId,
+    readOnly,
+    workspacePath,
+    workspaceIdentity,
+    draftRuntimeInvalidationVersion,
+    pluginUiRuntimeReady,
+    effectiveSessionId,
+    openPluginUi,
+  ]);
+
+  useEffect(() => {
+    if (!recoveringDraft?.commandId || !remoteAvailable) return;
+    let current = true;
+    const commandId = recoveringDraft.commandId;
+    const off = pendingCommandRegistry.subscribeResolution(commandId, (resolution) => {
+      if (!current) return;
+      if (
+        resolution === "accepted" ||
+        resolution === "duplicate" ||
+        resolution === "authoritative"
+      ) {
+        const entry = pendingCommandRegistry.findCommand(commandId);
+        const recoveredSessionId = entry?.sessionId ?? recoveringDraft.sessionId;
+        if (recoveredSessionId)
+          void handleDraftSessionCreated(
+            recoveredSessionId,
+            entry?.clientContext?.sessionCreateSource,
+            commandId,
+            entry?.clientContext?.taskGroupId,
+          );
+      } else if (resolution === "failed" || resolution === "discarded") {
+        setResolvedDraftCommand(commandId);
+      }
+    });
+    void pendingCommandRegistry
+      .reconcileSession(
+        pendingCommandRegistry.findCommand(commandId)?.sessionId ??
+          recoveringDraft.sessionId ??
+          null,
+        (params) => layer.queryCommands(params),
+        workspaceIdentity?.trim() || workspacePath,
+      )
+      .catch((error) => {
+        logger.warn("[v4-composer] first-send recovery query failed; draft identity kept", error);
+      });
+    return () => {
+      current = false;
+      off();
+    };
+  }, [
+    recoveringDraft,
+    remoteAvailable,
+    layer,
+    handleDraftSessionCreated,
+    newTaskComposerScope,
+    workspacePath,
+    workspaceIdentity,
+  ]);
   const showModelChangeNotice = useCallback(
     (sourceModel: ModelSelectionSource | null, targetModel: ModelSelectionSource) => {
       // Cause: a draft has no real session yet and the model choice is already visible in the composer;
@@ -2950,7 +3715,7 @@ export function SessionPane({
 
   useEffect(() => {
     if (!effectiveSessionId) {
-      setLease(null);
+      setLease({ sessionId, layer, lease: null });
       return;
     }
     const nextLease = layer.acquire(effectiveSessionId);
@@ -2959,7 +3724,7 @@ export function SessionPane({
     const offOnlineModelTransition = nextLease.store.onOnlineModelTransition((transition) => {
       onlineModelTransitionHandlerRef.current(effectiveSessionId, nextLease.store, transition);
     });
-    setLease(nextLease);
+    setLease({ sessionId, layer, lease: nextLease });
     return () => {
       offOnlineModelTransition();
       nextLease.release();
@@ -2971,10 +3736,11 @@ export function SessionPane({
     void lease.store.refreshPlans();
   }, [lease, sessionId, snapshot?.sessionId, state.planDirectoryRevision]);
 
-  // Prewarm subscription failure (e.g. the in-memory session died with a CLI restart): drop the fallback-to-prewarm path, no error UI.
+  // Prewarm subscription failure (e.g. the in-memory session died with a CLI restart): drop the stale
+  // binding; the next send retries via the owner.
   useEffect(() => {
     if (sessionId === null && prewarmBinding && state.status === "error") {
-      logger.warn("[v4-draft-prewarm] prewarm session subscription failed; dropping fallback", {
+      logger.warn("[v4-draft-prewarm] prewarm session subscription failed; dropping stale binding", {
         prewarmSessionId: prewarmBinding.sessionId,
         lastError: state.lastError ?? null,
       });
@@ -3024,6 +3790,9 @@ export function SessionPane({
       switch (command.kind) {
         case "compact":
           type = "compact";
+          // The older command dropped the Composer choice, so the summary kept the stale session model; this submission is pinned and later re-picks never write back.
+          if (!submission) return false;
+          payload = { modelSelection: submission.modelSelection };
           break;
         case "sendGoalCommand":
           type = "sendGoalCommand";
@@ -3098,8 +3867,10 @@ export function SessionPane({
 
   const readGroupedDraftId = useCallback(
     () =>
-      useZCodeSessionStore.getState().getWorkspaceState(workspacePath, workspaceIdentity)
-        .groupedDraftTask?.draftId ?? null,
+      String(
+        useZCodeSessionStore.getState().getWorkspaceState(workspacePath, workspaceIdentity)
+          .draftFocusVersion,
+      ),
     [workspacePath, workspaceIdentity],
   );
   /**
@@ -3247,10 +4018,15 @@ export function SessionPane({
       options: ConversationComposerSendOptions | undefined,
       createSourceAtSend: SessionCreateSource,
       highspeedOriginAtSend: HighspeedPaneOrigin,
+      taskGroupIdAtSend?: string | null,
     ) => {
       let onAcceptedSelection: (() => void) | undefined;
       const prepareHighspeedTurn = prepareHighspeedTurnFrom(highspeedOriginAtSend);
       const dispatchSubmissionCommand = async (...args: Parameters<typeof dispatchCommand>) => {
+        args[9] = createSourceAtSend;
+        args[11] = taskGroupIdAtSend;
+        args[12] = options?.submittedDraftText ?? text;
+        if (args[0] === "sendText") args[1] = { ...args[1], genUiContext: [] };
         if (
           args[0] === "sendText" &&
           args[2] &&
@@ -3258,14 +4034,15 @@ export function SessionPane({
           typeof args[1]?.text === "string"
         ) {
           try {
-            const context = buildGenUiModelContext(
+            const context = selectGenUiModelContext(
               await baseWorkspaceServices.genUiService.listState({
                 workspacePath,
                 workspaceIdentity,
                 sessionId: args[2],
               }),
             );
-            if (context) args[1] = { ...args[1], text: `${args[1].text}\n\n${context}` };
+            // Pane state used to leak into text, so queue outlets leaked trailing blocks; body and snapshot now travel in one command but as separate fields.
+            args[1] = { ...args[1], genUiContext: context };
           } catch {
             // State is auxiliary context; a read failure must not block the existing CommandInbox input path.
             logger.warn("[gen-ui] Widget context unavailable");
@@ -3284,44 +4061,17 @@ export function SessionPane({
       const readyAttachments = options?.attachments ?? [];
       const sharedContextRefs = options?.sharedContextRefs;
       const contextAttachmentCount = options?.contextAttachmentCount ?? 0;
-      let slashCommand = parseV4VisibleSlashCommand(text, readyAttachments, {
+      const slashCommand = parseV4VisibleSlashCommand(text, readyAttachments, {
         contextAttachmentCount,
       });
 
-      // The first `/plan` cut consumes plain text only. Reject attachments/context before provider readiness and any command admission,
-      // or a raw `/plan ...` degrades into a plain prompt, bypassing the product boundary and wiping the draft.
-      if (slashCommand?.kind === "unsupportedPlanShortcut") {
-        toast(intl.formatMessage({ id: "chat.plan.attachmentsBlocked" }));
+      if (!draftProjectReady || !(await ensureDraftModelReadyForSend())) {
         return "blocked" as const;
       }
 
-      // A bare /plan behaves like the mode menu: edits the current Composer only, never rewrites Agent execution state early.
-      if (slashCommand?.kind === "planShortcut") {
-        handleDraftSwitchMode("plan");
-        if (submission) submission = { ...submission, planEnabled: true };
-        if (!slashCommand.task) return "sent" as const;
-      }
-
-      if (!(await ensureDraftModelReadyForSend())) {
-        return "blocked" as const;
-      }
-
-      let effectiveText = text;
-      if (slashCommand?.kind === "planShortcut") {
-        // The command pins this Submission mode explicitly; ordering against another CAS must not be relied on.
-        effectiveText = slashCommand.task;
-        // The command only sets the shortcut; the follow-up must be a plain sendText, never the goal/compact command branch.
-        slashCommand = null;
-      }
-      // During create/send ACKs the user can switch tasks or author another draft.
-      // placement must bind the identity stable at send start, never re-reading the current workspace draft in a completion callback.
-      const groupedDraftTaskAtSend =
-        sessionId === null
-          ? useZCodeSessionStore.getState().getWorkspaceState(workspacePath, workspaceIdentity)
-              .groupedDraftTask
-          : null;
       const selectionSideSlashCommand =
-        sessionId && (appSlashCommands?.length ?? 0) > 0
+        sessionId &&
+        appSlashCommands?.some((command) => command.value === "side" || command.value === "btw")
           ? parseSelectionSideSlashCommand(text, readyAttachments, {
               contextAttachmentCount,
               enabledCommandNames: availableSelectionSideSlashCommandNames,
@@ -3361,6 +4111,7 @@ export function SessionPane({
         // and control commands like resumeGoal must not be intercepted by the send-confirmation dialog.
         return "confirmationRequired" as const;
       }
+      // Slash commands win: a live session consumes directly; a draft first-send /goal reuses the very prewarm session.
       if (slashCommand === null || slashCommand.kind === "sendGoalCommand") {
         const original = submission.modelSelection;
         const chosen = await recommendStartPlan(original);
@@ -3369,6 +4120,51 @@ export function SessionPane({
           onAcceptedSelection = captureAcceptedModelSelection(chosen, original);
           submission = { ...submission, modelSelection: chosen };
         }
+      }
+      // A worktree draft's first send is orchestrated by the Host: create the worktree, then create the session under the project workspace and send the first message
+      // (docs/git/worktree.md 8.1). This side only hands over the command; progress and result come from the Host's creation record.
+      const draftWorktree =
+        sessionId === null
+          ? useZCodeSessionStore.getState().getWorkspaceState(workspacePath, workspaceIdentity)
+              .draftWorktree
+          : null;
+      if (draftWorktree) {
+        const service = baseWorkspaceServices.managedWorktreeService;
+        const projectId = useZCodeSessionStore
+          .getState()
+          .getWorkspaceState(workspacePath, workspaceIdentity).draftProjectId;
+        if (!service || !projectId) return "blocked" as const;
+        if (slashCommand !== null) {
+          toast(intl.formatMessage({ id: "git.managedWorktree.error.slash-unsupported" }));
+          return "blocked" as const;
+        }
+        const envelope = createCommandEnvelope({
+          type: "createSession",
+          sessionId: null,
+          payload: {
+            workspaceId: workspaceKey,
+            firstInput: {
+              text,
+              ...(readyAttachments.length > 0 ? { attachments: readyAttachments } : {}),
+              modelSelection: submission.modelSelection,
+              mode: submission.mode,
+              planEnabled: submission.planEnabled,
+            },
+          } as never,
+        });
+        const started = await service.startNewTask({
+          workspacePath,
+          projectId,
+          ref: draftWorktree.ref,
+          envelope,
+        });
+        if (!started.ok) {
+          toast(formatManagedWorktreeError(intl, started.error.code));
+          return "blocked" as const;
+        }
+        onAcceptedSelection?.();
+        viewWorktreeCreation(workspacePath, started.creationId, workspaceIdentity);
+        return "sent" as const;
       }
       const prewarmTargetBeforeSend =
         sessionId === null ? prewarmBindingRef.current?.sessionId : null;
@@ -3417,223 +4213,78 @@ export function SessionPane({
           );
           return;
         }
-        const prewarm = prewarmBindingRef.current;
-        if (prewarm?.beginPromotion()) {
-          try {
-            const consumed = await dispatchSlashCommand(
-              draftSlashCommand,
-              prewarm.sessionId,
-              0,
-              heldQueueDisposition,
-              expectedHeldQueueItemIds,
-              submission,
-              (messageId) => reportDraftCreated(prewarm.sessionId, createSourceAtSend, messageId),
-            );
-            if (consumed === "confirmationRequired") return consumed;
-            if (consumed) {
-              onAcceptedSelection?.();
-              prewarm.promote();
-              handleDraftSessionCreated(
-                prewarm.sessionId,
-                groupedDraftTaskAtSend,
-                createSourceAtSend,
-              );
-              return;
-            }
-          } catch (error) {
-            if (isProviderNotReadyError(error)) throw error;
-            // Same as a plain first send: a transport error after the slash command is written still leaves admission
-            // unknown -- do not discard and retry on another session/command.
-            logger.warn(
-              `[v4-draft-prewarm] prewarm slash result unknown; keeping original command, no auto-resend: ${String(error)}`,
-            );
-            throw error;
-          }
-        }
-        const draftConfigPayload = buildDraftCreateConfigPayload(
-          { ...draftConfigRef.current, modelSelection: submission.modelSelection },
-          appFollowupMode,
-        );
-        const createAck = await dispatchSubmissionCommand(
-          "createSession",
-          { workspaceId: workspaceKey, ...draftConfigPayload },
-          null,
-        );
-        if (createAck.status !== "accepted") {
-          throw new Error(createAck.reasonCode ?? "createSession rejected");
-        }
-        const createResult = createAck.result;
-        if (!createResult || createResult.type !== "createSession") {
-          throw new Error("createSession returned no sessionId");
-        }
-        const newSessionId = createResult.sessionId;
-        handleDraftSessionCreated(newSessionId, groupedDraftTaskAtSend, createSourceAtSend);
-        await dispatchSlashCommand(
+      }
+      // Root cause: a null binding during first send used to read as no-prewarm, bypassing the owner and creating a second session.
+      // Text, attachments/context, and the goal all await the same creation task; on creation failure or a generation change the draft is kept as-is.
+      const draftBinding = sessionId === null ? await waitForDraftSession() : null;
+      if (draftBinding) {
+        await ensureDraftPrewarmConfigBeforeSendRef.current(draftBinding.sessionId);
+        if (!draftBinding.beginPromotion()) throw new Error("draft session switched; compose and resend");
+      }
+      const targetSessionId = sessionId ?? draftBinding!.sessionId;
+      if (draftBinding && draftSlashCommand) {
+        const consumed = await dispatchSlashCommand(
           draftSlashCommand,
-          newSessionId,
+          targetSessionId,
           0,
           heldQueueDisposition,
           expectedHeldQueueItemIds,
           submission,
-          (messageId) => reportDraftCreated(newSessionId, createSourceAtSend, messageId),
+          (messageId) => reportDraftCreated(targetSessionId, createSourceAtSend, messageId),
         );
-        return;
+        if (consumed === "confirmationRequired") return consumed;
+        if (consumed) {
+          draftBinding.promote();
+          await handleDraftSessionCreated(
+            targetSessionId,
+            createSourceAtSend,
+            undefined,
+            taskGroupIdAtSend,
+          );
+          return;
+        }
       }
-      if (!sessionId) {
-        // Draft attachments already pre-uploaded in the composer bound to the prewarm
-        // session. Commit the ready refs only; never start an upload inside the send click.
-        const prewarm = prewarmBindingRef.current;
-        if (prewarm?.beginPromotion()) {
-          try {
-            const highspeed = await prepareHighspeedSendContext(
-              prewarm.sessionId,
-              prepareHighspeedTurn,
-              submission.modelSelection,
-            );
-            const ack = await dispatchSubmissionCommand(
-              "sendText",
-              {
-                text: effectiveText,
-                ...submission,
-                ...(options?.requestedDelivery
-                  ? { requestedDelivery: options.requestedDelivery }
-                  : {}),
-                conversationQuotes: options?.conversationQuotes,
-                ...(readyAttachments.length > 0 ? { attachments: readyAttachments } : {}),
-                ...(sharedContextRefs?.length ? { context_refs: sharedContextRefs } : {}),
-                ...(options?.source ? { source: options.source } : {}),
-                // Boost materials expand last: when this turn draws a card, the card decides the Selection and overrides the draft choice.
-                ...highspeed.override,
-              },
-              prewarm.sessionId,
-              undefined,
-              undefined,
-              options?.telemetrySeed,
-              highspeed.acceleratedCard,
-              undefined,
-              undefined,
-              // Recent records the pre-boost Composer choice, not the overwritten payload Selection.
-              submission,
-            );
-            if (ack.status === "accepted") {
-              prewarm.promote();
-              handleDraftSessionCreated(
-                prewarm.sessionId,
-                groupedDraftTaskAtSend,
-                createSourceAtSend,
-                ack.commandId,
-              );
-              return;
-            }
-            // A failed ACK can also land after the runtime started but the TurnStarted projection commit
-            // timed out; model tool side effects cannot roll back on a failed ACK -- never auto-rerun with a new command.
-            logger.warn(
-              `[v4-draft-prewarm] prewarm first send not accepted (${ack.reasonCode ?? ack.status}); no auto-resend`,
-            );
-            throw new Error(ack.reasonCode ?? "prewarm first send not accepted");
-          } catch (error) {
-            if (isProviderNotReadyError(error)) throw error;
-            if (readyAttachments.length > 0) throw error;
-            // Cause: a transport error does not prove the agent lacked admission; a failed ACK may also land
-            // after runtime start and tool side effects. The old logic discarded the prewarm session and auto-ran
-            // createSession(firstInput), running the same submission twice. Keep the pending lifecycle and command
-            // reconciliation clues; let the composer keep the draft on error. No automatic command resend.
-            logger.warn(
-              `[v4-draft-prewarm] prewarm first send unconfirmed; keeping original command, no auto-resend: ${String(error)}`,
-            );
-            throw error;
-          }
-        }
-        // Fallback: with no prewarm (creation failed/dropped), create the session inline. The draft's chosen config rides
-        // with createSession (the CLI merges the request over runtime defaults, so the first send uses the draft choice).
-        // When a prewarm projection exists, the fallback must base on the agent's current config; only when no projection ever arrived
-        // may the frozen init tuple be used. Otherwise a provider fallback writes the stale localStorage model back.
-        const draftConfigPayload = buildDraftCreateConfigPayload(
-          { ...draftConfigRef.current, modelSelection: submission.modelSelection },
-          appFollowupMode,
-        );
-        // The Highspeed card is bound to task_id server-side, so even a first send must create the empty session and draw only after the real
-        // sessionId exists. createSession(firstInput) bypasses the draw-before-send admission
-        // and would make attachment-free first turns never boostable -- the firstInput special case is gone.
-        // Desktop localPath attachments are zero-copy ready with no transaction dependency; in the tiny window before a
-        // prewarmed session returns, still create the empty session and commit the ready ref -- within the send click
-        // no upload happens, and non-ready attachments still cannot bypass the composer gate.
-        const createAck = await dispatchSubmissionCommand(
-          "createSession",
-          { workspaceId: workspaceKey, ...draftConfigPayload },
-          null,
-        );
-        if (createAck.status !== "accepted") {
-          throw new Error(createAck.reasonCode ?? "createSession rejected");
-        }
-        const createResult = createAck.result;
-        if (!createResult || createResult.type !== "createSession") {
-          throw new Error("createSession returned no sessionId");
-        }
-        const newSessionId = createResult.sessionId;
-        const highspeed = await prepareHighspeedSendContext(
-          newSessionId,
-          prepareHighspeedTurn,
-          submission.modelSelection,
-        );
-        const sendAck = await dispatchSubmissionCommand(
-          "sendText",
-          {
-            text: effectiveText,
-            ...submission,
-            ...(options?.requestedDelivery ? { requestedDelivery: options.requestedDelivery } : {}),
-            ...(readyAttachments.length > 0 ? { attachments: readyAttachments } : {}),
-            ...(sharedContextRefs?.length ? { context_refs: sharedContextRefs } : {}),
-            ...(options?.source ? { source: options.source } : {}),
-            ...highspeed.override,
-            conversationQuotes: options?.conversationQuotes,
-          },
-          newSessionId,
-          undefined,
-          undefined,
-          options?.telemetrySeed,
-          highspeed.acceleratedCard,
-          undefined,
-          undefined,
-          // Recent records the pre-boost Composer choice, not the overwritten payload Selection.
-          submission,
-        );
-        if (sendAck.status !== "accepted") {
-          throw new Error(sendAck.reasonCode ?? "sendText rejected");
-        }
-        handleDraftSessionCreated(
-          newSessionId,
-          groupedDraftTaskAtSend,
-          createSourceAtSend,
-          sendAck.commandId,
-        );
-        return;
-      }
-      // Attachment refs already settled in the composer pre-upload state machine.
+      // A failure or transport error after the admission write does not prove the CLI skipped
+      // execution; keep the original binding's pending lifecycle, let the Composer keep the input,
+      // and never auto-resend on another session/command.
+      // Attachment refs settled in the composer pre-upload state machine.
       const highspeed = await prepareHighspeedSendContext(
-        sessionId,
+        targetSessionId,
         prepareHighspeedTurn,
         submission.modelSelection,
       );
       const ack = await dispatchSubmissionCommand(
         "sendText",
         {
-          text: effectiveText,
+          text,
           ...submission,
           ...(options?.requestedDelivery ? { requestedDelivery: options.requestedDelivery } : {}),
           conversationQuotes: options?.conversationQuotes,
           ...(readyAttachments.length > 0 ? { attachments: readyAttachments } : {}),
+          ...(sessionId && options?.requestedDelivery
+            ? {
+                // Root cause: send-now used to project the QueueItem first and then waited for a second
+                // sendQueuedNow, leaking the queue's intermediate state and delaying the composer clear. The CLI's atomic
+                // stop + start does both; the accepted ACK is the composer-clear boundary.
+                requestedDelivery: options.requestedDelivery,
+              }
+            : {}),
           ...(heldQueueDisposition ? { heldQueueDisposition } : {}),
           ...(expectedHeldQueueItemIds ? { expectedHeldQueueItemIds } : {}),
           ...(sharedContextRefs?.length ? { context_refs: sharedContextRefs } : {}),
           ...(options?.source ? { source: options.source } : {}),
           ...highspeed.override,
         },
-        sessionId,
+        targetSessionId,
         undefined,
         undefined,
         options?.telemetrySeed,
         highspeed.acceleratedCard,
+        options?.onCommandCreated
+          ? (envelope) => {
+              if (envelope.type === "sendText") options.onCommandCreated?.(envelope.commandId);
+            }
+          : undefined,
         undefined,
         undefined,
         // Recent records the pre-boost Composer choice, not the overwritten payload Selection.
@@ -3643,10 +4294,35 @@ export function SessionPane({
         return "confirmationRequired" as const;
       }
       if (ack.status !== "accepted") {
+        if (
+          ack.reasonCode === "modelUnavailable" &&
+          highspeed.acceleratedCard &&
+          highspeed.override.modelExecution?.selectionFallback
+        ) {
+          // Root cause: with both Highspeed and the fallback model unavailable, admission rejection was
+          // handled as a plain send error -- the Composer kept the input, but the card still locked model
+          // selection with an unactionable error. Invalidate the very card the service holds and return
+          // blocked so the Composer's submission transaction restores body and attachments.
+          setSendSubmissionError(null);
+          invalidateActiveHighspeedCard(
+            highspeed.acceleratedCard.cardId,
+            `admission:${ack.commandId}:${highspeed.acceleratedCard.cardId}`,
+          );
+          return "blocked" as const;
+        }
         throw new Error(ack.reasonCode ?? "sendText rejected");
       }
-      if (heldQueueDisposition === "clearQueueAndSend") {
-        settleCurrentQueueInputs(sessionId);
+      if (draftBinding) {
+        // The merged plain first-send dropped commandId; count only at the accepted boundary so empty prewarm creations never count twice.
+        draftBinding.promote();
+        await handleDraftSessionCreated(
+          targetSessionId,
+          createSourceAtSend,
+          ack.commandId,
+          taskGroupIdAtSend,
+        );
+      } else if (heldQueueDisposition === "clearQueueAndSend") {
+        settleCurrentQueueInputs(targetSessionId);
       }
     },
     [
@@ -3655,23 +4331,21 @@ export function SessionPane({
       baseWorkspaceServices,
       captureAcceptedModelSelection,
       dispatchSlashCommand,
+      draftProjectReady,
       ensureDraftModelReadyForSend,
       availableSelectionSideSlashCommandNames,
       appSlashCommands,
-      appFollowupMode,
       handleDraftSessionCreated,
       reportDraftCreated,
-      handleDraftSwitchMode,
       handleOpenSelectionSideConversationWithPrompt,
+      invalidateActiveHighspeedCard,
       intl,
       prepareHighspeedTurnFrom,
       resolveInitialDraftConfig,
       createSubmissionFromComposer,
       sessionId,
       settleCurrentQueueInputs,
-      workspaceIdentity,
-      workspaceKey,
-      workspacePath,
+      waitForDraftSession,
     ],
   );
 
@@ -3687,6 +4361,11 @@ export function SessionPane({
       };
       // Freeze the Highspeed send origin before the config barrier; the user can switch Tasks during the barrier and later awaits.
       const highspeedOrigin = captureHighspeedPaneOrigin();
+      const taskGroupId =
+        sessionId === null
+          ? useZCodeSessionStore.getState().getWorkspaceState(workspacePath, workspaceIdentity)
+              .draftTaskGroupId
+          : undefined;
       // followupMode still syncs via Session CAS; model and mode are encapsulated in the
       // Submission, no longer relying on cross-command ordering (config first, sendText after).
       return configCommandBarrier.enqueue(async () => {
@@ -3696,6 +4375,7 @@ export function SessionPane({
             submissionOptions,
             createSource,
             highspeedOrigin,
+            taskGroupId,
           );
         } catch (error) {
           if (sessionId === null && isProviderNotReadyError(error)) {
@@ -3724,7 +4404,7 @@ export function SessionPane({
     timelineScrollToBottomRef.current?.();
   }, []);
 
-  const handleSendText = useCallback(
+  const sendComposerText = useCallback(
     async (
       text: string,
       options?: ConversationComposerSendOptions,
@@ -3754,7 +4434,9 @@ export function SessionPane({
         // Surface pre-admission failures as a pane-local error banner without touching desktop continuous or
         // web-remote replayable send/resume semantics; the Composer keeps the draft as before.
         setSendSubmissionError({
-          code: runtimeModelUnavailable ? "ZCODE_RUNTIME_MODEL_UNAVAILABLE" : "SEND_FAILED",
+          code:
+            getRemoteConnectionFailureCode(error) ??
+            (runtimeModelUnavailable ? "ZCODE_RUNTIME_MODEL_UNAVAILABLE" : "SEND_FAILED"),
           message: runtimeModelUnavailable
             ? detail
             : intl.formatMessage({ id: "chat.error.sendFailed" }),
@@ -3766,8 +4448,6 @@ export function SessionPane({
     },
     [dispatchSendText, focusTimelineToLatest, intl, sessionId],
   );
-  // The only assignment site of the ref above (see the handleSendWorkflowSaveRequest note).
-  sendTextRef.current = handleSendText;
 
   const handleComposerDraftStateChange = useCallback(
     (state: { hasContent: boolean; busy: boolean }) => {
@@ -3775,17 +4455,9 @@ export function SessionPane({
     },
     [],
   );
-  const clearQueueEditOperation = useCallback(() => {
-    queueEditOperationRef.current = null;
-    setQueueEditOperation(null);
+  const handleComposerTextChange = useCallback((text: string) => {
+    composerTextRef.current = text;
   }, []);
-  const handleComposerRestoreApplied = useCallback(
-    (requestId: number) => {
-      setComposerRestoreRequest((current) => (current?.requestId === requestId ? null : current));
-      clearQueueEditOperation();
-    },
-    [clearQueueEditOperation],
-  );
   const handleHighspeedActivationApplied = useCallback((cardId: string) => {
     // Consume by cardId: a late old-card callback must not clear the new card's activation request.
     setHighspeedActivationCardId((current) => (current === cardId ? null : current));
@@ -3802,18 +4474,68 @@ export function SessionPane({
         sessionId,
         current.revision,
         current.logEpoch,
-      ).then((ack) => {
-        if (ack.status !== "accepted" && ack.status !== "duplicate") {
-          logger.warn(`[v4-pane] fork rejected: ${ack.status} ${ack.reasonCode ?? ""}`);
-          return;
-        }
-        if (ack.result?.type === "forkAssistant") {
-          // Switch in place to the child session (same selection path as creating a session).
-          onSessionCreated?.(ack.result.sessionId);
-        }
-      });
+      ).then(
+        (ack) => {
+          if (ack.status !== "accepted" && ack.status !== "duplicate") {
+            // A failed ACK is still a normal RPC return; a dev-only log would make production look
+            // like the click did nothing.
+            logger.lifecycle.warn("[v4-pane] fork rejected", {
+              sessionId,
+              status: ack.status,
+              reasonCode: ack.reasonCode,
+            });
+            toast(intl.formatMessage({ id: "chat.message.fork.failed" }));
+            return;
+          }
+          if (ack.result?.type === "forkAssistant") {
+            // Switch in place to the child session (same selection path as creating a session).
+            onSessionCreated?.(ack.result.sessionId);
+          }
+        },
+        (error: unknown) => {
+          logger.lifecycle.warn("[v4-pane] fork request failed", { sessionId, error });
+          toast(intl.formatMessage({ id: "chat.message.fork.failed" }));
+        },
+      );
     },
-    [dispatchCommand, onSessionCreated, sessionId],
+    [dispatchCommand, intl, onSessionCreated, sessionId],
+  );
+  const handleForkToWorktree = useCallback(
+    (target: ConversationRowTarget) => {
+      const current = snapshotRef.current;
+      const service = baseWorkspaceServices.managedWorktreeService;
+      if (!sessionId || current === null || !service) return;
+      // Same CAS semantics as the in-place fork; the Host creates the worktree, reserves the child task, injects targetCwd, then forwards to the project CLI.
+      const envelope = createCommandEnvelope({
+        type: "forkAssistant",
+        sessionId,
+        payload: { target } as never,
+        baseRevision: current.revision,
+        ...(current.logEpoch ? { baseLogEpoch: current.logEpoch } : {}),
+      });
+      void service.forkToWorktree({ workspacePath, envelope }).then(
+        (result) => {
+          if (!result.ok) {
+            toast(formatManagedWorktreeError(intl, result.error.code));
+            return;
+          }
+          // The primary pane switches to the creation record; once the child task starts, the Shell's settlement handles opening it (3.6).
+          viewWorktreeCreation(workspacePath, result.creationId, workspaceIdentity);
+        },
+        (error: unknown) => {
+          logger.warn("[v4-pane] fork to worktree failed", { error });
+          toast(formatManagedWorktreeError(intl, error));
+        },
+      );
+    },
+    [
+      baseWorkspaceServices.managedWorktreeService,
+      intl,
+      sessionId,
+      viewWorktreeCreation,
+      workspaceIdentity,
+      workspacePath,
+    ],
   );
 
   const handleEdit = useCallback(
@@ -3823,6 +4545,9 @@ export function SessionPane({
       attachments?: readonly AttachmentRef[],
       workspaceMode: "preserve" | "rewind" = "preserve",
       conversationQuotes?: import("@zcode/shared").ConversationSelectionText[],
+      submission?: ComposerSubmissionConfig | null,
+      // Carried only by the composer's real user submission; the automatic resend after a config-read failure never counts into the edit funnel.
+      telemetrySeed?: ConversationPromptTelemetrySeed,
     ) => {
       const current = snapshotRef.current;
       if (!sessionId || current === null) return false;
@@ -3843,6 +4568,11 @@ export function SessionPane({
         logger.warn("[v4-pane] edit skipped: session switched during Highspeed prepare");
         return false;
       }
+      // Must be captured before dispatch: by ACK time the edited turn is already trimmed from the row window.
+      const rewindTarget = telemetrySeed
+        ? resolveConversationRewindTarget(latest.rows.window, target.rowId)
+        : null;
+      let editCommandId: string | null = null;
       const ack = await dispatchCommand(
         "editUserQuery",
         {
@@ -3853,14 +4583,45 @@ export function SessionPane({
           // Omitting editUserQuery attachments keeps the canonical originals; only an
           // explicit [] lets the CLI tell user-deleted-all from caller-left-attachments-alone.
           ...(attachments ? { attachments: [...attachments] } : {}),
+          // Composer edit mode reuses the plain-send toolbar: this rerun uses the model/mode/Plan frozen at edit start.
+          ...(submission
+            ? {
+                modelSelection: submission.modelSelection,
+                mode: submission.mode,
+                planEnabled: submission.planEnabled,
+              }
+            : {}),
           ...highspeed.override,
         },
         sessionId,
         latest.revision,
         latest.logEpoch,
-        undefined,
+        // Root cause: edit resends used to carry no seed, leaving the turn without send_btn/completion/agent_step.
+        // localTtft keeps its original scope and stays out of edit turns.
+        telemetrySeed && {
+          ...telemetrySeed,
+          localTtft: undefined,
+          extraDetail: { ...telemetrySeed.extraDetail, send_type: "edit" },
+        },
         highspeed.acceleratedCard,
+        (envelope) => {
+          editCommandId = envelope.commandId;
+        },
       );
+      if (platform && rewindTarget && editCommandId) {
+        void reportAppTelemetryEvent(
+          platform,
+          buildConversationRewindTelemetryEvent({
+            action: "edit_resend",
+            sessionId,
+            commandId: editCommandId,
+            target: rewindTarget,
+            workspaceMode,
+            ack,
+          }),
+          "SessionPane",
+        );
+      }
       if (ack.status !== "accepted" && ack.status !== "duplicate") {
         logger.warn(`[v4-pane] edit rejected: ${ack.status} ${ack.reasonCode ?? ""}`);
         return false;
@@ -3868,7 +4629,201 @@ export function SessionPane({
       // The fork ACK exists only for legacy protocol decode; the new edit never navigates to the child. blocked is handled by the inline conflict dialog.
       return ack;
     },
-    [captureHighspeedPaneOrigin, dispatchCommand, prepareHighspeedTurnFrom, sessionId],
+    [captureHighspeedPaneOrigin, dispatchCommand, platform, prepareHighspeedTurnFrom, sessionId],
+  );
+
+  const readComposerDraftConfig = useMemo(
+    () => createDraftConfigReader(draftConfigRef),
+    [draftConfigRef],
+  );
+  const dispatchComposerEditCommand = useCallback(
+    (
+      type: "lockQueueItemEdit" | "releaseQueueItemEdit",
+      payload: Record<string, unknown>,
+      targetSessionId: string,
+    ) => dispatchCommand(type, payload, targetSessionId),
+    [dispatchCommand],
+  );
+  const composerEdit = useComposerEditMode({
+    sessionId,
+    workspacePath,
+    workspaceIdentity,
+    workspaceKey,
+    remoteSessionId: remoteSessionId ?? undefined,
+    snapshot,
+    snapshotRef,
+    composerDraftStateRef,
+    composerTextRef,
+    readCurrentDraftConfig: readComposerDraftConfig,
+    readAttachment: runtimeReady ? attachmentRead : undefined,
+    dispatchCommand: dispatchComposerEditCommand,
+    intl,
+  });
+  const composerEditInvalidReasonRef = useRef(composerEdit.invalidReason);
+  composerEditInvalidReasonRef.current = composerEdit.invalidReason;
+  const { finishEdit: finishComposerEdit, editorId: composerEditorId } = composerEdit;
+  const readQueueItems = useCallback(
+    () => (snapshotRef.current?.sessionId === sessionId ? snapshotRef.current.queue.items : null),
+    [sessionId],
+  );
+  const promptApplyEditConfigToQueue = useQueueConfigApplyPrompt({
+    sessionId,
+    readQueueItems,
+    dispatchCommand,
+  });
+
+  /**
+   * Composer edit-mode send routing (docs/ui/composer-edit-mode.md): the send button and Enter are unchanged,
+   * only the submission is re-targeted to editUserQuery / editQueueItem. blocked returns keep the composer's edited content.
+   */
+  const submitComposerEdit = useCallback(
+    async (
+      editSession: ComposerEditSession,
+      text: string,
+      options?: ConversationComposerSendOptions,
+    ): Promise<ConversationComposerSendResult> => {
+      const workspaceMode = composerEditWorkspaceModeRef.current;
+      composerEditWorkspaceModeRef.current = "preserve";
+      const current = snapshotRef.current;
+      if (!sessionId || current === null) return "blocked";
+      const submission =
+        options?.submission === undefined ? createSubmissionFromComposer() : options.submission;
+      // The composer displays the full attachment list: submit it explicitly, where [] means the user removed every attachment.
+      const attachments = options?.attachments ?? [];
+      const editKey = composerEditSessionKey(workspaceKey, sessionId);
+      if (editSession.target.kind === "userQuery") {
+        const result = await handleEdit(
+          { rowId: editSession.target.rowId, entityId: editSession.target.entityId },
+          text,
+          attachments,
+          workspaceMode,
+          // Omitting quotes lets the CLI fall back to the original message's quotes; edit mode shows the full list, so it must be submitted explicitly.
+          options?.conversationQuotes ?? [],
+          submission,
+          options?.telemetrySeed,
+        );
+        if (result === false) {
+          toast(intl.formatMessage({ id: "chat.composerEdit.saveFailed" }));
+          return "blocked";
+        }
+        if (
+          result.result?.type === "editUserQuery" &&
+          result.result.disposition === "blocked" &&
+          result.result.preview
+        ) {
+          // Conversation+file rewind hitting a file conflict: stay in edit mode and let the conflict dialog decide whether only the conversation resets.
+          useComposerEditStore
+            .getState()
+            .update(editKey, { conflictPreview: result.result.preview });
+          return "blocked";
+        }
+        // Edit mode exits via onSubmissionSettled once the composer settles (attachment adopt).
+        focusTimelineToLatest();
+        if (submission) promptApplyEditConfigToQueue(submission);
+        return "sent";
+      }
+      const kindMismatch = composerEditQueueKindMismatch(editSession.inputKind, text);
+      if (kindMismatch) {
+        toast(intl.formatMessage({ id: `chat.composerEdit.kindMismatch.${kindMismatch}` }));
+        return "blocked";
+      }
+      const ack = await dispatchCommand(
+        "editQueueItem",
+        {
+          queueItemId: editSession.target.queueItemId,
+          newText: text,
+          editorId: composerEditorId,
+          attachments: [...attachments],
+          // The composer shows the full conversation-quote list: submit explicitly, where [] means the user removed them all.
+          conversationQuotes: options?.conversationQuotes ?? [],
+          ...(submission
+            ? {
+                modelSelection: submission.modelSelection,
+                mode: submission.mode,
+                planEnabled: submission.planEnabled,
+              }
+            : {}),
+        },
+        // Root cause: baseRevision used to ride the CAS; a running turn keeps incrementing revision, so a staleRevision
+        // rejection left edit mode stuck (reproduced by the goal-queue E2E running concurrently). Concurrency protection moved to the CLI's edit lock.
+        sessionId,
+      );
+      if (ack.status === "accepted" || ack.status === "duplicate") {
+        if (submission) promptApplyEditConfigToQueue(submission, editSession.target.queueItemId);
+        return "sent";
+      }
+      logger.warn(`[v4-pane] editQueueItem rejected: ${ack.status} ${ack.reasonCode ?? ""}`);
+      // noop/lockLost let the projection drive the status bar into the invalid state; other failures prompt a retry and always keep the edited content.
+      if (ack.status !== "noop" && ack.reasonCode !== "guard.queueEditLockLost") {
+        toast(intl.formatMessage({ id: "chat.composerEdit.saveFailed" }));
+      }
+      return "blocked";
+    },
+    [
+      composerEditorId,
+      createSubmissionFromComposer,
+      dispatchCommand,
+      focusTimelineToLatest,
+      handleEdit,
+      intl,
+      promptApplyEditConfigToQueue,
+      sessionId,
+      workspaceKey,
+    ],
+  );
+
+  const handleSendText = useCallback(
+    async (
+      text: string,
+      options?: ConversationComposerSendOptions,
+    ): Promise<ConversationComposerSendResult> => {
+      const editSession = sessionId
+        ? getComposerEditSession(composerEditSessionKey(workspaceKey, sessionId))
+        : undefined;
+      if (editSession && composerEditInvalidReasonRef.current === null) {
+        return submitComposerEdit(editSession, text, options);
+      }
+      // A send from the invalid state is a plain new message; after settlement onSubmissionSettled exits edit mode and restores the original draft the same way.
+      return sendComposerText(text, options);
+    },
+    [sendComposerText, sessionId, submitComposerEdit, workspaceKey],
+  );
+  const handleComposerSubmissionSettled = useCallback(
+    (scopeId: string) => {
+      if (!sessionId) return;
+      const editSession = getComposerEditSession(composerEditSessionKey(workspaceKey, sessionId));
+      // Ends only the edit this submission belongs to; if the edit target switched mid-flight, the newer edit mode stays.
+      if (editSession?.scopeId !== scopeId) return;
+      // Successful submission: returning to the original draft keeps the edit-time model and mode (docs/ui/composer-edit-mode.md).
+      keepEditConfigOnExit(scopeId);
+      finishComposerEdit();
+    },
+    [finishComposerEdit, keepEditConfigOnExit, sessionId, workspaceKey],
+  );
+  // The only assignment site of the ref above (see the handleSendWorkflowSaveRequest note).
+  sendTextRef.current = handleSendText;
+
+  const handleComposerEditRewindWorkspace = useCallback(() => {
+    composerEditWorkspaceModeRef.current = "rewind";
+    setComposerEditSubmitRequest((request) => request + 1);
+  }, []);
+  const handleComposerEditConflictConversationOnly = useCallback(() => {
+    if (sessionId) {
+      useComposerEditStore
+        .getState()
+        .update(composerEditSessionKey(workspaceKey, sessionId), { conflictPreview: undefined });
+    }
+    composerEditWorkspaceModeRef.current = "preserve";
+    setComposerEditSubmitRequest((request) => request + 1);
+  }, [sessionId, workspaceKey]);
+  const handleComposerEditConflictOpenChange = useCallback(
+    (open: boolean) => {
+      if (open || !sessionId) return;
+      useComposerEditStore
+        .getState()
+        .update(composerEditSessionKey(workspaceKey, sessionId), { conflictPreview: undefined });
+    },
+    [sessionId, workspaceKey],
   );
 
   const dispatchRetryTurn = useCallback(
@@ -3951,76 +4906,6 @@ export function SessionPane({
     [dispatchCommand, sessionId],
   );
 
-  const handleEditQueueItem = useCallback(
-    async (queueItemId: string): Promise<void> => {
-      const current = snapshotRef.current;
-      if (!sessionId || current === null || queueEditOperationRef.current) return;
-      if (composerDraftStateRef.current.hasContent || composerDraftStateRef.current.busy) {
-        toast(intl.formatMessage({ id: "chat.queue.editDraftConflict" }));
-        return;
-      }
-      const restoreTarget = resolveQueuedComposerRestore(current, queueItemId);
-      if (!restoreTarget) {
-        logger.warn(
-          `[v4-pane] queue recall edit skipped: item missing or not editable ${queueItemId}`,
-        );
-        return;
-      }
-      const operation = { queueItemId, sessionId, workspaceKey };
-      queueEditOperationRef.current = operation;
-      setQueueEditOperation(operation);
-      try {
-        const ack = await dispatchCommand(
-          "deleteQueueItem",
-          { queueItemId },
-          sessionId,
-          restoreTarget.baseRevision,
-        );
-        if (!shouldRestoreQueuedComposerFromAck(ack.status)) {
-          logger.warn(
-            `[v4-pane] queue recall edit rejected: ${ack.status} ${ack.reasonCode ?? ""}`,
-          );
-          toast(intl.formatMessage({ id: "chat.queue.editRestoreFailed" }));
-          clearQueueEditOperation();
-          return;
-        }
-        pendingCommandRegistry.settle(sessionId, restoreTarget.sourceCommandId);
-        const currentBinding = composerBindingRef.current;
-        if (
-          currentBinding.sessionId !== sessionId ||
-          currentBinding.workspaceKey !== workspaceKey
-        ) {
-          // The delete ACK returns async and the pane may have switched tasks; blindly setText would
-          // write the old session's queue payload into the new task. Keep the authoritative delete, but abandon the local restore.
-          logger.warn(
-            "[v4-pane] queue recall edit not restored: composer switched before the ACK",
-            {
-              queueItemId,
-              sessionId,
-              workspaceKey,
-            },
-          );
-          clearQueueEditOperation();
-          return;
-        }
-        setComposerRestoreRequest({
-          requestId: nextComposerRestoreRequestIdRef.current++,
-          sessionId,
-          workspaceKey,
-          inputKind: restoreTarget.inputKind,
-          text: restoreTarget.text,
-          attachments: restoreTarget.attachments,
-          config: restoreTarget.config,
-        });
-      } catch (error) {
-        logger.warn("[v4-pane] queue edit-withdraw command failed", error);
-        toast(intl.formatMessage({ id: "chat.queue.editRestoreFailed" }));
-        clearQueueEditOperation();
-      }
-    },
-    [clearQueueEditOperation, dispatchCommand, intl, sessionId, workspaceKey],
-  );
-
   const handleSendQueuedNow = useCallback(
     (queueItemId: string) => {
       const current = snapshotRef.current;
@@ -4036,6 +4921,7 @@ export function SessionPane({
           const refreshed = await prepareHighspeedSendContext(
             sessionId,
             prepareHighspeedTurnFrom(highspeedOrigin),
+            queueItem.modelSelection,
           );
           // Cause: the CLI's staged runtime can go missing across async boundaries; on manual promotion supply the same card's
           // new runtime. If the service returns a different card, never silently rebind the original queue intent to it.
@@ -4245,33 +5131,131 @@ export function SessionPane({
     snapshotSessionId,
   ]);
 
-  // A Composer choice means the next submission. Clicking updates renderer intent only; the Session Selection
-  // is updated by CLI/Core when the Submission actually runs (Guide on the next model-step).
+  const modelSelectionFlightsRef = useRef(new Map<string, symbol>());
+  const [, refreshModelSelectionPending] = useState(0);
+  const modelSelectionOwnerKey = JSON.stringify([workspaceKey, sessionId]);
+  const modelSelectionPending = modelSelectionFlightsRef.current.has(modelSelectionOwnerKey);
+  const modelSelectionOwnerRef = useRef({
+    key: modelSelectionOwnerKey,
+    confirm: handleDraftSelectModel,
+  });
+  modelSelectionOwnerRef.current = { key: modelSelectionOwnerKey, confirm: handleDraftSelectModel };
   const handleSelectModel = useCallback(
-    (modelProvider: string, model: string, sourceModel: ModelSelectionSource | null) => {
-      // A boost card locks this turn's Selection to the card model, so the picker is unavailable; shortcuts or
-      // races may still call in -- notify explicitly instead of silently switching the draft's model.
-      if (activeHighspeedCard) {
+    async (
+      modelProvider: string,
+      model: string,
+      sourceModel: ModelSelectionSource | null,
+      reasoningLevel?: string,
+    ) => {
+      const resolvedProvider =
+        modelProvider || draftConfigRef.current.provider || sourceModel?.provider || "";
+      // Root cause: the Highspeed model lock also intercepted same-model level changes, leaving the
+      // control without a command. Only an explicit level update for the current model passes, still
+      // through the config-ACK gate; Provider/Model switches stay locked.
+      if (
+        activeHighspeedCard &&
+        (!reasoningLevel ||
+          resolvedProvider !== draftConfigRef.current.provider ||
+          model !== draftConfigRef.current.model)
+      ) {
         toast(intl.formatMessage({ id: "chat.highspeed.modelLocked" }));
         return;
       }
-      const resolvedProvider =
-        modelProvider || draftConfigRef.current.provider || sourceModel?.provider || "";
-      logger.debug("[v4-pane] onSelectModel", {
-        modelProvider: resolvedProvider,
-        model,
-        branch: "composer-submission-intent",
-      });
-      handleDraftSelectModel(resolvedProvider, model);
+      if (!sessionId) {
+        handleDraftSelectModel(resolvedProvider, model, reasoningLevel);
+        return;
+      }
+      if (modelSelectionFlightsRef.current.has(modelSelectionOwnerKey)) return;
+      const targetSessionId = sessionId;
+      const selection = reasoningLevel
+        ? { providerId: resolvedProvider, modelId: model, options: { reasoningLevel } }
+        : modelSelectionDisplayView
+          ? completeNewModelSelection(modelSelectionDisplayView, {
+              providerId: resolvedProvider,
+              modelId: model,
+            })
+          : undefined;
+      if (!selection?.options?.reasoningLevel) {
+        toast(intl.formatMessage({ id: "chat.toolbar.connection.switchFailed" }));
+        return;
+      }
+      // Root cause: a panel-shared pending flag blocked B; ownership is per session and request, and A's return keeps its own gate.
+      const flight = Symbol();
+      modelSelectionFlightsRef.current.set(modelSelectionOwnerKey, flight);
+      refreshModelSelectionPending((value) => value + 1);
+      try {
+        // Root cause: changing only the Composer draft left the remote reading the old session. The config command shares its
+        // ordering barrier with the send; the draft confirms only on success -- a UI-only change must never count as applied.
+        const ack = await configCommandBarrier.enqueue(() =>
+          dispatchConfigCas(
+            "switchModelConfig",
+            {
+              provider: selection.providerId,
+              model: selection.modelId,
+              thought: selection.options!.reasoningLevel,
+            },
+            { targetSessionId },
+          ),
+        );
+        if (ack?.status !== "accepted" && ack?.status !== "noop" && ack?.status !== "duplicate")
+          throw new Error(`switchModelConfig: ${ack?.status ?? "missing-ack"}`);
+        logger.debug("[v4-pane] session model config receipt", {
+          targetSessionId,
+          status: ack.status,
+          currentOwner: modelSelectionOwnerRef.current.key === modelSelectionOwnerKey,
+          thought: selection.options.reasoningLevel,
+        });
+        if (modelSelectionOwnerRef.current.key !== modelSelectionOwnerKey) return;
+        // After returning to the original session, use the current draft entry; the old closure's pane scope is stale.
+        modelSelectionOwnerRef.current.confirm(
+          selection.providerId,
+          selection.modelId,
+          selection.options.reasoningLevel,
+        );
+        showModelChangeNotice(sourceModel, {
+          provider: selection.providerId,
+          model: selection.modelId,
+        });
+      } catch (error) {
+        logger.warn("[v4-pane] session model switch failed; previous selection kept", {
+          targetSessionId,
+          error: String(error),
+        });
+        if (modelSelectionOwnerRef.current.key === modelSelectionOwnerKey)
+          toast(intl.formatMessage({ id: "chat.toolbar.connection.switchFailed" }));
+      } finally {
+        // A stale receipt releases only its own request; it must never clear another session's pending.
+        if (modelSelectionFlightsRef.current.get(modelSelectionOwnerKey) === flight) {
+          modelSelectionFlightsRef.current.delete(modelSelectionOwnerKey);
+          refreshModelSelectionPending((value) => value + 1);
+        }
+      }
     },
-    [activeHighspeedCard, draftConfigRef, handleDraftSelectModel, intl],
+    [
+      activeHighspeedCard,
+      configCommandBarrier,
+      dispatchConfigCas,
+      draftConfigRef,
+      handleDraftSelectModel,
+      intl,
+      modelSelectionDisplayView,
+      modelSelectionOwnerKey,
+      sessionId,
+      showModelChangeNotice,
+    ],
   );
 
   const handleSelectThought = useCallback(
-    (thought: string, _modelContext: { provider: string; model: string }) => {
-      handleDraftSelectThought(thought);
+    async (thought: string, modelContext: { provider: string; model: string }) => {
+      if (!sessionId) {
+        handleDraftSelectThought(thought);
+        return;
+      }
+      // Root cause: changing only the draft left the remote on the old session tier. Reuse the full model-selection command;
+      // the draft confirms only on ACK success; the command never rewrites the running turn's or accepted queue's frozen selection.
+      await handleSelectModel(modelContext.provider, modelContext.model, modelContext, thought);
     },
-    [handleDraftSelectThought],
+    [handleDraftSelectThought, handleSelectModel, sessionId],
   );
 
   const handleRecoverCustomModelSelection = useCallback(
@@ -4382,9 +5366,18 @@ export function SessionPane({
       if (!sessionId) return;
       const parsed = parseV4VisibleSlashCommand(command);
       if (!parsed) return;
-      void dispatchSlashCommand(parsed, sessionId, snapshotRef.current?.revision, undefined);
+      const submission = createSubmissionFromComposer();
+      if (!submission) return;
+      void dispatchSlashCommand(
+        parsed,
+        sessionId,
+        snapshotRef.current?.revision,
+        undefined,
+        undefined,
+        submission,
+      );
     },
-    [dispatchSlashCommand, sessionId],
+    [createSubmissionFromComposer, dispatchSlashCommand, sessionId],
   );
 
   // Debugging accidental stops requires telling button from Esc; plain info is off in production, so use the lifecycle logger.
@@ -4437,22 +5430,38 @@ export function SessionPane({
     });
   }, [dispatchCommand, sessionId]);
 
-  // Composer parity: Esc -> stop (faithful to the old useChatViewEffects escape-stops-generation semantics:
-  // skip when the event path has a dialog or defaultPrevented; with mention/slash panels open Lexical already
-  // preventDefaults and this handler yields). Focused pane only:
-  // stop-class dangerous actions always target an explicit pane; shortcuts follow focus.
+  // Primary and assistant panes can be focused at once (each layout's own visibility), so focus alone
+  // must not fight over the window Esc. With panels open, isolation follows DOM ownership; when closed
+  // the Shell authorizes the primary pane to take pane-external Esc, so a stopped flow never hangs after
+  // focus leaves the input. The window bubble phase is kept so mention/slash preventDefault and dialogs
+  // win first. The voice-input shortcut reuses the same ownership test: inside the pane by event target,
+  // outside only to the focused primary pane (isKeyboardEventForPane).
+  const ownsComposerKeyboardShortcut = useCallback(
+    (event: KeyboardEvent) =>
+      isKeyboardEventForPane(event, paneRef.current, focused && allowEscapeStopOutsidePane),
+    [allowEscapeStopOutsidePane, focused],
+  );
   useEffect(() => {
     if (!focused || readOnly) return;
     if (!sessionId || !snapshot?.control.canStop) return;
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
+      if (!paneRef.current) return;
+      if (!allowEscapeStopOutsidePane && !event.composedPath().includes(paneRef.current)) return;
       if (shouldIgnoreEscapeForStopGeneration(event)) return;
       event.preventDefault();
       handleStop("escape");
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [focused, handleStop, readOnly, sessionId, snapshot?.control.canStop]);
+  }, [
+    allowEscapeStopOutsidePane,
+    focused,
+    handleStop,
+    readOnly,
+    sessionId,
+    snapshot?.control.canStop,
+  ]);
 
   // handleStop takes a source (button/escape call sites), but ConversationComposer is memoized:
   // an inline onStop={() => handleStop("button")} changes identity every render and defeats the memo, and the composer
@@ -4460,8 +5469,43 @@ export function SessionPane({
   const handleStopFromButton = useCallback(() => handleStop("button"), [handleStop]);
 
   const handleRetrySubscribe = useCallback(() => {
-    void lease?.store.retry();
-  }, [lease]);
+    if (state.lifecycle?.state !== "faulted") {
+      void lease?.store.retry();
+      return;
+    }
+    // A faulted runtime cannot recover by repeating the single-task close; widening to the workspace must be the user's explicit choice.
+    void (async () => {
+      if (
+        !(await confirmLifecycleRecovery({
+          title: intl.formatMessage({ id: "taskList.recoverWorkspace" }),
+          description: intl.formatMessage({ id: "taskList.recoverWorkspaceDescription" }),
+          confirmLabel: intl.formatMessage({ id: "taskList.recoverWorkspace" }),
+        }))
+      )
+        return;
+      try {
+        await zcodeTaskService.restartWorkspaceProcess({
+          workspacePath,
+          workspaceIdentity,
+          provider: provider ?? ZCODE_AGENT_PROVIDER,
+          bumpRuntimeEpoch: true,
+        });
+        await lease?.store.retry();
+      } catch (error) {
+        logger.warn("[session-lifecycle] workspace restore failed", { workspacePath, error });
+        toast(intl.formatMessage({ id: "taskList.restartFailed" }));
+      }
+    })();
+  }, [
+    lease,
+    state.lifecycle?.state,
+    confirmLifecycleRecovery,
+    intl,
+    zcodeTaskService,
+    workspacePath,
+    workspaceIdentity,
+    provider,
+  ]);
 
   // loadOlder trigger (auto-prefetch near the top). Single-flight inside the store.
   const handleLoadOlder = useCallback(() => {
@@ -4514,26 +5558,68 @@ export function SessionPane({
     void lease.store.loadOlder();
   }, [lease, sessionId, snapshot, state.loadingOlder, state.subscriptionId]);
 
-  // The subscribe ACK marks the store live before the initial snapshot arrives; keying on
-  // status alone enables the editor in the no-projection window. A live session must wait for its first snapshot before input.
-  const connecting = sessionId !== null && (state.status === "connecting" || snapshot === null);
-  const queueEditActiveForCurrentComposer =
-    queueEditOperation?.sessionId === sessionId && queueEditOperation.workspaceKey === workspaceKey;
+  // The subscribe ACK marks the store live before the initial snapshot arrives; keying on status alone
+  // enables the editor in the no-projection window. A live session must wait for its first snapshot
+  // before input.
+  const connecting =
+    sessionId !== null &&
+    (snapshot === null || (state.status === "connecting" && !snapshot.runtimeInitialization));
   const errored = sessionId !== null && state.status === "error";
+  // While the runtime is offline (reconnecting after a crash, or reconnection failed) the old snapshot's running items have no executor: the pill timer freezes at
+  // the disconnect point, stop entries hide, and the post-reconnect CLI projection supplies the real terminal states.
+  const runtimeOffline = sessionId !== null && snapshot !== null && state.status !== "live";
+  const runtimeExitNotice = useAgentRuntimeExitNotice({ workspacePath, workspaceIdentity });
+  const runtimeExitBanner = runtimeExitNotice.exit ? (
+    <AgentRuntimeExitBanner exit={runtimeExitNotice.exit} onDismiss={runtimeExitNotice.dismiss} />
+  ) : null;
   useSessionSubscriptionErrorTelemetry({
     supervisor: conversationTelemetry,
     sessionId,
     lastError: state.lastError,
     visible: errored && telemetryVisible && conversationTelemetryForegroundEnabled,
   });
-  // Retry is adjudicated by the row-level authoritative projection. This only supplies the command; whether the entry shows
-  // reads row.actions.canRetry -- no second pane-phase guard.
-  const retryActionsEnabled = !readOnly && !selectionSideChat && Boolean(sessionId);
-  // Fork availability is decided solely by row.actions.canFork (CLI stable-resolver projection); the pane only provides the command callback.
-  const forkActionsEnabled = !readOnly && !selectionSideChat && Boolean(sessionId);
-  // editUserQuery is already defended at the command layer against a newer real user query, and on running
-  // submissions runs stop-barrier then rewind/rerun. The UI must not hide the entry for the whole turn with a completed gate.
-  const editActionsEnabled = !readOnly && !selectionSideChat && Boolean(sessionId);
+  // Retry's product verdict belongs to the row-level authoritative projection. This only supplies the
+  // command; whether the entry shows reads row.actions.canRetry alone -- never a second pane-phase guard.
+  const retryActionsEnabled = runtimeReady && !readOnly && !selectionSideChat && Boolean(sessionId);
+  // Fork availability is decided by the row-level row.actions.canFork (CLI stable-resolver projection)
+  // together with the session lock availability.fork (compact); the pane supplies the command callback
+  // only while the lock is open.
+  const forkActionsEnabled =
+    runtimeReady &&
+    !readOnly &&
+    !selectionSideChat &&
+    Boolean(sessionId) &&
+    snapshot?.availability.fork.allowed !== false;
+  const forkToWorktreeSupport = useWorktreeSupport(
+    workspacePath,
+    workspaceIdentity,
+    forkActionsEnabled && !compactForRemoteControl,
+  );
+  // Assistant conversations reuse the primary conversation's selection comment: the comment writes to
+  // this pane's (child session's) own composer; assistant panes are no longer excluded.
+  const selectionCommentSupported = useSelectionCommentSupport(
+    workspacePath,
+    workspaceIdentity,
+    Boolean(sessionId) && !readOnly && !isMobileTextInputViewport,
+  );
+  // Keep the value's identity stable so per-render changes never bust every row component's memo.
+  const forkDestinationValue = useMemo(
+    () => ({
+      forkToWorktree: forkToWorktreeSupport.visible ? handleForkToWorktree : null,
+      available: forkToWorktreeSupport.available,
+      inWorktree: Boolean(sessionWorktreeRoot),
+    }),
+    [
+      forkToWorktreeSupport.available,
+      forkToWorktreeSupport.visible,
+      handleForkToWorktree,
+      sessionWorktreeRoot,
+    ],
+  );
+  // editUserQuery is already defended at the command layer against a newer real user query, and on
+  // running submissions runs stop-barrier then rewind/rerun. The UI must not hide the entry for the
+  // whole turn with a completed gate.
+  const editActionsEnabled = runtimeReady && !readOnly && !selectionSideChat && Boolean(sessionId);
   const isDraft = sessionId === null;
   // Scroll restore must use the lease projection matching the sessionId. A session switch's render and
   // passive effect are not simultaneous; feeding the old lease's rows to the timeline early clamps the new memory against stale
@@ -4542,6 +5628,23 @@ export function SessionPane({
     !isDraft && (lease === null || sessionLeaseReady) && snapshot?.sessionId === sessionId
       ? snapshot
       : null;
+  const timelineRows = timelineSnapshot
+    ? (state.editPresentation?.rows ?? timelineSnapshot.rows)
+    : null;
+  // The worktree-creation view overlays this session until the timeline shows content or the subscription errors (docs/git/worktree.md 3.3).
+  const finishWorktreeHandoff = useZCodeSessionStore((store) => store.finishWorktreeHandoff);
+  const timelineHasRows = (timelineRows?.totalCount ?? 0) > 0;
+  useEffect(() => {
+    if (sessionId && (timelineHasRows || errored))
+      finishWorktreeHandoff(workspacePath, sessionId, workspaceIdentity);
+  }, [
+    errored,
+    finishWorktreeHandoff,
+    sessionId,
+    timelineHasRows,
+    workspaceIdentity,
+    workspacePath,
+  ]);
   const shareHandoverContext =
     snapshot?.sharedContextImport && "contextId" in snapshot.sharedContextImport
       ? snapshot.sharedContextImport
@@ -4654,6 +5757,37 @@ export function SessionPane({
   // events to stitch a second state, which lost updates across concurrent children's in-flight refreshes.
   const subagents = snapshot?.subagents ?? EMPTY_SUBAGENT_PROJECTION;
   useEffect(() => {
+    const next = new Map(
+      [...pendingSubagentStopsRef.current].filter(([, pending]) => {
+        if (pending.sessionId !== sessionId) return false;
+        if (subagents.revision <= pending.revision) return true;
+        const row = subagents.running.find(
+          (candidate) => candidate.childSessionId === pending.childSessionId,
+        );
+        return row && (!row.stopControl || row.stopControl.executionId === pending.executionId);
+      }),
+    );
+    if (next.size === pendingSubagentStopsRef.current.size) return;
+    pendingSubagentStopsRef.current = next;
+    setPendingSubagentStops(next);
+  }, [sessionId, subagents.running]);
+  const panelPendingSubagentStops = useMemo(
+    () =>
+      new Set(
+        subagents.running.flatMap((row) => {
+          const control = row.stopControl;
+          return control &&
+            sessionId &&
+            pendingSubagentStops.has(
+              JSON.stringify([sessionId, row.childSessionId, control.taskId, control.executionId]),
+            )
+            ? [JSON.stringify([control.taskId, control.executionId])]
+            : [];
+        }),
+      ),
+    [pendingSubagentStops, sessionId, subagents.running],
+  );
+  useEffect(() => {
     if (!sessionId || subagents.revision === 0 || !onSyncSubagentSessionTabs) return;
     onSyncSubagentSessionTabs({
       rootSessionId: rootSessionId ?? sessionId,
@@ -4673,111 +5807,6 @@ export function SessionPane({
     return () => setSelectionSideChatBlocked(sessionId, false);
   }, [blockingInteractionId, selectionSideChat, sessionId]);
   const isOfficeMode = useIsOfficeMode();
-  const statusPanelModel = useMemo(
-    () =>
-      buildConversationStatusPanelModel({
-        isOfficeMode,
-        workspacePath,
-        gitSummary,
-        gitDirtyFileCount,
-        gitWorktreeChangeSummary,
-        goal: selectionSideChat ? null : (snapshot?.goal ?? null),
-        sessionPlans: state.sessionPlans,
-        plan: snapshot?.plan ?? null,
-        backgroundWorks: snapshot?.backgroundWorks ?? [],
-        runningSubagents: subagents.running,
-        workflowRuns: snapshot?.workflowRuns?.runs ?? [],
-      }),
-    [
-      isOfficeMode,
-      gitDirtyFileCount,
-      gitSummary,
-      gitWorktreeChangeSummary,
-      snapshot?.backgroundWorks,
-      snapshot?.goal,
-      snapshot?.plan,
-      snapshot?.workflowRuns,
-      state.sessionPlans,
-      selectionSideChat,
-      subagents.running,
-      workspacePath,
-    ],
-  );
-  const runningBackgroundWorkCount =
-    statusPanelModel.runningBashWorks.length +
-    statusPanelModel.runningSubagentWorks.length +
-    statusPanelModel.runningWorkflowRuns.length;
-  const runningTerminalCount = statusPanelModel.runningBashWorks.length;
-  const runningAgentCount = statusPanelModel.runningSubagentWorks.length;
-  const runningWorkflowCount = statusPanelModel.runningWorkflowRuns.length;
-  useEffect(() => {
-    setTerminalSectionOpen(false);
-    setAgentSectionOpen(false);
-  }, [sessionId]);
-  useEffect(() => {
-    if (runningTerminalCount === 0) {
-      setTerminalSectionOpen(false);
-    }
-  }, [runningTerminalCount]);
-  // The Workflows section follows whether any run is live (docs/dynamic-workflow/presentation.md, Other places a
-  // run appears): open when running goes 0 -> >=1, collapse at 0, re-evaluate per session on entry. Writes happen only on this
-  // boolean flip (or session switch), so once the reader collapses it, it stays collapsed while runs continue.
-  // Cause: it used to default collapsed like terminal/agents; once the pill named the workflow, expanding the pill collapsed the very run
-  // the reader just saw into the section -- less visible after expanding than before.
-  const hasLiveWorkflowRun = runningWorkflowCount > 0;
-  useEffect(() => {
-    setWorkflowSectionOpen(hasLiveWorkflowRun);
-  }, [hasLiveWorkflowRun, sessionId]);
-  useEffect(() => {
-    if (runningAgentCount === 0) {
-      setAgentSectionOpen(false);
-    }
-  }, [runningAgentCount]);
-  // Composer badge direct-open: when the single running item is a workflow run with a detail page,
-  // clicking the badge opens its side tab directly and the pill stays put. The check consumes the same model as the pill;
-  // without a host onOpenWorkflowRun (panel rows equally inert) there is no direct open.
-  const soleRunningWorkflowRunTarget = useMemo(
-    () => (onOpenWorkflowRun ? resolveSoleRunningWorkflowRunTarget(statusPanelModel) : null),
-    [onOpenWorkflowRun, statusPanelModel],
-  );
-  const handleOpenRunningBackgroundWorks = useCallback(() => {
-    if (runningBackgroundWorkCount === 0) return;
-    if (soleRunningWorkflowRunTarget) {
-      // Same handler as the panel rows: there is no second open path.
-      handleOpenWorkflowRunFromPanel(soleRunningWorkflowRunTarget);
-      return;
-    }
-    // Product rule: the Composer is the entry to all live activity; after the split, one click still expands every non-empty type,
-    // while the three sections keep independent collapsed state -- no shared open boolean.
-    setTerminalSectionOpen(runningTerminalCount > 0);
-    setAgentSectionOpen(runningAgentCount > 0);
-    setWorkflowSectionOpen(runningWorkflowCount > 0);
-    handleSummaryPanelVariantChange("panel");
-  }, [
-    handleOpenWorkflowRunFromPanel,
-    handleSummaryPanelVariantChange,
-    runningAgentCount,
-    runningBackgroundWorkCount,
-    runningTerminalCount,
-    runningWorkflowCount,
-    soleRunningWorkflowRunTarget,
-  ]);
-  const statusPanelVariant = resolveConversationStatusPanelVariant({
-    variantOverride: effectiveSummaryPanelVariantOverride,
-  });
-  // If only the status panel knows the auto-expanded state while timeline/composer keep their layout,
-  // the panel covers content on wide screens. The outer layout must consume the same expanded state.
-  const shouldUseStatusPanelInlineLayout =
-    !isDraft &&
-    shouldUseConversationStatusPanelInlineLayout({
-      hasContent: statusPanelModel.hasContent,
-      variant: statusPanelVariant,
-    });
-  const statusPanelLayout = !shouldUseStatusPanelInlineLayout
-    ? "none"
-    : statusPanelVariant === "auto"
-      ? "auto"
-      : "inline";
   const controlLastError = snapshot?.control.lastError ?? null;
   const controlLastErrorKey = controlLastError
     ? createSessionErrorKey(snapshot?.sessionId ?? sessionId, controlLastError)
@@ -4789,8 +5818,8 @@ export function SessionPane({
   // Official Server MCP unavailable (quota exhausted / no Coding Plan): the fact comes from
   // the structured marker on the tool row. Model quota is a separate channel; projection only.
   const mcpUnavailableNotice = useMemo(
-    () => resolveMcpUnavailableNotice(snapshot?.rows.window),
-    [snapshot?.rows.window],
+    () => resolveMcpUnavailableNoticeInPartition(rowsPartition),
+    [rowsPartition],
   );
   const quotaBanner = useV4SessionQuotaBanner({
     sessionId: snapshot?.sessionId ?? sessionId,
@@ -4802,34 +5831,96 @@ export function SessionPane({
     usageStatsService: baseWorkspaceServices.usageStatsService,
     mcpUnavailableNotice,
   });
-  const composerError =
-    draftModelReadinessError ??
-    sendSubmissionError ??
-    (quotaBanner.takesOverError ? null : projectedComposerError);
-  useEffect(() => {
-    setSendSubmissionError(null);
-  }, [sessionId]);
-  const handleDismissComposerError = useCallback(() => {
+  // Root cause: which error shows and who owns dismissing were decided in two places -- rendering picked the banner by the not-dismissed state while the dismiss handler branched on the
+  // raw state; after the user closed the model-unavailable banner, later projection-error banners kept hitting the already-closed entry and the button died.
+  // Display and dismiss are now derived in one place, so they can no longer diverge.
+  const composerBanner = useMemo<{ error: ZCodeUiError; dismiss: () => void } | null>(() => {
     if (draftModelReadinessError) {
-      dismissDraftModelReadinessError();
-      return;
+      return { error: draftModelReadinessError, dismiss: dismissDraftModelReadinessError };
     }
     if (sendSubmissionError) {
-      setSendSubmissionError(null);
-      return;
+      return { error: sendSubmissionError, dismiss: () => setSendSubmissionError(null) };
     }
-    if (!controlLastErrorKey) return;
-    // v4 control.lastError is projection fact; closing the banner does not change it.
-    // Record the current error fingerprint so the next render does not immediately re-raise it; a new error (at/message changed) still shows.
-    setDismissedErrorKeys((keys) =>
-      keys.includes(controlLastErrorKey) ? keys : [...keys.slice(-19), controlLastErrorKey],
-    );
+    // A stale session model is the most actionable fact (it explains why sending is disabled) and shows before older projection errors.
+    if (sessionModelUnavailable && sessionModelUnavailable.key !== dismissedModelUnavailableKey) {
+      const { error, key } = sessionModelUnavailable;
+      return { error, dismiss: () => setDismissedModelUnavailableKey(key) };
+    }
+    // provider_not_found/model_not_found from Core's residual paths (subagents, goal continuation) is the same fact and copy as the banner above;
+    // while the model stays invalid it is not shown twice, so closing one banner never spawns an identical one.
+    const projected =
+      quotaBanner.takesOverError ||
+      (sessionModelUnavailable &&
+        projectedComposerError &&
+        isModelNotInRegistryError(projectedComposerError))
+        ? null
+        : projectedComposerError;
+    if (!projected || !controlLastErrorKey) return null;
+    const key = controlLastErrorKey;
+    return {
+      error: projected,
+      // v4 control.lastError is projection fact; dismissing the banner does not change the projection.
+      // Only the current error's fingerprint is recorded, so the next render cannot instantly re-raise the same error; a new error (changed at/message) still shows.
+      dismiss: () =>
+        setDismissedErrorKeys((keys) => (keys.includes(key) ? keys : [...keys.slice(-19), key])),
+    };
   }, [
     controlLastErrorKey,
     dismissDraftModelReadinessError,
+    dismissedModelUnavailableKey,
     draftModelReadinessError,
+    projectedComposerError,
+    quotaBanner.takesOverError,
     sendSubmissionError,
+    sessionModelUnavailable,
   ]);
+  const composerError = composerBanner?.error ?? null;
+  const retryConfigReadRow = snapshot?.rows.window.findLast(
+    (row) => row.kind === "userInput" && row.origin === "realUser",
+  );
+  const retryConfigReadEnabled =
+    retryActionsEnabled &&
+    !isRunning &&
+    isRequestVerificationConfigNetworkError(composerError) &&
+    retryConfigReadRow?.actions?.canEdit === true &&
+    Boolean(retryConfigReadRow.entityId);
+  const handleRetryConfigRead = useCallback(() => {
+    const current = snapshotRef.current;
+    if (
+      !retryActionsEnabled ||
+      !current ||
+      current.control.canStop ||
+      !isRequestVerificationConfigNetworkError(current.control.lastError)
+    )
+      return;
+    const row = current.rows.window.findLast(
+      (item) => item.kind === "userInput" && item.origin === "realUser",
+    );
+    if (!row || row.kind !== "userInput" || !row.actions?.canEdit || !row.entityId) return;
+    // With the config read failed there is no assistant row yet; reuse the authoritative edit command to rerun the original input, keeping attachments without appending a second message.
+    const text = row.epilogueStart === undefined ? row.text : row.text.slice(0, row.epilogueStart);
+    void handleEdit(
+      { rowId: row.rowId, entityId: row.entityId },
+      text,
+      row.attachments,
+      "preserve",
+      row.conversationQuotes,
+    ).catch((error: unknown) => {
+      logger.warn("[v4-pane] retry-after-config-read-failure failed", { error });
+    });
+  }, [handleEdit, retryActionsEnabled]);
+  useEffect(() => {
+    setSendSubmissionError(null);
+    setDismissedModelUnavailableKey(null);
+  }, [sessionId]);
+  const handleDismissComposerError = useCallback(() => composerBanner?.dismiss(), [composerBanner]);
+  // A remote workspace's model catalog comes from the remote Registry; after a local config save, Provisioning pushes it down automatically,
+  // so the missing-model banner only switches wording; configure/upgrade actions still point at the local machine.
+  const modelConfigTarget: ChatErrorBannerModelConfigTarget = isRemoteWorkspaceIdentity(
+    workspaceIdentity ?? "",
+  )
+    ? "remote"
+    : "local";
   const handleOpenModelSettings = useCallback(() => {
     setPendingSettingsSectionIntent("modelProvider");
     openSettingsTab();
@@ -4877,9 +5968,14 @@ export function SessionPane({
       sessionId,
     );
     if (productTurnIds.length === 0 || !shareTitle.trim()) return;
+    const ttlMs = resolveConversationSharePublishTtlMs(
+      shareDraft.ttlMs,
+      sharePreflightMetaRef.current.ttlOptions,
+    );
     const attemptKey = JSON.stringify({
       title: shareTitle.trim(),
       accessMode: shareDraft.accessMode,
+      ttlMs: ttlMs ?? null,
       productTurnIds,
       revision: snapshot?.revision ?? null,
       logEpoch: snapshot?.logEpoch ?? null,
@@ -4933,6 +6029,7 @@ export function SessionPane({
           sessionId,
           title: shareTitle.trim(),
           accessMode: shareDraft.accessMode,
+          ...(ttlMs === undefined ? {} : { ttlMs }),
           selection: { kind: "productTurns", productTurnIds },
           clientRequestId: shareAttempt.clientRequestId,
           disclosureAcceptedAt: shareAttempt.disclosureAcceptedAt,
@@ -4964,6 +6061,11 @@ export function SessionPane({
       const messageId =
         resolvedMessageId === "conversationShare.publishFailed" ? undefined : resolvedMessageId;
       updateShareDockState(sessionId, {
+        attempt: retainConversationShareAttemptAfterFailure(
+          shareAttempt,
+          details.code,
+          details.rejection?.rule,
+        ),
         error:
           details.issues && details.issues.length > 0
             ? {
@@ -4975,6 +6077,7 @@ export function SessionPane({
                 operationId,
                 status: details.status,
                 code: details.code,
+                rejection: details.rejection,
               }
             : {
                 issues: [
@@ -4990,7 +6093,11 @@ export function SessionPane({
                 operationId,
                 status: details.status,
                 code: details.code,
+                rejection: details.rejection,
                 messageId,
+                ...(details.retryAfterMs === undefined
+                  ? {}
+                  : { retryAfterSeconds: Math.ceil(details.retryAfterMs / 1000) }),
               },
       });
       logger.warn("[conversation-share] session publish failed", {
@@ -5006,6 +6113,7 @@ export function SessionPane({
         ...(details.diagnostics === undefined ? {} : { diagnostics: details.diagnostics }),
         ...(details.status === undefined ? {} : { status: details.status }),
         ...(details.code === undefined ? {} : { code: details.code }),
+        ...(details.rejection ? { rejection: details.rejection } : {}),
         ...(details.requestId === undefined ? {} : { requestId: details.requestId }),
       });
     } finally {
@@ -5027,12 +6135,16 @@ export function SessionPane({
     workspacePath,
   ]);
 
-  const handleCopyPublishedShare = useCallback(() => {
-    if (!publishedShareUrl || !navigator.clipboard?.writeText) return;
-    void navigator.clipboard.writeText(publishedShareUrl).then(
-      () => toast(intl.formatMessage({ id: "conversationShare.copySucceeded" })),
-      () => toast(intl.formatMessage({ id: "conversationShare.copyFailed" })),
-    );
+  const handleCopyPublishedShare = useCallback(async () => {
+    if (!publishedShareUrl || !navigator.clipboard?.writeText) return false;
+    try {
+      await navigator.clipboard.writeText(publishedShareUrl);
+      toast(intl.formatMessage({ id: "conversationShare.copySucceeded" }));
+      return true;
+    } catch {
+      toast(intl.formatMessage({ id: "conversationShare.copyFailed" }));
+      return false;
+    }
   }, [intl, publishedShareUrl]);
 
   const handleOpenPublishedShare = useCallback(() => {
@@ -5055,36 +6167,12 @@ export function SessionPane({
 
   const handleShareCancel = useCallback(() => {
     if (sharePublishing || !sessionId) return;
-    finishShare(sessionId);
-  }, [finishShare, sessionId, sharePublishing]);
+    closeShare(sessionId);
+  }, [closeShare, sessionId, sharePublishing]);
 
-  const handleShareNext = useCallback(() => {
-    if (sharePublishing || !sessionId) return;
-    if (
-      sharePreflight.status === "idle" ||
-      sharePreflight.status === "checking" ||
-      sharePreflight.status === "stale" ||
-      ("blockingIssues" in sharePreflight && sharePreflight.blockingIssues.length > 0)
-    ) {
-      return;
-    }
-    // Preflight warnings already surface via the selection dock's status entry; shareWarnings takes only the final published result,
-    // keeping not-yet-published confirmations free of share-completed copy.
-    updateShareDockState(sessionId, { error: null });
-    goToShareConfiguration(sessionId);
-  }, [goToShareConfiguration, sessionId, sharePreflight, sharePublishing, updateShareDockState]);
-
-  const handleShareSelectAll = useCallback(() => {
-    if (!sessionId) return;
-    setAllShareRowsSelected(sessionId, true);
-    updateShareDockState(sessionId, { disclosureAccepted: false, error: null });
-  }, [sessionId, setAllShareRowsSelected, updateShareDockState]);
-
-  const handleShareDeselectAll = useCallback(() => {
-    if (!sessionId) return;
-    setAllShareRowsSelected(sessionId, false);
-    updateShareDockState(sessionId, { disclosureAccepted: false, error: null });
-  }, [sessionId, setAllShareRowsSelected, updateShareDockState]);
+  const handleConfirmShareSelection = useCallback(() => {
+    if (!sharePublishing && sessionId) confirmShareSelection(sessionId);
+  }, [confirmShareSelection, sessionId, sharePublishing]);
 
   const handleDismissShareError = useCallback(() => {
     if (sessionId) updateShareDockState(sessionId, { error: null });
@@ -5099,9 +6187,8 @@ export function SessionPane({
       // Remove by product-turn identity for the whole turn: the service issue already carries productTurnId,
       // so do not index the UI's per-query list by turnOrdinal (the two numberings drift).
       deselectShareProductTurn(sessionId, productTurnId);
-      updateShareDockState(sessionId, { disclosureAccepted: false, error: null });
     },
-    [deselectShareProductTurn, sessionId, updateShareDockState],
+    [deselectShareProductTurn, sessionId],
   );
 
   const handleShareTitleChange = useCallback(
@@ -5132,6 +6219,17 @@ export function SessionPane({
     [sessionId, setShareAccessMode, updateShareDockState],
   );
 
+  const handleShareTtlChange = useCallback(
+    (ttlMs: number) => {
+      if (!sessionId) return;
+      // TTL never changes the published content, so the sensitive-info confirmation stays; only the
+      // old-input-bound result and error are cleared.
+      setShareTtlMs(sessionId, ttlMs);
+      updateShareDockState(sessionId, { publishedShareUrl: null, error: null, warnings: null });
+    },
+    [sessionId, setShareTtlMs, updateShareDockState],
+  );
+
   // Inline callbacks would re-render the memoized confirm dock on every render; depend on the current session so a switch never writes back to the old one.
   const handleShareDisclosureAcceptedChange = useCallback(
     (accepted: boolean) => {
@@ -5142,25 +6240,33 @@ export function SessionPane({
     [sessionId, updateShareDockState],
   );
 
-  const handleShareBack = useCallback(() => {
+  const handleEditShareSelection = useCallback(() => {
     if (sharePublishing || publishedShareUrl || !sessionId) return;
     updateShareDockState(sessionId, { error: null });
-    goToShareSelection(sessionId);
-  }, [goToShareSelection, publishedShareUrl, sessionId, sharePublishing, updateShareDockState]);
+    beginShareSelection(sessionId);
+  }, [beginShareSelection, publishedShareUrl, sessionId, sharePublishing, updateShareDockState]);
 
   const handleShareConfirm = useCallback(() => {
-    if (!shareDisclosureAccepted) return;
+    if (
+      !shareDisclosureAccepted ||
+      shareSelectionPanelVisible ||
+      sharePreflight.status !== "ready" ||
+      sharePreflight.blockingIssues.length > 0
+    )
+      return;
     void handleConfirmShareDisclosure();
-  }, [handleConfirmShareDisclosure, shareDisclosureAccepted]);
+  }, [
+    handleConfirmShareDisclosure,
+    shareDisclosureAccepted,
+    shareSelectionPanelVisible,
+    sharePreflight,
+  ]);
 
   const handleShareSelectionToggle = useCallback(
     (rowId: number) => {
       if (sessionId) toggleShareRow(sessionId, rowId);
-      if (sessionId) {
-        updateShareDockState(sessionId, { disclosureAccepted: false, error: null });
-      }
     },
-    [sessionId, toggleShareRow, updateShareDockState],
+    [sessionId, toggleShareRow],
   );
 
   const handleShareSelectionInspect = useCallback(
@@ -5185,7 +6291,20 @@ export function SessionPane({
       commandId: recoverableCommand.commandId,
     });
     if (!replay) return;
-    void dispatchCommand(replay.type, replay.payload, replay.sessionId, replay.baseRevision)
+    void dispatchCommand(
+      replay.type,
+      replay.payload,
+      replay.sessionId,
+      replay.baseRevision,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      replay.clientContext?.projectId,
+      replay.clientContext?.sessionCreateSource,
+      undefined,
+      replay.clientContext?.taskGroupId,
+    )
       .then((ack) => {
         if (
           replay.type === "createSession" &&
@@ -5206,11 +6325,11 @@ export function SessionPane({
             );
             return;
           }
-          handleDraftSessionCreated(
+          return handleDraftSessionCreated(
             ack.result.sessionId,
-            replay.clientContext?.groupedDraftTask,
             replay.clientContext?.sessionCreateSource,
             replay.payload.firstInput ? ack.commandId : undefined,
+            replay.clientContext?.taskGroupId,
           );
         }
       })
@@ -5222,43 +6341,170 @@ export function SessionPane({
 
   // The subagent side child tab is an observer view; reusing the plain SessionPane while
   // still creating the composer would suggest users can keep typing into the child session.
+  const showQuotaBanner =
+    quotaBanner.state.visible &&
+    !quotaBanner.dismissed &&
+    (!projectedComposerError || quotaBanner.takesOverError || quotaBanner.state.blocksSubmit);
+  const statusCapsules = !isDraft ? (
+    <ConversationStatusPanel
+      workspacePath={workspacePath}
+      gitCwd={sessionCwd}
+      workspaceIdentity={workspaceIdentity}
+      gitSummary={gitSummary}
+      gitDirtyFileCount={gitDirtyFileCount}
+      gitWorktreeReviewSourceId={gitWorktreeReviewSourceId}
+      gitWorktreeChangeSummary={gitWorktreeChangeSummary}
+      activeTaskChangeSummary={activeTaskChangeSummary}
+      goal={selectionSideChat ? null : (snapshot?.goal ?? null)}
+      plan={snapshot?.plan ?? null}
+      backgroundWorks={snapshot?.backgroundWorks ?? []}
+      runningSubagents={subagents.running}
+      endedSubagents={subagents.ended}
+      completedActivityCount={snapshot?.completedActivityCount}
+      activitySummaryDismissed={snapshot?.activitySummaryDismissed}
+      workflowRuns={snapshot?.workflowRuns?.runs ?? []}
+      endedSubagentCount={subagents.endedTotal}
+      rootSessionId={rootSessionId ?? sessionId ?? undefined}
+      parentSessionId={sessionId ?? undefined}
+      onRefreshGit={onRefreshGit}
+      onOpenGitReview={onOpenGitReview}
+      onPauseGoal={
+        !readOnly && !selectionSideChat && snapshot?.availability.pauseGoal.allowed
+          ? handlePauseGoal
+          : undefined
+      }
+      onResumeGoal={
+        !readOnly && !selectionSideChat && snapshot?.availability.resumeGoal.allowed
+          ? handleResumeGoal
+          : undefined
+      }
+      onOpenBackgroundBash={
+        onOpenBackgroundBash && sessionId
+          ? (work) =>
+              onOpenBackgroundBash({
+                workspacePath,
+                workspaceIdentity: workspaceIdentity ?? undefined,
+                remoteSessionId: remoteSessionId ?? undefined,
+                rootSessionId: rootSessionId ?? sessionId,
+                sessionId,
+                workId: work.workId,
+                title: work.title,
+              })
+          : undefined
+      }
+      onCancelBackgroundWork={readOnly || runtimeOffline ? undefined : handleCancelBackgroundWork}
+      onStopSubagent={readOnly || runtimeOffline ? undefined : handleStopSubagent}
+      timersPaused={runtimeOffline}
+      pendingSubagentStops={panelPendingSubagentStops}
+      onOpenSubagentSession={onOpenSubagentSession ? handleOpenSubagentSession : undefined}
+      onOpenSubagentDirectory={
+        onOpenSubagentDirectory && !compactForRemoteControl
+          ? handleOpenSubagentDirectory
+          : undefined
+      }
+      onOpenWorkflowRun={
+        onOpenWorkflowRun && sessionId ? handleOpenWorkflowRunFromPanel : undefined
+      }
+      endedWorkflowRunCount={endedWorkflowRunCount}
+      onOpenWorkflowRunDirectory={
+        onOpenWorkflowRunDirectory && !compactForRemoteControl
+          ? handleOpenWorkflowRunDirectoryFromPanel
+          : undefined
+      }
+    />
+  ) : null;
+
+  const pendingGuideProjection = snapshot ? projectPendingGuideQueue(snapshot.queue) : null;
+  // A child returning null does not make the React element falsy; the same visible queue gates both the
+  // content and the blocking-state outer spacing.
+  const visibleQueue = pendingGuideProjection?.visibleQueue ?? snapshot?.queue;
+  const queueNode =
+    sessionId && visibleQueue && visibleQueue.items.length > 0 ? (
+      <ConversationQueuePanel
+        key="conversation-queue"
+        queue={visibleQueue}
+        onDeleteItem={handleDeleteQueueItem}
+        onEditItem={composerEdit.beginQueueItemEdit}
+        pendingEditQueueItemId={composerEdit.pendingLockQueueItemId}
+        editorId={composerEdit.editorId}
+        activeEditQueueItemId={
+          composerEdit.editSession?.target.kind === "queueItem"
+            ? composerEdit.editSession.target.queueItemId
+            : null
+        }
+        activeEditLockConfirmed={composerEdit.editSession?.lockConfirmed ?? false}
+        onReleaseEditLock={composerEdit.releaseQueueItemEditLock}
+        onFocusEditInComposer={composerEdit.requestEditFocus}
+        onSendNow={handleSendQueuedNow}
+        onMoveItem={handleReorderQueueItem}
+        onResume={handleResumeQueue}
+      />
+    ) : null;
   const composerNode = readOnly ? null : (
     <ConversationComposer
+      statusContent={showQuotaBanner ? null : statusCapsules}
+      queueContent={blockingInteractionId ? null : queueNode}
       key="conversation-composer"
       // The snapshot still serves usage, routing, and run state; the toolbar mode/model merely reflect the Composer Draft below.
       snapshot={snapshot}
+      inputPending={state.optimisticCommands.some((command) =>
+        requiresAcceptedInputProjection(command.type),
+      )}
+      lifecycle={state.lifecycle}
       sessionId={sessionId}
+      selectionCommentEnabled={selectionCommentSupported}
       // The draft taskId is still null, but prewarm already owns a separate AgentRuntime.
-      // Hand the Skill catalog only the effective id, so the UI does not scan skills the prewarm runtime has yet to load.
-      skillCatalogSessionId={effectiveSessionId}
+      // Hand the Skill catalog only the effective id, so the UI does not scan skills the prewarm runtime has yet to load.      skillCatalogSessionId={effectiveSessionId}
+      pluginUiSessionId={effectiveSessionId}
       draftMode={isDraft}
       draftConfig={draftConfig}
       composerDraft={composerDraft}
+      composerDraftScopeToken={composerDraftScopeToken}
+      rootDraftScopeKey={composerScopeKey(newTaskComposerScope)}
       replaceComposerDraft={replaceComposerDraft}
-      submissionReady={composerSubmissionReady}
+      modelSelectionPending={modelSelectionPending}
+      submissionReady={
+        draftProjectReady &&
+        composerSubmissionReady &&
+        runtimeReady &&
+        !recoveringDraft &&
+        !modelSelectionPending
+      }
+      stageComposerContent={stageComposerContent}
+      captureComposerContentLifecycleCommit={captureComposerContentLifecycleCommit}
+      captureComposerSubmissionDraftTransaction={captureComposerSubmissionDraftTransaction}
       updateComposerContent={updateComposerContent}
+      persistComposerContent={persistComposerContent}
       createSubmissionFromComposer={createSubmissionFromComposer}
       telemetryDraftConfig={telemetryDraftConfig}
-      contextHeader={isDraft ? draftComposerHeader : undefined}
+      // The floating full-view window defaults to a bare composer: the draft project bar stays out of it; pick a project from the conversation tab.
+      contextHeader={isDraft && !isFloatingPresentation ? draftComposerHeader : undefined}
       centered={isDraft}
+      layout={isFloatingPresentation ? "inline" : "stacked"}
+      workingDurationMs={
+        floatingTurnRunning ? floatingLatestTurnSummary?.workDurationMs : undefined
+      }
       blockingRequestId={blockingInteractionId}
       listenAddToChatEvents={focused}
       externalTextInsertRequest={focused && sessionId === null ? composerTextInsertRequest : null}
       onExternalTextInsertApplied={handleExternalTextInsertApplied}
       autoFocusEnabled={focused}
+      ownsKeyboardShortcut={ownsComposerKeyboardShortcut}
       disabled={
         connecting ||
         draftRuntimeRebuilding ||
-        queueEditActiveForCurrentComposer ||
+        composerEdit.pendingLockQueueItemId !== null ||
         quotaBanner.state.blocksSubmit
       }
       isWebRemoteControl={compactForRemoteControl}
       workspacePath={workspacePath}
       workspaceIdentity={workspaceIdentity}
+      worktreeCwd={sessionWorktreeRoot ? sessionCwd : undefined}
       remoteSessionId={remoteSessionId ?? undefined}
-      modelSelectionView={modelSelectionView}
+      modelSelectionView={modelSelectionDisplayView}
       modelSelectionState={modelSelectionRead.state}
       modelSelectionReload={modelSelectionRead.reload}
+      modelSelectionRefresh={modelSelectionRead.refresh}
       attachmentSessionId={effectiveSessionId}
       attachmentPut={attachmentPut}
       onRuntimeRestart={onRuntimeRestart}
@@ -5271,49 +6517,65 @@ export function SessionPane({
       highspeedActivationCardId={highspeedActivationCardId}
       onHighspeedActivationApplied={handleHighspeedActivationApplied}
       onDraftStateChange={handleComposerDraftStateChange}
-      composerRestoreRequest={composerRestoreRequest}
-      onComposerRestoreApplied={handleComposerRestoreApplied}
+      onTextChange={handleComposerTextChange}
+      onSubmissionSettled={handleComposerSubmissionSettled}
+      draftScopeId={composerEditScopeId}
+      editFocusRequest={composerEdit.editSession?.focusRequest ?? 0}
+      editSubmitRequest={composerEditSubmitRequest}
+      editBar={
+        composerEdit.editSession ? (
+          <ComposerEditBar
+            target={composerEdit.editSession.target}
+            invalidReason={composerEdit.invalidReason}
+            workspaceRewind={composerEdit.editSession.workspaceRewind}
+            submitting={state.optimisticCommands.some(
+              (command) => command.type === "editUserQuery" || command.type === "editQueueItem",
+            )}
+            onRewindWorkspace={handleComposerEditRewindWorkspace}
+            onCancel={composerEdit.cancelEdit}
+          />
+        ) : undefined
+      }
       onStop={handleStopFromButton}
       onSelectModel={handleSelectModel}
       onSelectThought={handleSelectThought}
       onSwitchMode={handleSwitchMode}
-      onOpenRunningBackgroundWorks={
-        sessionId && runningBackgroundWorkCount > 0 ? handleOpenRunningBackgroundWorks : undefined
-      }
-      backgroundWorkOpenTarget={soleRunningWorkflowRunTarget ? "workflow-run" : "panel"}
-      // After the parent turn ends, the subagents.running catalog projection can briefly lag the still-running
-      // backgroundWorks; reading the catalog directly hides the agent entry early. Reuse the status panel's count after its
-      // childSessionId-precise fallback so both entries share one running-state truth.
-      runningSubagentCount={runningAgentCount}
       onRecoverCustomModelSelection={handleRecoverCustomModelSelection}
       onSendCompressionCommand={handleSendCompressionCommand}
+      modelGuide={modelGuide}
       error={composerError}
       onDismissError={handleDismissComposerError}
+      onRetryInitialization={handleRetrySubscribe}
+      onRetryError={retryConfigReadEnabled ? handleRetryConfigRead : undefined}
       onOpenModelSettings={handleOpenModelSettings}
       onOpenModelUpgrade={handleOpenModelUpgrade}
+      modelConfigTarget={modelConfigTarget}
       onOpenCodeViewer={onOpenCodeViewer}
       suppressGoalCommands={selectionSideChat}
       appSlashCommands={appSlashCommands}
       onDropTargetControllerChange={handleDropTargetControllerChange}
     />
   );
-  const pendingGuideProjection = snapshot ? projectPendingGuideQueue(snapshot.queue) : null;
-  const conversationBottomDockContent = readOnly ? null : shareActive && sessionId ? (
-    shareInSelectionStage ? (
-      <ConversationShareSelectionDock
-        selectedCount={selectedShareRowIds.size}
-        totalCount={eligibleShareItems.length}
-        pending={sharePublishing}
+  const sharePreflightContent = useMemo(
+    () => (
+      <ConversationSharePreflightStatus
         preflight={sharePreflight}
-        onCancel={handleShareCancel}
-        onNext={handleShareNext}
-        onSelectAll={handleShareSelectAll}
-        onDeselectAll={handleShareDeselectAll}
         onDeselectTurn={handleDeselectShareTurn}
         onRetryPreflight={retrySharePreflight}
       />
-    ) : publishedShareUrl ? (
+    ),
+    [sharePreflight, handleDeselectShareTurn, retrySharePreflight],
+  );
+  const handleSelectAllShareRows = useCallback(
+    (selected: boolean) => {
+      if (sessionId) setAllPendingShareRows(sessionId, selected);
+    },
+    [sessionId, setAllPendingShareRows],
+  );
+  const sharePopoverContent =
+    readOnly || !sessionId ? null : publishedShareUrl ? (
       <ConversationShareSuccessDock
+        url={publishedShareUrl}
         title={shareTitle}
         warnings={shareWarnings}
         onOpen={handleOpenPublishedShare}
@@ -5322,10 +6584,23 @@ export function SessionPane({
       />
     ) : (
       <ConversationShareConfirmationDock
+        preflightChecking={
+          sharePreflight.status === "checking" ||
+          sharePreflight.status === "stale" ||
+          (sharePreflight.status === "idle" && preflightShareProductTurnIds.length > 0)
+        }
+        selectionEditing={shareSelectionPanelVisible}
+        publishDisabled={
+          sharePreflight.status !== "ready" || sharePreflight.blockingIssues.length > 0
+        }
+        preflightContent={sharePreflightContent}
         selectedCount={selectedShareProductTurnIds.length}
         totalCount={eligibleShareProductTurnIds.length}
         title={shareTitle}
         accessMode={shareDraft?.accessMode ?? DEFAULT_CONVERSATION_SHARE_ACCESS_MODE}
+        ttlOptions={sharePreflightMetaRef.current.ttlOptions}
+        ttlMs={shareDraft?.ttlMs ?? null}
+        onTtlChange={handleShareTtlChange}
         progressLabel={intl.formatMessage({
           id:
             shareProgress === "uploading"
@@ -5349,15 +6624,27 @@ export function SessionPane({
         disclosureAccepted={shareDisclosureAccepted}
         onDisclosureAcceptedChange={handleShareDisclosureAcceptedChange}
         onCancel={handleShareCancel}
-        onBack={handleShareBack}
+        onEditSelection={handleEditShareSelection}
         onConfirm={handleShareConfirm}
       />
-    )
+    );
+  // A stale directory still blocks input; the host's existing reason is placed back into the original input -- the pane never probes or restores the directory itself.
+  const conversationBottomDockContent = readOnly ? (
+    <>
+      <ComposerStatusRow key={sessionId}>{statusCapsules}</ComposerStatusRow>
+      {readOnlyReason ? (
+        <div
+          role="status"
+          data-testid="v4-workspace-readonly-notice"
+          className="w-full min-w-0 break-words rounded-xl border border-border bg-surface px-4 py-3 text-ui-base text-foreground-subtle"
+        >
+          {readOnlyReason}
+        </div>
+      ) : null}
+    </>
   ) : (
     <>
-      {quotaBanner.state.visible &&
-      !quotaBanner.dismissed &&
-      (!projectedComposerError || quotaBanner.takesOverError || quotaBanner.state.blocksSubmit) ? (
+      {showQuotaBanner ? (
         <ConversationQuotaBanner
           state={quotaBanner.state}
           onShown={quotaBanner.markShown}
@@ -5372,6 +6659,7 @@ export function SessionPane({
           onDismiss={quotaBanner.dismiss}
         />
       ) : null}
+      {runtimeExitBanner}
       {recoverableCommand ? (
         <PendingCommandRecoveryBanner
           entry={recoverableCommand}
@@ -5381,34 +6669,13 @@ export function SessionPane({
           onDismiss={handleDismissPendingRecovery}
         />
       ) : null}
-      {sessionId && snapshot?.workspaceHookAdmission ? (
-        <WorkspaceHookPendingBanner
-          sessionId={sessionId}
-          workspacePath={workspacePath}
-          workspaceIdentity={workspaceIdentity}
-          admission={snapshot.workspaceHookAdmission}
-        />
-      ) : null}
-      {sessionId && snapshot ? (
-        <ConversationQueuePanel
-          key="conversation-queue"
-          queue={pendingGuideProjection?.visibleQueue ?? snapshot.queue}
-          onDeleteItem={handleDeleteQueueItem}
-          onEditItem={handleEditQueueItem}
-          pendingEditQueueItemId={
-            queueEditActiveForCurrentComposer ? queueEditOperation.queueItemId : null
-          }
-          onSendNow={handleSendQueuedNow}
-          onMoveItem={handleReorderQueueItem}
-          onResume={handleResumeQueue}
-        />
-      ) : null}
       {/* Bugfix: v4 permission/question wait states are runtime-blocking interactions and must share the composer's
           timeline bottom dock; rendering outside SessionPane breaks the main-column width and crowds the lower half. */}
-      {sessionId && snapshot ? (
+      {effectiveSessionId && snapshot?.sessionId === effectiveSessionId ? (
         <V4InteractionDialogs
           key="conversation-interactions"
-          sessionId={sessionId}
+          resolveRecentScope={resolveRecentScope}
+          sessionId={effectiveSessionId}
           workspacePath={workspacePath}
           workspaceIdentity={workspaceIdentity}
           remoteSessionId={remoteSessionId ?? undefined}
@@ -5420,9 +6687,29 @@ export function SessionPane({
           }
         />
       ) : null}
+      {/* A blocking interaction hides only the editor; the queue is accepted input and must stay
+          manageable. Standalone, it cancels the queue-to-composer negative margin without changing
+          ownership of the command or data. */}
+      {blockingInteractionId && queueNode ? <div className="pb-7">{queueNode}</div> : null}
       {composerNode}
+      {composerEdit.editSession?.conflictPreview ? (
+        <ConversationFileRewindDialog
+          variant="editConflict"
+          open
+          onOpenChange={handleComposerEditConflictOpenChange}
+          preview={composerEdit.editSession.conflictPreview}
+          previewLoading={false}
+          applying={false}
+          error={null}
+          onApply={() => {}}
+          onConversationOnly={handleComposerEditConflictConversationOnly}
+        />
+      ) : null}
       {/* Office mode shows proactive task suggestions; coding mode keeps the original compact scenario entry. */}
-      {isDraft && (!isOfficeMode || sharedSettings?.proactiveSuggestionsEnabled === true) ? (
+      {/* The floating full-view window exposes the composer only; draft suggestions never enter it. */}
+      {isDraft &&
+      !isFloatingPresentation &&
+      (!isOfficeMode || sharedSettings?.proactiveSuggestionsEnabled === true) ? (
         <ConversationDraftSuggestedPromptsContainer
           className={isOfficeMode ? "mt-4" : "mt-6"}
           proactive={isOfficeMode}
@@ -5440,11 +6727,11 @@ export function SessionPane({
       ) : null}
     </>
   );
-  // Plugin ui/message images use the same v4 attachmentPut as pasted screenshots; drafts (no sessionId) have no plugin UI.
+  // Plugin UI images share the effective session with draft attachments; a first-send promotion does not migrate them.
   const pluginUiUploadAttachment = useCallback(
     async (input: { fileName: string; mime: string; dataBase64: string }) => {
-      if (!sessionId) throw new Error("Plugin UI attachments need an open session");
-      const { ref } = await attachmentPut({ sessionId, ...input });
+      if (!effectiveSessionId) throw new Error("Plugin UI attachments need an open session");
+      const { ref } = await attachmentPut({ sessionId: effectiveSessionId, ...input });
       const padding = input.dataBase64.endsWith("==") ? 2 : input.dataBase64.endsWith("=") ? 1 : 0;
       return {
         ref,
@@ -5453,33 +6740,50 @@ export function SessionPane({
         bytes: Math.floor((input.dataBase64.length * 3) / 4) - padding,
       };
     },
-    [attachmentPut, sessionId],
+    [attachmentPut, effectiveSessionId],
   );
-  // Entering/leaving share mode swaps docks of different heights; share one grid cell and cross-fade with a vertical shift,
-  // avoiding a hard jump from the parent height change. prefers-reduced-motion degrades to an instant swap inside the transition component.
+  // The share dialog no longer replaces the input area, keeping the Composer and conversation scroll position stable.
   const conversationBottomDock = conversationBottomDockContent ? (
-    <ConversationBottomDockTransition mode={shareActive && sessionId ? "confirmation" : "chat"}>
+    <ConversationBottomDockTransition mode="chat">
       {conversationBottomDockContent}
     </ConversationBottomDockTransition>
   ) : null;
 
-  return (
+  const { agents: presentationAgents } = useSubagents(
+    workspacePath,
+    ZCODE_AGENT_PROVIDER,
+    workspaceIdentity,
+  );
+  const agentPresentationCapabilities = useMemo(
+    () => createAgentPresentationCapabilities(presentationAgents),
+    [presentationAgents],
+  );
+
+  const paneContent = (
     <PluginUiSessionProvider
       workspacePath={workspacePath}
       workspaceIdentity={workspaceIdentity}
       remoteSessionId={remoteSessionId}
-      sessionId={sessionId}
-      readOnly={readOnly}
+      sessionId={pluginUiRuntimeReady ? effectiveSessionId : null}
+      readOnly={readOnly || !pluginUiRuntimeReady || (sessionId === null && !focused)}
       sendText={dispatchSendText}
       uploadAttachment={pluginUiUploadAttachment}
-      projectionStore={sessionLeaseReady ? lease?.store : null}
+      projectionStore={pluginUiRuntimeReady ? lease?.store : null}
     >
       <div
+        ref={paneRef}
+        // Window-level shortcuts route by this mark into the owning conversation area (isKeyboardEventForPane)
+        data-session-pane-root=""
         data-testid={testId(TID_V4_SESSION_PANE, paneId)}
         data-session-id={sessionId ?? "draft"}
+        data-session-lifecycle={state.lifecycle?.state}
+        data-session-generation={state.lifecycle?.generation}
         data-initial-draft-provider={initialDraftConfigForDiagnostics?.provider ?? ""}
         data-initial-draft-model={initialDraftConfigForDiagnostics?.model ?? ""}
         data-projection-seq={snapshot?.seq ?? ""}
+        // Once the old panel is gone, diagnostics must still read the current session projection, never fall back to a possibly stale sidebar summary.
+        data-goal-status={snapshot?.goal?.status}
+        data-goal-objective={snapshot?.goal?.objective}
         data-running-subagent-ids={subagents.running.map((item) => item.childSessionId).join(",")}
         data-running-subagent-work-ids={(snapshot?.backgroundWorks ?? [])
           .filter((work) => work.kind === "subagent" && work.status === "running")
@@ -5511,8 +6815,6 @@ export function SessionPane({
         ) : null}
         <ConversationHeader
           title={snapshot?.meta.title ?? ""}
-          onSplitRight={onSplitRight}
-          onSplitDown={onSplitDown}
           onClosePane={onClosePane}
           workspaceBadge={workspaceBadge}
         />
@@ -5524,101 +6826,31 @@ export function SessionPane({
             compactForRemoteControl && "min-w-0",
           )}
         >
-          <ConversationShareSelectionScrim
-            visible={shareSelectionPanelVisible}
-            interactive
-            onBackdropClick={dismissShareSelectionPanel}
-          />
+          {sessionId && !compactForRemoteControl ? (
+            <ConversationSharePopover
+              key={sessionId}
+              sessionId={sessionId}
+              open={shareActive}
+              publishing={sharePublishing}
+              selecting={shareSelectionPanelVisible}
+              onClose={handleShareCancel}
+              onCancelSelection={dismissShareSelectionPanel}
+            >
+              {sharePopoverContent}
+            </ConversationSharePopover>
+          ) : null}
           <ConversationShareSelectionPanel
             visible={shareSelectionPanelVisible}
             items={shareItems}
-            selectedRowIds={selectedShareRowIds}
+            selectedRowIds={pendingShareRowIds}
+            selectedCount={pendingShareTurnCount}
+            preflight={sharePreflight}
+            onSelectAllChange={handleSelectAllShareRows}
             onToggle={handleShareSelectionToggle}
             onInspect={handleShareSelectionInspect}
+            onConfirm={handleConfirmShareSelection}
+            onCancel={dismissShareSelectionPanel}
           />
-          {shareActive &&
-          shareInSelectionStage &&
-          shareDraft?.view === "timeline" &&
-          sessionId &&
-          !compactForRemoteControl ? (
-            <ConversationShareSelectionReopenTab
-              onOpen={() => showShareSelectionPanel(sessionId)}
-            />
-          ) : null}
-          {!isDraft ? (
-            <ConversationStatusPanel
-              workspacePath={workspacePath}
-              workspaceIdentity={workspaceIdentity}
-              gitSummary={gitSummary}
-              gitDirtyFileCount={gitDirtyFileCount}
-              gitWorktreeReviewSourceId={gitWorktreeReviewSourceId}
-              gitWorktreeChangeSummary={gitWorktreeChangeSummary}
-              activeTaskChangeSummary={activeTaskChangeSummary}
-              goal={selectionSideChat ? null : (snapshot?.goal ?? null)}
-              sessionPlans={state.sessionPlans}
-              plan={snapshot?.plan ?? null}
-              backgroundWorks={snapshot?.backgroundWorks ?? []}
-              runningSubagents={subagents.running}
-              workflowRuns={snapshot?.workflowRuns?.runs ?? []}
-              endedSubagentCount={subagents.endedTotal}
-              rootSessionId={rootSessionId ?? sessionId ?? undefined}
-              parentSessionId={sessionId ?? undefined}
-              isWebRemoteControl={compactForRemoteControl}
-              isMobileViewport={isMobileTextInputViewport}
-              layoutMode={statusPanelLayout}
-              summaryPanelVariantOverride={effectiveSummaryPanelVariantOverride}
-              onVariantChange={handleSummaryPanelVariantChange}
-              terminalSectionOpen={terminalSectionOpen}
-              onTerminalSectionOpenChange={setTerminalSectionOpen}
-              agentSectionOpen={agentSectionOpen}
-              onAgentSectionOpenChange={setAgentSectionOpen}
-              workflowSectionOpen={workflowSectionOpen}
-              onWorkflowSectionOpenChange={setWorkflowSectionOpen}
-              onRefreshGit={onRefreshGit}
-              onOpenGitReview={onOpenGitReview}
-              onPauseGoal={
-                !readOnly && !selectionSideChat && snapshot?.availability.pauseGoal.allowed
-                  ? handlePauseGoal
-                  : undefined
-              }
-              onResumeGoal={
-                !readOnly && !selectionSideChat && snapshot?.availability.resumeGoal.allowed
-                  ? handleResumeGoal
-                  : undefined
-              }
-              onOpenPlanDetail={onOpenPlanDetail ? handleOpenPlanDetail : undefined}
-              onOpenBackgroundBash={
-                onOpenBackgroundBash && sessionId
-                  ? (work) =>
-                      onOpenBackgroundBash({
-                        workspacePath,
-                        workspaceIdentity: workspaceIdentity ?? undefined,
-                        remoteSessionId: remoteSessionId ?? undefined,
-                        rootSessionId: rootSessionId ?? sessionId,
-                        sessionId,
-                        workId: work.workId,
-                        title: work.title,
-                      })
-                  : undefined
-              }
-              onCancelBackgroundWork={readOnly ? undefined : handleCancelBackgroundWork}
-              onOpenSubagentSession={onOpenSubagentSession ? handleOpenSubagentSession : undefined}
-              onOpenSubagentDirectory={
-                onOpenSubagentDirectory && !compactForRemoteControl
-                  ? handleOpenSubagentDirectory
-                  : undefined
-              }
-              onOpenWorkflowRun={
-                onOpenWorkflowRun && sessionId ? handleOpenWorkflowRunFromPanel : undefined
-              }
-              endedWorkflowRunCount={endedWorkflowRunCount}
-              onOpenWorkflowRunDirectory={
-                onOpenWorkflowRunDirectory && !compactForRemoteControl
-                  ? handleOpenWorkflowRunDirectoryFromPanel
-                  : undefined
-              }
-            />
-          ) : null}
 
           {readOnly && controlLastError ? (
             <div
@@ -5630,13 +6862,26 @@ export function SessionPane({
             </div>
           ) : null}
 
-          {errored ? (
-            <SessionSubscriptionErrorPanel
-              error={state.lastError ?? intl.formatMessage({ id: "chat.error.connectionLost" })}
-              sessionId={sessionId}
-              workspacePath={workspacePath}
-              onReconnect={handleRetrySubscribe}
-            />
+          {errored && remoteAvailable ? (
+            <>
+              <SessionSubscriptionErrorPanel
+                error={state.lastError ?? intl.formatMessage({ id: "chat.error.connectionLost" })}
+                sessionId={sessionId}
+                workspacePath={workspacePath}
+                onReconnect={handleRetrySubscribe}
+                reconnectLabel={
+                  state.lifecycle?.state === "faulted"
+                    ? intl.formatMessage({ id: "taskList.recoverWorkspace" })
+                    : undefined
+                }
+              />
+              {/* The error panel replaces the timeline and its bottom area; the cause banner must follow it, or a
+                  failed reconnect loses its explanation. It stays at the pane bottom: the top-right corner holds
+                  the floating status capsule, which would cover the banner's dismiss button. */}
+              {runtimeExitBanner ? (
+                <div className="mx-auto w-full max-w-2xl shrink-0 px-4">{runtimeExitBanner}</div>
+              ) : null}
+            </>
           ) : (
             <SessionPluginReferenceIconBoundary
               enabled={pluginReferenceIconsEnabled}
@@ -5650,118 +6895,133 @@ export function SessionPane({
                 workspacePath={workspacePath}
                 workspaceIdentity={workspaceIdentity}
               >
-                <ConversationTimeline
-                  compactForRemoteControl={compactForRemoteControl}
-                  scrollToBottomActionRef={timelineScrollToBottomRef}
-                  scrollToQueryActionRef={timelineScrollToQueryRef}
-                  selectionPanelLayoutContainerRef={conversationLayoutContainerRef}
-                  rows={timelineSnapshot?.rows.window ?? []}
-                  pendingGuides={timelineSnapshot ? pendingGuideProjection?.pendingGuides : []}
-                  apiRetry={timelineSnapshot?.control.apiRetry ?? null}
-                  totalCount={timelineSnapshot?.rows.totalCount ?? 0}
-                  sessionKey={sessionId ?? "draft"}
-                  scrollMemoryKey={timelineScrollMemoryKey}
-                  rowContext={rowContext}
-                  onFork={forkActionsEnabled ? handleFork : undefined}
-                  onRetry={retryActionsEnabled ? handleRetry : undefined}
-                  onFeedbackChange={
-                    !readOnly && !selectionSideChat && sessionId
-                      ? handleAssistantFeedback
-                      : undefined
-                  }
-                  onEdit={editActionsEnabled ? handleEdit : undefined}
-                  canLoadOlder={timelineSnapshot ? hasOlderRows(timelineSnapshot) : false}
-                  loadingOlder={timelineSnapshot ? state.loadingOlder : false}
-                  onLoadOlder={handleLoadOlder}
-                  onLoadAllOlder={handleLoadAllOlder}
-                  turnNavigatorDirectoryRevision={state.turnNavigatorDirectoryRevision}
-                  bottomDock={conversationBottomDock}
-                  hideTurnNavigator={
-                    shareActive && shareInSelectionStage && !compactForRemoteControl
-                  }
-                  backgroundScrollLocked={resolveConversationShareBackgroundScrollLocked({
-                    partialShareActive: shareActive,
-                    stage: shareDraft?.stage ?? "selection",
-                    view: shareDraft?.view,
-                  })}
-                  headerSlot={
-                    // unsupportedRowCount opens this gate too: when this build skips every row of the copy, rows is empty
-                    // but the read-only block must stay to show the update-required notice -- the whole block must not vanish.
-                    importedShare &&
-                    (importedShare.rows.length > 0 || importedShare.unsupportedRowCount > 0) ? (
-                      <ConversationShareImportNotice
-                        rows={importedShare.rows}
-                        unsupportedRowCount={importedShare.unsupportedRowCount}
-                        artifactNames={importedShareArtifactNames}
-                        artifactWorkspaceRelativePaths={importedShareArtifactWorkspaceRelativePaths}
-                        workspacePath={workspacePath}
-                        {...(workspaceIdentity ? { workspaceIdentity } : {})}
-                        {...(remoteSessionId ? { workspaceRemoteSessionId: remoteSessionId } : {})}
-                        locale={locale}
-                        theme={theme}
-                        codePreviewSettings={codePreviewSettings}
-                        onOpenShareUrl={onOpenBrowserUrl ? handleOpenImportedShareUrl : undefined}
-                        onOpenFileLink={onOpenFileLink}
-                        onOpenCodeViewer={onOpenCodeViewer}
-                      />
-                    ) : null
-                  }
-                  emptyState={
-                    isDraft ? (
-                      <div data-testid={TID_CHAT_EMPTY} className="w-full">
-                        <ConversationDraftEmptyState
-                          compactForRemoteControl={compactForRemoteControl}
+                <ForkDestinationContext.Provider value={forkDestinationValue}>
+                  <ConversationTimeline
+                    compactForRemoteControl={compactForRemoteControl}
+                    scrollToBottomActionRef={timelineScrollToBottomRef}
+                    scrollToQueryActionRef={timelineScrollToQueryRef}
+                    selectionPanelLayoutContainerRef={conversationLayoutContainerRef}
+                    rows={timelineRows?.window ?? []}
+                    pendingGuides={timelineSnapshot ? pendingGuideProjection?.pendingGuides : []}
+                    apiRetry={timelineSnapshot?.control.apiRetry ?? null}
+                    totalCount={timelineRows?.totalCount ?? 0}
+                    sessionKey={sessionId ?? "draft"}
+                    scrollMemoryKey={timelineScrollMemoryKey}
+                    rowContext={rowContext}
+                    onFork={forkActionsEnabled ? handleFork : undefined}
+                    onRetry={retryActionsEnabled ? handleRetry : undefined}
+                    onFeedbackChange={
+                      !readOnly && !selectionSideChat && sessionId
+                        ? handleAssistantFeedback
+                        : undefined
+                    }
+                    onEdit={editActionsEnabled ? composerEdit.beginUserQueryEdit : undefined}
+                    canLoadOlder={
+                      !state.editPresentation && timelineSnapshot
+                        ? hasOlderRows(timelineSnapshot)
+                        : false
+                    }
+                    loadingOlder={timelineSnapshot ? state.loadingOlder : false}
+                    onLoadOlder={handleLoadOlder}
+                    onLoadAllOlder={state.editPresentation ? undefined : handleLoadAllOlder}
+                    turnNavigatorDirectoryRevision={state.turnNavigatorDirectoryRevision}
+                    bottomDock={conversationBottomDock}
+                    hideTurnNavigator={shareSelectionPanelVisible && !compactForRemoteControl}
+                    backgroundScrollLocked={false}
+                    headerSlot={
+                      // unsupportedRowCount opens this gate too: when this build skips every row of the
+                      // copy, rows is empty but the read-only block must stay to show the update-required
+                      // notice -- the whole block must not vanish.
+                      importedShare &&
+                      (importedShare.rows.length > 0 || importedShare.unsupportedRowCount > 0) ? (
+                        <ConversationShareImportNotice
+                          rows={importedShare.rows}
+                          contentBlocks={importedShare.contentBlocks}
+                          unsupportedRowCount={importedShare.unsupportedRowCount}
+                          artifactNames={importedShareArtifactNames}
+                          artifactWorkspaceRelativePaths={
+                            importedShareArtifactWorkspaceRelativePaths
+                          }
+                          workspacePath={workspacePath}
+                          {...(workspaceIdentity ? { workspaceIdentity } : {})}
+                          {...(remoteSessionId
+                            ? { workspaceRemoteSessionId: remoteSessionId }
+                            : {})}
+                          locale={locale}
+                          theme={theme}
+                          codePreviewSettings={codePreviewSettings}
+                          onOpenShareUrl={onOpenBrowserUrl ? handleOpenImportedShareUrl : undefined}
+                          onOpenFileLink={onOpenFileLink}
+                          onOpenCodeViewer={onOpenCodeViewer}
                         />
-                      </div>
-                    ) : null
-                  }
-                  centerEmptyStateWithDock={isDraft}
-                  compactEmptyStateWithDock={compactForRemoteControl}
-                  summaryPanelLayout={statusPanelLayout}
-                  conversationFindQuery={!isDraft && focused ? conversationFindQuery : ""}
-                  conversationFindActiveIndex={
-                    !isDraft && focused ? conversationFindActiveIndex : -1
-                  }
-                  conversationFindNavigationRequestId={
-                    !isDraft && focused ? conversationFindNavigationRequestId : 0
-                  }
-                  onConversationFindMatchStateChange={
-                    !isDraft && focused ? onConversationFindMatchStateChange : undefined
-                  }
-                  searchResultHighlightRequest={isDraft ? null : searchResultHighlightRequest}
-                  onSearchResultHighlightDone={onSearchResultHighlightDone}
-                  sessionPhase={isDraft ? undefined : snapshot?.control.phase}
-                  shareSelection={
-                    shareActive &&
-                    shareInSelectionStage &&
-                    shareDraft?.view === "timeline" &&
-                    !compactForRemoteControl &&
-                    sessionId
-                      ? {
-                          eligibleRowIds: eligibleShareRowIds,
-                          selectedRowIds: selectedShareRowIds,
-                          onToggle: handleShareSelectionToggle,
-                        }
-                      : undefined
-                  }
-                  selectionActions={
-                    !isDraft &&
-                    sessionId &&
-                    !readOnly &&
-                    !selectionSideChat &&
-                    !isMobileTextInputViewport
-                      ? {
-                          enabled: resolveConversationSelectionTooltipEnabled({
-                            selectionActionsEnabled: focused && !blockingInteractionId,
-                            partialShareActive: shareActive,
-                          }),
-                          sideActionDisabled: selectionSideActionBlocked,
-                          onAddToCurrentTask: handleAddSelectionToCurrentTask,
-                          onAskInSideChat: handleOpenSelectionSideConversation,
-                        }
-                      : undefined
-                  }
-                />
+                      ) : null
+                    }
+                    emptyState={
+                      !remoteAvailable ? (
+                        <div className="p-6 text-center text-ui-base text-foreground-subtle">
+                          {intl.formatMessage({ id: "remote.conversation.placeholder" })}
+                        </div>
+                      ) : isDraft ? (
+                        <div data-testid={TID_CHAT_EMPTY} className="w-full">
+                          <ConversationDraftEmptyState
+                            compactForRemoteControl={compactForRemoteControl}
+                          />
+                        </div>
+                      ) : null
+                    }
+                    // The floating form exposes only the bottom composer; an empty session must stay bottom-anchored, never centered.
+                    centerEmptyStateWithDock={isDraft && !isFloatingPresentation}
+                    floatingComposerDock={isFloatingPresentation}
+                    onComposerDockHeightChange={
+                      isFloatingPresentation && focused
+                        ? panePresentation.reportComposerDockHeight
+                        : undefined
+                    }
+                    onLatestTurnSummaryChange={
+                      isFloatingPresentation && focused
+                        ? handleFloatingLatestTurnSummaryChange
+                        : undefined
+                    }
+                    compactEmptyStateWithDock={compactForRemoteControl}
+                    conversationFindQuery={!isDraft && focused ? conversationFindQuery : ""}
+                    conversationFindActiveIndex={
+                      !isDraft && focused ? conversationFindActiveIndex : -1
+                    }
+                    conversationFindNavigationRequestId={
+                      !isDraft && focused ? conversationFindNavigationRequestId : 0
+                    }
+                    onConversationFindMatchStateChange={
+                      !isDraft && focused ? onConversationFindMatchStateChange : undefined
+                    }
+                    searchResultHighlightRequest={isDraft ? null : searchResultHighlightRequest}
+                    onSearchResultHighlightDone={onSearchResultHighlightDone}
+                    sessionPhase={isDraft ? undefined : snapshot?.control.phase}
+                    selectionActions={
+                      // The assistant conversation (selection side chat) reuses the primary conversation's selection-comment flow:
+                      // handleAddSelectionToCurrentTask writes under this pane's sessionId (the child session),
+                      // so the note lands in the assistant conversation's own composer. Assistant panes offer no nested assistant.
+                      // enabled follows focused (sidebar visible and active tab) plus the blocked state; collapsing the sidebar, switching tabs,
+                      // or a blocker all converge on the same enabled->false path, closing the popover and dropping unsaved input.
+                      !isDraft && sessionId && !readOnly && !isMobileTextInputViewport
+                        ? {
+                            enabled: resolveConversationSelectionTooltipEnabled({
+                              selectionActionsEnabled: focused && !blockingInteractionId,
+                              partialShareActive: shareActive,
+                            }),
+                            commentEnabled: selectionCommentSupported,
+                            annotationWorkspaceKey: workspaceKey,
+                            onAddToCurrentTask: handleAddSelectionToCurrentTask,
+                            ...(selectionSideChat
+                              ? {}
+                              : {
+                                  sideActionDisabled: selectionSideActionBlocked,
+                                  onAskInSideChat: handleOpenSelectionSideConversation,
+                                }),
+                          }
+                        : undefined
+                    }
+                  />
+                </ForkDestinationContext.Provider>
               </BotGroupDeliveryProvider>
             </SessionPluginReferenceIconBoundary>
           )}
@@ -5769,4 +7029,42 @@ export function SessionPane({
       </div>
     </PluginUiSessionProvider>
   );
+  return (
+    <ToolPresentationCapabilitiesProvider value={agentPresentationCapabilities}>
+      <GitBranchActionsHost
+        scopeKey={JSON.stringify([workspaceIdentity, sessionId, sessionCwd ?? workspacePath])}
+        workspacePath={sessionCwd ?? workspacePath}
+        gitSummary={gitSummary}
+        dirtyFileCount={gitDirtyFileCount ?? 0}
+        onRefreshGit={onRefreshGit}
+      >
+        {paneContent}
+      </GitBranchActionsHost>
+    </ToolPresentationCapabilitiesProvider>
+  );
+}
+
+/** SessionPane root selector; matches data-session-pane-root on the root element. */
+const SESSION_PANE_ROOT_SELECTOR = "[data-session-pane-root]";
+// TaskFindDialog's inline find bar is a non-modal dialog with aria-modal="false"; let it through.
+const MODAL_DIALOG_SELECTOR = '[role="dialog"]:not([aria-modal="false"]), [role="alertdialog"]';
+
+/**
+ * Conversation-area routing for window-level shortcuts (docs/chat/composer-voice-input.md, Shortcuts).
+ * One window can host several SessionPanes (splits, sidebar assistant panes, hidden workspaces), each listening on window;
+ * ownership follows the conversation area the event target lives in, so exactly one pane reacts:
+ * - target inside a SessionPane root: that pane only;
+ * - target outside every SessionPane: unhandled inside a modal dialog, otherwise only the pane opting into pane-external keys.
+ */
+function isKeyboardEventForPane(
+  event: KeyboardEvent,
+  pane: HTMLElement | null,
+  acceptOutsidePane: boolean,
+): boolean {
+  if (!pane) return false;
+  const target = event.target instanceof Element ? event.target : null;
+  const targetPane = target?.closest(SESSION_PANE_ROOT_SELECTOR) ?? null;
+  if (targetPane) return targetPane === pane;
+  if (target?.closest(MODAL_DIALOG_SELECTOR)) return false;
+  return acceptOutsidePane;
 }

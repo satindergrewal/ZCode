@@ -3,6 +3,8 @@
 
 /** The owning project's coordinates: used for conversation commands (run / revise / create) and instance opening; never the active project. */
 export type SavedWorkflowProjectTarget = {
+  projectId?: string | null;
+  hostId?: string;
   workspacePath: string;
   workspaceIdentity?: string;
 };

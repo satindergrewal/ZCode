@@ -1,116 +1,145 @@
 /**
- * Sandbox child logic. One implementation, one entry file, two launch paths:
- *   - {@link renderChildEntry} renders {@link childMain} via `toString()` plus the payload as a
- *     self-contained ESM the harness writes to `<cwd>/.zcode/workflow-runs/<runId>.mjs` (child-entry-file.ts);
- *   - plain Node: `node --max-old-space-size=N <entry>`; the entry self-starts when it detects it is the process entry;
- *   - SEA single-file binary: the CLI's hidden `__zcode-dwf-child <entry>` subcommand imports this file and calls
- *     its `start(deps)` with the CLI process's vm/readline/stdio (the SEA binary does not interpret Node CLI
- *     flags, so --eval is a dead end).
+ * 沙箱子进程逻辑。**一份实现，一份入口文件，两种启动方式**：
+ *   - {@link renderChildEntry} 把 {@link childMain} 经 `toString()` 与 payload 一起渲染成一份
+ *     自包含 ESM，harness 写到 `<cwd>/.zcode/workflow-runs/<runId>.mjs`（child-entry-file.ts）；
+ *   - 普通 Node：`node --max-old-space-size=N <entry>`，入口文件发现自己就是进程入口时自启；
+ *   - SEA 单文件二进制：CLI 的隐藏子命令 `__zcode-dwf-child <entry>` `import()` 这份文件并调
+ *     它导出的 `start(deps)`，注入 CLI 进程的 vm/readline/stdio（SEA 主程序不解释 Node CLI
+ *     旗标，`--eval` 路不通）。
  *
- * Windows caps the command line at 32,767 chars:
- * `--eval CHILD_SOURCE -- <base64url payload>` puts the whole lowered body on the command line, and past ~18KB
- * it is `spawn ENAMETOOLONG` -- every longer run failing to start on Windows.
+ * Windows 的命令行上限是 32,767 字符，
+ * `--eval CHILD_SOURCE -- <base64url payload>` 会把整份 lowered 脚本放在命令行上，脚本
+ * 一过约 18 KB 就 `spawn ENAMETOOLONG`，Windows 上每个稍长的 run 都起不来。
  *
- * Structure:
- *   - The outer realm ({@link childMain} itself) is plain Node code: stdio, readline, vm; it does transport.
- *   - The evaluation unit is a separate realm from `vm.createContext(...)`: ES intrinsics plus the injected `__host` only.
- *     A bare vm context has no process/require/Buffer/fetch and no timers; we add only `__host`
- *     and the runtime bans. channel/future and stall detection (docs/dynamic-workflow/authoring.md, "Streams")
- *     live inside the cell: the former is pure promise machinery, the latter holds precisely because the cell has no other wakeup source.
+ * 结构：
+ *   - 外层 realm（{@link childMain} 自身）是普通 Node 代码：持有 stdio、readline、vm，负责传输。
+ *   - 求值单元是 `vm.createContext(...)` 建的**独立 realm**：只含 ES intrinsics + 注入的 `__host`。
+ *     裸 vm context 天然没有 `process`/`require`/`Buffer`/`fetch`，也没有定时器；我们只补 `__host`
+ *     与运行期禁令。channel / future 与停滞检测（docs/dynamic-workflow/authoring.md「Streams」）
+ *     都在 cell 内实现：前者是纯 promise 机制，后者正是靠「cell 内没有别的唤醒源」成立。
  *
- * Cross-realm containment (against prototype leaks / pollution): everything the script touches (Promises, JSON-parsed
- * host results, Errors) is constructed inside the context. Only two values cross between outer realm and context: one `__send(string)`
- * outer function and inbound line strings (strings are primitives, realm-free). So `Array.isArray`/`instanceof`/
- * prototype chains are context-native from the script's view, with no outer-realm intrinsics mixed in.
+ * 跨 realm 收敛（防原型泄漏 / prototype pollution）：脚本触及的一切（Promise、JSON 解析出的
+ * host 结果、Error）都在 **context 内**构造；外层与 context 间只有字符串过界：出站行经 `__send`、
+ * 入站行经 `__deliver`（字符串是原始值，无 realm 归属）。故 `Array.isArray`/`instanceof`/
+ * 原型链在脚本视角下全是 context-native，绝不掺入外层 realm 的 intrinsics。
  *
- * Dynamic import: runFn compiles via `vm.runInContext` (a Script with no importModuleDynamically callback), so
- * runtime `import()` throws ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING. `eval`/`Function` bind the same
- * context globals.
+ * 这条收敛同时是防 vm 逃逸的边界：脚本只要摸到一个外层 realm 的函数或对象，就能经
+ * `.constructor.constructor("return process")()` 拿到宿主 process。具体规则见 {@link childMain}
+ * 里沙箱构造处的注释，回归测试在 tests/security.test.ts 的 "realm boundary" 两组。
  *
- * WARNING: this file hand-mirrors protocol.ts's wire protocol -- childMain runs as an embedded string in the entry file and cannot import it.
- * Change either side only together. {@link childMain} may import types only (erased at compile time),
- * never runtime package deps; this module's only value import (the bootstrap string from child-cell-streams.ts) is
- * read by {@link renderChildEntry} and embedded into the entry file; childMain itself receives it via deps.
+ * 动态 import：runFn 经 `vm.runInContext`（Script，未提供 importModuleDynamically 回调）编译，
+ * 运行期 `import()` 抛 `ERR_VM_DYNAMIC_IMPORT_CALLBACK_MISSING`。`eval`/`Function` 绑定同一套
+ * context 全局。
+ *
+ * ⚠ 本文件是 protocol.ts 线协议的**手写镜像**：入口文件里的 childMain 以内嵌字符串运行，无法 import
+ * protocol.ts。改任一处必须同步另一处。故 {@link childMain} 只允许 import **类型**（编译期擦除），
+ * 绝不引入运行期 package 依赖；本模块唯一的值 import（child-cell-streams.ts 的引导字符串）只被
+ * {@link renderChildEntry} 读取并内嵌进入口文件，childMain 自身通过 deps 拿到它。
  */
 
 import { CELL_STREAMS_BOOTSTRAP } from "./child-cell-streams.js";
 import type { ChildPayload } from "./protocol.js";
 
-/** The entire `node:vm` surface childMain uses (two functions -- the child's whole vm contract). */
+/** {@link childMain} 用到的 `node:vm` 全部表面（窄到只有两个函数——这就是子进程的 vm 契约）。 */
 export interface ChildVmModule {
   createContext(sandbox: object, options?: { name?: string }): object;
   runInContext(code: string, sandbox: object, options?: { filename?: string }): unknown;
 }
 
-/** The `readline.Interface` surface childMain uses. */
+/** {@link childMain} 用到的 `readline.Interface` 表面。 */
 export interface ChildReadlineInterface {
   on(event: "line", listener: (line: string) => void): unknown;
   close(): void;
 }
 
 /**
- * Host capabilities injected into {@link childMain}. Each launch path supplies real implementations: the self-starting entry takes them from
- * node:vm / node:readline / process directly; the SEA subcommand takes them from the CLI process.
+ * 注入给 {@link childMain} 的宿主能力。**两种启动方式各自提供真实实现**：入口文件自启时从
+ * `node:vm` / `node:readline` / `process` 现取，SEA 子命令从 CLI 进程现取。
  */
 export interface ChildMainDeps {
   vm: ChildVmModule;
   createInterface(options: { input: NodeJS.ReadableStream }): ChildReadlineInterface;
-  /** Source of inbound responses (the parent's stdin pipe). Holding it also keeps the event loop alive. */
+  /** 入站 response 的来源（父进程 stdin 管道）。持有它也让事件循环保持存活。 */
   stdin: NodeJS.ReadableStream;
-  /** Destination for outbound NDJSON; {@link childMain} adds the newlines itself. */
+  /** 出站 NDJSON 的去处；{@link childMain} 自己补换行。 */
   stdout: { write(chunk: string): unknown };
   /**
-   * This run's payload ({@link import("./protocol.js").ChildPayload}). The entry file embeds it as a JSON
-   * literal and hands it over verbatim -- no argv, no base64.
+   * 本次 run 的 payload（{@link import("./protocol.js").ChildPayload}）。入口文件把它当 JSON
+   * 字面量内嵌并原样递进来——不再经 argv、不再 base64。
    */
   payload: ChildPayload;
   /**
-   * The cell's second bootstrap: channel/future and stall detection (the CELL_STREAMS_BOOTSTRAP
-   * from child-cell-streams.ts). Same road as the payload --
-   * embedded as a string literal and handed over verbatim by `start` -- because childMain's self-containment rule
-   * forbids module-scope references, and keeping it here would blow the file-length cap. It runs after BOOTSTRAP and
-   * before the lowered body in the same context, reading/writing the context globals BOOTSTRAP declares via `var`.
+   * cell 的第二段引导脚本：channel / future 与停滞检测（child-cell-streams.ts 的
+   * {@link import("./child-cell-streams.js").CELL_STREAMS_BOOTSTRAP}）。与 payload 同路——
+   * 入口文件把它当字符串字面量内嵌、`start` 原样递进来——因为 childMain 的自包含约束不许它
+   * 引用模块作用域的绑定，而把它留在本文件里会顶穿单文件行数上限。它在 BOOTSTRAP 之后、
+   * lowered 体之前于同一 context 内运行，读写 BOOTSTRAP 用 `var` 建下的 context 全局。
    */
   streamsBootstrap: string;
 }
 
 /**
- * The sandbox child's single exit. The returned promise settles once script execution ends (complete sent, stdin closed).
+ * 沙箱子进程的**唯一**出口。返回的 promise 在脚本执行终结（complete 已发出、stdin 已关）后兑现。
  *
- * Why it must be awaitable: the SEA subcommand runs inside the CLI process, whose entry arms a 1s
- * exit watchdog after `run()` returns (scheduleCliExitWatchdog in shutdown.ts). If the child logic merely installs readline
- * and returns synchronously, the watchdog force-exits the child just as the run starts. The self-starting entry needs no such
- * promise (the event loop drains naturally), but both entries share one implementation, so childMain owns the termination signal.
+ * 为什么必须可 await：SEA 子命令跑在 CLI 进程里，而 CLI 入口在 `run()` 返回后会挂一个 1s
+ * 退出 watchdog（shutdown.ts 的 `scheduleCliExitWatchdog`）。若子进程逻辑只是"装好 readline
+ * 就同步返回"，watchdog 会在 run 刚起步时把整个子进程强退。入口文件自启时不需要这个 promise
+ * （事件循环空了自然退出），但两条入口共用一个实现，所以由 childMain 统一给出终结信号。
  *
- * WARNING: the self-containment constraint is load-bearing, not style. {@link renderChildEntry} embeds this function
- * as source via `childMain.toString()`; the body must stand alone as a program. Two rules:
- *   1. Reference only parameters, language intrinsics, and Node globals like `Buffer` -- never any module-scope binding
- * (constants, helpers, imports). Hence the sandbox bootstrap is inlined in the body, not a module constant.
- *   2. Inner functions must never be named -- the why and the scar tissue live in the comment inside the body (esbuild's
- *      minify+keepNames wraps them in a module-scope `__name` helper).
- * Both constraints need verification against real bundled/minified artifacts; source-form tests cannot catch these regressions.
+ * ⚠ 自包含约束（载荷性，不是风格）。{@link renderChildEntry} 靠 `childMain.toString()` 把本函数
+ * 当**源码**内嵌，所以函数体必须是一段能独立成立的程序，两条规矩：
+ *   1. 只引用参数、语言 intrinsics 与 `Buffer` 这类 Node 全局，**绝不引用模块作用域的任何绑定**
+ *      （常量、辅助函数、import）。沙箱 bootstrap 也因此内联在函数体里，而不是模块级常量。
+ *   2. **内层函数一律不许有名字**——理由和踩过的坑见函数体里那段注释（esbuild 的
+ *      `minify + keepNames` 会给它们套上模块作用域的 `__name` helper）。
+ * 两条约束都需要在真实打包/压缩形态下验证，光靠源码测试抓不到这类回归。
  */
 export function childMain(deps: ChildMainDeps): Promise<void> {
   /**
-   * Bootstrap running inside the vm context (plain JS, no backticks/${} so it embeds safely).
-   * Defines `__host` (Boundary A shims), `__deliver` (consumes inbound responses), `__execute` (runs the lowered fn),
-   * and applies the runtime bans (Date.now / argless new Date() / Math.random) -- the belt; compile-time checks are suspenders.
+   * 在 vm context 内运行的引导脚本（纯 JS，无 backtick / ${}，以便安全内嵌）。
+   * 定义 `__host`（Boundary A shims）、`__deliver`（消费入站 response）、`__execute`（跑 lowered fn），
+   * 并施加运行期禁令（Date.now / argless new Date() / Math.random）——belt；编译期诊断是 suspenders。
    */
   const BOOTSTRAP = String.raw`
 "use strict";
 
+// —— 传输（跨 realm 的唯一出口）——
+// 外层 realm 放在全局上的两个宿主函数 __send / __finish，必须在任何其他代码运行前收进闭包并从
+// 全局删掉。原因：脚本只要拿到一个外层函数，fn.constructor 就是外层 realm 的 Function，
+// Function("return process")() 即拿到宿主 process（vm 逃逸，零审批执行任意命令）。
+// 包装层还要吞掉宿主函数抛出的一切：宿主异常同样属于外层 realm（比如栈将满时进入宿主函数
+// 溢出的 RangeError），它的 .constructor.constructor 也是外层 Function。只有字符串过界。
+var __emitLine;
+var __finishExecution;
+(function (send, finish) {
+  __emitLine = function (line) {
+    try {
+      send(line);
+    } catch (hostError) {
+      throw new Error("workflow transport failed");
+    }
+  };
+  __finishExecution = function () {
+    try {
+      finish();
+    } catch (hostError) {}
+  };
+})(__send, __finish);
+delete globalThis.__send;
+delete globalThis.__finish;
+
 var __nextLocal = 0;
 var __nextReq = 0;
 var __pending = new Map();
-// Filled holes this incarnation: site id -> body text. A revisit (loops) evaluates locally, never crossing the wire again.
+// 本世已补全的留白：站点 id → 体的文本。同一站点再次到达（循环）时直接求值，不再过线。
 var __fills = new Map();
 
 function __emit(obj) {
-  __send(JSON.stringify(obj));
+  __emitLine(JSON.stringify(obj));
 }
 
 function __createActor(siteId, name, persona) {
-  // Mint the child-local handle and fire-and-forget create-actor; the parent maps it via the stdio FIFO before any later ask.
+  // 同步造 child-local 句柄并即发即忘 create-actor；父进程据 stdio FIFO 在后续 ask 前完成映射。
   var localId = "local#" + (++__nextLocal);
   __emit({ kind: "create-actor", localId: localId, siteId: siteId, name: name, persona: persona });
   return localId;
@@ -125,7 +154,7 @@ function __ask(siteId, actor, instructions) {
 }
 
 function __worldRead(siteId, op, args) {
-  // args is the positional array lowering packed; this shim passes it verbatim -- no op reading, no arity checks (the driver's job).
+  // args 是 lowering 打包好的位置实参数组；本 shim 原样透传，不看 op、不校验元数（归 driver）。
   var id = "r" + (++__nextReq);
   return new Promise(function (resolve, reject) {
     __pending.set(id, { resolve: resolve, reject: reject });
@@ -134,17 +163,17 @@ function __worldRead(siteId, op, args) {
 }
 
 function __evaluateFill(evaluate, code) {
-  // evaluate is the (__src) => eval(__src) lowering emits at the site: a direct eval closing over every binding the author's code
-  // has at that point (__host included), yielding the (async () => {...}) function; call it and the result is the hole's value.
-  // A fresh evaluate per arrival, so a hole in a loop sees each iteration's bindings. Evaluation failures (syntax) and body
-  // rejections both surface on this promise, at the site, catchable by the script.
+  // evaluate 是 lowering 在站点处发出的 (__src) => eval(__src)：直接 eval，闭包住作者代码在
+  // 那一点的全部绑定（__host 在内），求出 (async () => { … }) 这个函数；调它，结果即留白的值。
+  // 每次到达都新造一个 evaluate，循环里的留白因此看见各轮自己的绑定。求值失败（语法错）与体的
+  // 拒绝都在这条 promise 上冒出，落在站点处，脚本可以 catch。
   return Promise.resolve().then(function () {
     return evaluate(code)();
   });
 }
 
 function __hole(siteId, name, prompt, evaluate, body) {
-  // Already filled (the body is in the script): call it directly, no wire. Sync throws become rejections, same as future.
+  // 已补全（体就在脚本里）：直接调体，不过线。同步抛出转成拒绝，与 future 同规。
   if (body !== undefined) {
     try {
       return Promise.resolve(body());
@@ -169,13 +198,13 @@ function __log(message) {
 }
 
 function __enterPhase(name) {
-  // Phase marker: no site, no journal row, just one engine event -- hence the event channel, like log.
+  // 阶段标记：无站点、不落 journal，只让引擎发一条事件——所以与 log 同走事件通道。
   __emit({ kind: "event", type: "phase-entered", name: String(name) });
 }
 
 function __publishArtifact(siteId, op, args) {
-  // Content artifacts are effects: the script awaits and must be able to catch rejections, so they ride request/response
-  // like ask/world-read. args is the positional array lowering packed ([id, path|content, opts]), passed verbatim.
+  // 内容产物是效应：脚本 await 它、要能 catch 它的拒绝，所以与 ask / world-read 同走
+  // request/response。args 是 lowering 打包的位置实参（[id, path|content, opts]），原样透传。
   var id = "r" + (++__nextReq);
   return new Promise(function (resolve, reject) {
     __pending.set(id, { resolve: resolve, reject: reject });
@@ -184,29 +213,32 @@ function __publishArtifact(siteId, op, args) {
 }
 
 function __declareArtifact(siteId, op, args) {
-  // Predeclared artifacts are declarations: synchronous void, nothing to await -- the event channel. They share the report's
-  // FIFO: a tagged report must reach the parent after its declaration, and this is what guarantees the order.
+  // 预置产物是声明：同步返回 void，没有可等的东西，所以走事件通道。它与 report 共用同一条
+  // FIFO——一条打了标签的 report 必须晚于它的声明到达父进程，而顺序正是由这一点保证的。
   __emit({ kind: "event", type: "declare-artifact", siteId: siteId, op: op, args: args });
 }
 
 function __report(siteId, item, artifactId) {
-  // Fire-and-forget: the script never awaits it, so the event channel, not request/response. The parent journals by siteId x
-  // ordinal, so this message's arrival order is load-bearing (the stdio FIFO provides it).
-  // A cyclic item makes this JSON.stringify throw, right at the report() call site: the script catches
-  // or the run fails -- both better than silently emitting a broken item; the parent keeps the same guard.
-  // With no artifactId, JSON.stringify drops the key: on the wire, simply unlabeled.
+  // 即发即忘：脚本从不 await 它，所以走 event 通道而不是 request/response。父进程按 siteId ×
+  // ordinal 落一行 journal，故本条消息的**到达顺序**是承重的（stdio FIFO 保证它）。
+  // item 里若有环，这里的 JSON.stringify 会抛错——就在 report() 的调用点上，脚本要么 catch
+  // 要么让 run 失败。两者都比静默发出一条残缺的 item 好；父进程另有同样的护栏。
+  // artifactId 缺席时 JSON.stringify 直接把这个键丢掉，线上因此就是"没有标签"。
   __emit({ kind: "event", type: "report", siteId: siteId, item: item, artifactId: artifactId });
 }
 
-// -- Run arguments (Boundary A args) -----------------------------------------------------------
-// Like the budget, built inside the context via JSON.parse, so the script gets a context-native object with
-// zero outer-realm intrinsics (the cross-realm containment rule at the top of this file).
-// WARNING: Object.freeze is shallow -- nested objects stay mutable, args.foo.bar included. v1 accepts
-// that boundary: it guards accidental args reassignment, not a security border (the caller supplied them).
+// —— 运行实参（Boundary A 的 args）——
+// 与预算一样在 context **内**用 JSON.parse 构造，所以脚本拿到的是 context-native 对象，
+// 外层 realm 的 intrinsics 一点都不掺进来（本文件顶部的跨 realm 收敛约束）。
+// ⚠ Object.freeze 是**浅**冻结：嵌套对象未冻结，脚本仍能改动 args.foo.bar。v1 接受这个
+// 界限——它挡的是"手滑重新赋值 args"，不是一个安全边界（实参本来就是调用方给的）。
 var __args = Object.freeze(JSON.parse(__argsJson));
+// run 身份（facade 的 run 全局）同一种构造：context 内 JSON.parse、浅冻结（它本身就是平的）。
+var __run = Object.freeze(JSON.parse(__runJson));
 
 globalThis.__host = {
   args: __args,
+  run: __run,
   createActor: __createActor,
   ask: __ask,
   worldRead: __worldRead,
@@ -218,7 +250,7 @@ globalThis.__host = {
   hole: __hole,
 };
 
-// -- Inbound response consumption (called by the outer realm with line strings) -----------------
+// —— 入站 response 消费（由外层 realm 以行字符串调用）——
 globalThis.__deliver = function (line) {
   var msg = JSON.parse(line);
   if (msg.kind !== "response") return;
@@ -229,7 +261,7 @@ globalThis.__deliver = function (line) {
     waiter.resolve(msg.value);
     return;
   }
-  // Rejections cross as a context-native Error carrying code/violations/finalText for structured try/catch.
+  // 拒绝以 context-native Error 过界，带上 code/violations/finalText 供脚本 try/catch 结构化处理。
   var e = msg.error || {};
   var err = new Error(e.message || "workflow host error");
   if (e.name) err.name = e.name;
@@ -239,11 +271,11 @@ globalThis.__deliver = function (line) {
   waiter.reject(err);
 };
 
-// Whether complete has been sent. The stall check (__checkStalled in deps.streamsBootstrap) reads and writes it too.
+// run 是否已发出 complete。停滞检测（deps.streamsBootstrap 里的 __checkStalled）也读写它。
 var __settled = false;
 
 function __complete(ok, payload) {
-  // Idempotent: once the stall check error-completes the run, a (theoretical) later script complete sends nothing.
+  // 幂等：停滞检测已经以 error-complete 结束 run 之后，脚本（理论上）再完成也不再发第二条。
   if (__settled) return;
   __settled = true;
   if (ok) {
@@ -266,17 +298,25 @@ function __complete(ok, payload) {
   __emit({ kind: "complete", ok: false, error: wire });
 }
 
-// Called by the outer realm to run the script; always resolves (errors became complete messages) so teardown is simple (close stdin).
+// 外层 realm 调用它跑脚本，收尾经 __finishExecution 通知外层（关 stdin）。外层不对这里返回的
+// promise 调 then：脚本能改写 Promise.prototype.then，从而收到外层传进来的回调（又一条逃逸路径）。
+// 所以本函数必须自己吞掉一切、无条件走到 __finishExecution。
 globalThis.__execute = async function (runFn) {
   try {
-    var value = await runFn(globalThis.__host);
-    __complete(true, value);
-  } catch (e) {
-    __complete(false, e);
+    try {
+      var value = await runFn(globalThis.__host);
+      __complete(true, value);
+    } catch (e) {
+      __complete(false, e);
+    }
+  } catch (completeError) {
+    // __complete 只在脚本改坏了 cell 的 intrinsics 时才会抛；run 仍要收尾，父进程据
+    // 「退出而未完成」把它判成 interrupted。
   }
+  __finishExecution();
 };
 
-// -- Runtime bans (belt; compile checks are suspenders): Date.now / argless new Date() / Math.random ---
+// —— 运行期禁令（belt；编译诊断是 suspenders）：Date.now / argless new Date() / Math.random ——
 var __NativeDate = Date;
 class __WorkflowDate extends __NativeDate {
   constructor() {
@@ -299,45 +339,72 @@ Math.random = function () {
 };
 `;
 
-  // The second self-containment rule (see the note above the function), easier to trip than no-import: inner functions must never be named.
-  // Root cause (bitten before this test existed): the CLI's desktop-agent build uses minify + keepNames,
-  // under which esbuild rewrites name-inferable inner functions (const declarations, function declarations,
-  // object-literal methods) to `__name(fn, "send")`, with __name a module-scope helper.
-  // The moment it appears in the toString() text, the embedded child program ReferenceErrors -- broken only in
-  // minified release artifacts, green in source tests. Member assignment (`sandbox.__send = ...`) and argument-position anonymous
-  // functions are not rewritten, so only those two shapes appear below. Verify against real bundled, minified artifacts.
+  // ⚠ 自包含约束的第二条（见函数上方注释），比"别 import"更容易踩：**内层函数一律不许有名字**。
+  // 根因（本条测试写出来之前真踩到过）：CLI 的 desktop-agent 构建用 `minify + keepNames`，
+  // 那个组合下 esbuild 会把**能推导出名字**的内层函数（变量声明 `const send = …`、函数声明、
+  // 对象字面量属性）改写成 `__name(fn, "send")`，而 `__name` 是注入在模块作用域的 helper。
+  // 它一旦出现在 `toString()` 的文本里，内嵌出的子进程程序就会 ReferenceError——**只在压缩过的
+  // 发布产物里坏**，源码测试全绿。成员赋值（`sandbox.__send = …`）与实参位置的匿名函数不被改写，
+  // 所以下面一律用这两种形态。验证时需要运行真实打包、压缩后的产物。
 
   const payload = deps.payload;
 
-  // Separate realm: the bare context has ES intrinsics only; inject the __send transport plus the args JSON.
-  // Absent args (inline runs, old journal rows) encode as "{}": args-always-defined is a script-side invariant,
-  // and the sandbox is where it is made true.
-  const sandbox = {
-    __argsJson: JSON.stringify(payload.args ?? {}),
-  } as {
-    __send: (line: string) => void;
+  // 独立 realm：裸 context 只有 ES intrinsics，注入 __send / __finish 两个传输函数 + 实参 JSON。
+  // 实参缺席（内联 run、老 journal 行）编码成 "{}"：`args` 恒有定义是脚本侧的不变式，
+  // 沙箱这一侧就是它成立的地方。
+  //
+  // 跨 realm 边界（execution-engine.md「The vm cell」）。以下每条都对应一条实测可用的 vm 逃逸——
+  // 脚本拿到任何一个外层 realm 的函数或对象，`.constructor.constructor` 就是外层的 Function，
+  // `Function("return process")()` 即宿主 process：
+  //   1. 沙箱对象必须是 null 原型。外层的 `{}` 会让 context 全局的属性查找落到外层
+  //      Object.prototype 上，`globalThis.constructor.constructor` 直接就是外层 Function。
+  //   2. __send / __finish 由 BOOTSTRAP 第一句收进闭包并删掉全局；它们只接收字符串、从不强转
+  //      别的值（`${symbol}` 会在这里抛出外层 realm 的 TypeError），cell 侧包装再吞掉一切宿主异常。
+  //   3. 三个入口（__deliver / __execute / __checkStalled）在脚本运行前取走、此后裸调：现取现调时
+  //      脚本能把它们换掉，而 `sandbox.__deliver(line)` 还会把外层的沙箱对象当 `this` 递进去。
+  //   4. 不对 cell 的 promise 调 then：脚本能改写 Promise.prototype.then 收到外层回调。收尾改由
+  //      cell 调 __finish 通知。
+  const sandbox = Object.create(null) as {
+    __send: (line: unknown) => void;
+    __finish: () => void;
     __argsJson: string;
+    __runJson: string;
     __deliver: (line: string) => void;
     __execute: (runFn: unknown) => Promise<void>;
     __checkStalled: () => boolean;
   };
+  sandbox.__argsJson = JSON.stringify(payload.args ?? {});
+  sandbox.__runJson = JSON.stringify(payload.run);
   sandbox.__send = (line) => {
-    deps.stdout.write(`${line}\n`);
+    if (typeof line === "string") deps.stdout.write(line + "\n");
+  };
+  // 脚本执行终结（complete 已发出）时 cell 调 __finish：关 stdin、兑现 childMain 的返回值。
+  let settleExecution: (() => void) | undefined;
+  const execution = new Promise<void>((resolve) => {
+    settleExecution = resolve;
+  });
+  sandbox.__finish = () => {
+    reader.close();
+    settleExecution?.();
   };
   deps.vm.createContext(sandbox, { name: "workflow-sandbox" });
   deps.vm.runInContext(BOOTSTRAP, sandbox, { filename: "workflow-bootstrap.js" });
   deps.vm.runInContext(deps.streamsBootstrap, sandbox, { filename: "workflow-streams.js" });
+  // 引导完成、脚本尚未编译：此刻取走的三个入口都是 bootstrap 自己的函数（见上方第 3 条）。
+  const deliver = sandbox.__deliver;
+  const execute = sandbox.__execute;
+  const checkStalled = sandbox.__checkStalled;
 
-  // Compile the lowered body (a context-native async fn; awaits yield context Promises, and import() throws with no callback).
+  // 编译 lowered 函数体（context-native async fn；其 await 产生 context Promise，import() 无回调将抛错）。
   let runFn: unknown;
   try {
     runFn = deps.vm.runInContext(`(async (__host) => {\n${payload.lowered}\n})`, sandbox, {
       filename: "workflow-script.js",
     });
   } catch (error) {
-    // Lowered-body compile failure: emit error-complete, then finish. No process.exit on purpose -- stdout writes
-    // to the pipe are async, and an immediate exit would truncate the complete just sent (the parent would see exited-without-complete
-    // and lose the SyntaxError detail). No reader remains on the event loop; the child exits naturally once flushed.
+    // lowered 体编译失败：发 error-complete 后直接终结。刻意**不**调 process.exit——写往管道的
+    // stdout 是异步的，立即 exit 会截断刚发出的那条 complete（父进程转而只看到"退出而未完成"，
+    // 丢掉 SyntaxError 明细）。此时事件循环里没有 reader，子进程冲刷完就自然退出。
     const err = error as { name?: string; message?: string; stack?: string } | undefined;
     deps.stdout.write(
       `${JSON.stringify({
@@ -353,56 +420,54 @@ Math.random = function () {
     return Promise.resolve();
   }
 
-  // stdin keeps the event loop alive; each line feeds the context's __deliver.
+  // stdin 持有事件循环存活；每行喂给 context 的 deliver。
   const reader = deps.createInterface({ input: deps.stdin });
-  // Stall detection (execution-engine.md, "The vm cell"): after each response delivery and once the script starts,
-  // ask the cell once on setImmediate whether anything can still happen. setImmediate runs after this round's
-  // microtasks (every continuation a response could spawn has run) and the cell has no timers or I/O, so
-  // no-in-flight-request-and-incomplete, once true, stays true. On a hit the cell has already error-completed; here we only
-  // retire the reader (__execute never settles; this path does the teardown). setImmediate is a Node global and
-  // both launch paths run in Node, honoring this function's self-containment rule.
-  // Both setImmediate call sites are inlined rather than extracted into `const scheduleStallCheck = ...`: a name-inferable
-  // inner function gets wrapped in the module-scope __name helper under minify+keepNames (see the note above),
-  // something tests/child-source-bundled.test.ts once caught.
+  // 停滞检测（execution-engine.md「The vm cell」）：每条 response 投递后、以及脚本起步后，
+  // 各在 **setImmediate** 上问一次 cell「还有事可做吗」。setImmediate 排在本轮全部微任务
+  // 之后——response 能触发的每个 continuation 都已跑完——而 cell 内没有定时器与 I/O，所以
+  // 「无在飞请求且未完成」在这一刻成立就永远成立。命中时 cell 已发 error-complete；这里只
+  // 收 reader（execute 永远不会走到 __finish，收尾得由这条路来做）。setImmediate 是 Node 全局，
+  // 两条启动路（入口文件自启 / SEA 子命令）都在 Node 里，符合本函数的自包含约束。
+  // ⚠ 两处直接内联 setImmediate 而不是抽成 `const scheduleStallCheck = …`：一个能推导出名字的
+  // 内层函数会被 minify + keepNames 套上模块作用域的 `__name` helper（见函数上方那条注释），
+  // tests/child-source-bundled.test.ts 抓过这一条。
   reader.on("line", (line: string) => {
     if (!line.trim()) return;
-    sandbox.__deliver(line);
+    deliver(line);
     setImmediate(() => {
-      if (sandbox.__checkStalled()) reader.close();
+      if (checkStalled()) reader.close();
     });
   });
 
-  // Run the script; teardown closes stdin and the process exits on the idle loop (the parent also kills after complete).
-  const execution = sandbox.__execute(runFn).then(
-    () => reader.close(),
-    () => reader.close(),
-  );
+  // 跑脚本；返回的 cell promise 刻意丢弃（见上方第 4 条），收尾走 __finish。进程随空闲事件循环
+  // 自然退出（父进程亦会在收到 complete 后 kill）。
+  void execute(runFn);
   setImmediate(() => {
-    if (sandbox.__checkStalled()) reader.close();
+    if (checkStalled()) reader.close();
   });
   return execution;
 }
 
-/** Characters outside the runId filename safe-set become `_` (one sanitizer shared by filename and header comment). */
+/** 入口文件名里 runId 的安全字符集之外一律换成 `_`（文件名与头注释共用同一份净化）。 */
 function safeRunId(runId: string): string {
   return runId.replace(/[^A-Za-z0-9._-]/g, "_");
 }
 
 /**
- * Renders the sandbox entry file: one self-contained ESM the harness writes to disk and starts via `node <entry>`.
+ * 渲染沙箱入口文件：一份自包含 ESM，harness 把它写到磁盘后以 `node <entry>` 启动。
  *
- * Contents: the payload as a JSON literal (JSON.stringify output is a legal JS expression), the `toString()`-
- * embedded {@link childMain}, an exported `start(deps)`, and two top-level behaviors:
- *   - best-effort heap cap: the default path relies on the real --max-old-space-size flag; the SEA re-exec cannot pass flags,
- *     so v8.setFlagsFromString runs only when execArgv lacks it (best effort, same as the atomic-command side);
- *   - self-start check: when realpath(argv[1]) equals this file (the `node <entry>` case) it self-starts with the process's
- *     vm/readline/stdio; under the SEA subcommand's import() it is false and the subcommand calls `start`.
- *     realpath, not the raw path: macOS tmpdir crosses the /var -> /private/var symlink,
- *     import.meta.url is the resolved real path, and a raw compare would silently never start the child.
+ * 内容：payload 作为 JSON 字面量（`JSON.stringify` 的输出就是合法的 JS 表达式）、经 `toString()`
+ * 内嵌的 {@link childMain}、导出的 `start(deps)`，以及两段顶层逻辑：
+ *   - 堆上限 best-effort：缺省路径由真旗标 `--max-old-space-size` 生效；SEA 自 re-exec 传不了
+ *     旗标，`execArgv` 里没有它时才 `v8.setFlagsFromString`（效果不保证，与原子命令侧同款）；
+ *   - 自启判定：`realpath(argv[1])` 与本文件同一路径时（`node <entry>`）以 process 的
+ *     vm/readline/stdio 自启；被 SEA 子命令 `import()` 时判定为假，由子命令调 `start`。
+ *     比较 realpath 而不是裸路径：macOS 的 tmpdir 经 `/var → /private/var` 符号链接，
+ *     `import.meta.url` 是解析后的真实路径，裸比较会让子进程静默不启动。
  *
- * The only interpolations are childMain's source text and the payload JSON. childMain containing template literals is fine --
- * interpolation is runtime string concatenation and the embedded text is not re-parsed; the real risk lives on
- * childMain's self-containment side (see its comment). The generated top-level code avoids template literals so they cannot fight the outer ${}.
+ * 唯一的插值是 childMain 的源文本与 payload JSON。childMain 自己带着模板字面量不成问题——插值是
+ * **运行期的字符串拼接**，嵌进来的文本不会被再解析一次；真正的风险在 childMain 的自包含约束
+ * 那一侧（见其注释）。生成的顶层代码刻意不用模板字面量，免得与外层的 `${}` 打架。
  */
 export function renderChildEntry(payload: ChildPayload, meta: { runId: string }): string {
   const runId = safeRunId(meta.runId);
@@ -416,7 +481,7 @@ import vm from "node:vm";
 
 export const payload = ${JSON.stringify(payload)};
 
-// The cell's second bootstrap (channel/future/stall detection), embedded as a literal like the payload.
+// cell 的第二段引导脚本（channel / future / 停滞检测），与 payload 同样以字面量内嵌。
 export const streamsBootstrap = ${JSON.stringify(CELL_STREAMS_BOOTSTRAP)};
 
 const main = ${childMain.toString()};
@@ -432,7 +497,7 @@ if (
   try {
     setFlagsFromString("--max-old-space-size=" + Math.trunc(payload.maxOldSpaceSizeMb));
   } catch {
-    // Best effort: V8 may ignore flags consumed during startup; failure must not touch the run.
+    // best-effort：V8 对启动期已消费的旗标可能不再理会，失败不得影响 run。
   }
 }
 

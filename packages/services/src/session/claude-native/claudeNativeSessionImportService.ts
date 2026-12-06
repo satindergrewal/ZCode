@@ -9,7 +9,6 @@ import { claudeNativeSessionImportRepo } from "#src/session/claude-native/claude
 import { parseClaudeNativeSessionFile } from "#src/session/claude-native/claudeNativeSessionImportParser.js";
 import {
   buildSearchableTextFromMessages,
-  persistImportedClaudeTask,
   writeImportedClaudeTaskSnapshot,
 } from "#src/session/claude-native/persistImportedClaudeTask.js";
 import type { TaskIndexRepo } from "#src/session/taskIndexRepo.js";
@@ -35,7 +34,7 @@ async function cleanupCreatedArtifacts(paths: readonly string[]): Promise<void> 
     try {
       await rm(path, { force: true });
     } catch {
-      // Cleanup failure never blocks the main flow.
+      // 清理失败不阻断主流程
     }
   }
 }
@@ -45,7 +44,7 @@ export async function importClaudeNativeSessions(params: {
   workspacePath?: string;
   workspaceIdentity?: string;
   sessionIds: string[];
-  createImportedSession?: (source: ClaudeNativeImportedSessionSource) => Promise<ZCodeTaskMeta>;
+  createImportedSession: (source: ClaudeNativeImportedSessionSource) => Promise<ZCodeTaskMeta>;
   onTaskImported: (meta: ZCodeTaskMeta) => void;
 }): Promise<ZCodeImportSessionsResult> {
   const normalizedSessionIds = [
@@ -59,7 +58,7 @@ export async function importClaudeNativeSessions(params: {
 
   logger.info(
     undefined,
-    `Starting Claude native session import workspaceFilter=${params.workspacePath ?? "all"} count=${normalizedSessionIds.length}`,
+    `开始导入 Claude 原生 session workspaceFilter=${params.workspacePath ?? "all"} count=${normalizedSessionIds.length}`,
   );
 
   for (const sessionId of normalizedSessionIds) {
@@ -122,39 +121,25 @@ export async function importClaudeNativeSessions(params: {
       });
 
       const targetWorkspaceIdentity = params.workspacePath ? params.workspaceIdentity : undefined;
-      let meta: ZCodeTaskMeta;
-      if (params.createImportedSession) {
-        meta = await params.createImportedSession(importedSource);
-        const sessionFile = buildImportedClaudeTaskFile(importedSource, undefined, meta.taskId);
-        await writeImportedClaudeTaskSnapshot({
-          sessionFile: {
-            ...sessionFile,
-            meta: {
-              ...sessionFile.meta,
-              ...(targetWorkspaceIdentity ? { workspaceIdentity: targetWorkspaceIdentity } : {}),
-            },
-          },
-        });
-        meta = await params.taskIndexRepo.syncTaskMeta({
+      // 导入只能由 CLI 创建持久会话；备份文件不能成为第二个会话事实写者。
+      const created = await params.createImportedSession(importedSource);
+      const sessionFile = buildImportedClaudeTaskFile(importedSource, undefined, created.taskId);
+      await writeImportedClaudeTaskSnapshot({
+        sessionFile: {
+          ...sessionFile,
           meta: {
-            ...meta,
-            migrationSource: "claudeCode",
-            workspaceIdentity: targetWorkspaceIdentity ?? meta.workspaceIdentity,
+            ...sessionFile.meta,
+            ...(targetWorkspaceIdentity ? { workspaceIdentity: targetWorkspaceIdentity } : {}),
           },
-          searchableText: buildSearchableTextFromMessages(sessionFile.messages),
-          // Re-importing a deleted/archived session must not inherit the old row's hidden state,
-          // or the import succeeds while the active list never shows it.
-          archived: false,
-          deleted: false,
-        });
-      } else {
-        const sessionFile = buildImportedClaudeTaskFile(importedSource);
-        meta = await persistImportedClaudeTask({
-          taskIndexRepo: params.taskIndexRepo,
-          sessionFile,
-          workspaceIdentity: targetWorkspaceIdentity,
-        });
-      }
+        },
+      });
+      const meta = await params.taskIndexRepo.updateTaskPresentation({
+        ...created,
+        presentation: { migrationSource: "claudeCode" },
+        searchableText: buildSearchableTextFromMessages(sessionFile.messages),
+      });
+      if (!meta) throw new Error("CLI import did not persist session facts");
+      await params.taskIndexRepo.updateTaskState({ ...created, patch: { archived: false } });
       params.onTaskImported(meta);
 
       result.imported.push({
@@ -166,7 +151,7 @@ export async function importClaudeNativeSessions(params: {
     } catch (error) {
       await cleanupCreatedArtifacts(createdOutputPaths);
       const reason = error instanceof Error ? error.message : String(error);
-      logger.warn(undefined, `Failed to import Claude native session session=${sessionId}`, error);
+      logger.warn(undefined, `导入 Claude 原生 session 失败 session=${sessionId}`, error);
       result.failed.push({
         provider: "claude",
         sessionId,
@@ -178,7 +163,7 @@ export async function importClaudeNativeSessions(params: {
 
   logger.info(
     undefined,
-    `Claude native session import done imported=${result.imported.length} skipped=${result.skipped.length} failed=${result.failed.length}`,
+    `Claude 原生 session 导入完成 imported=${result.imported.length} skipped=${result.skipped.length} failed=${result.failed.length}`,
   );
   return result;
 }

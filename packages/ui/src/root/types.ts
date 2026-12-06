@@ -2,13 +2,15 @@ import type {
   IPlatformService,
   UserInfo,
   WebRemoteControlMobileNavigationIntent,
+  WebRemoteControlMobileTaskView,
   WebRemoteControlTaskTarget,
   WebRemoteControlWorkspaceListResult,
   WebRemoteControlWorkspaceSwitchOptions,
 } from "@zcode/shared";
 import type { IServiceAccessor } from "@zcode/services";
 import type { ReactNode } from "react";
-import type { CreateTaskRequest } from "@/app-shell/types.js";
+import type { CreateTaskOptions, CreateTaskRequest } from "@/app-shell/types.js";
+import type { SettingsShareTaskTarget } from "@/conversation-share-interaction/SettingsShareManagement.js";
 
 export type WebRemoteControlTerminalTransportState =
   | "idle"
@@ -22,7 +24,15 @@ export type WebRemoteControlTerminalTransportState =
   | "error";
 
 export interface WebRemoteControlWorkspaceSwitcherApi {
+  /** 账号级设备导航由 Web 入口注入，不通过 workspace bridge/RPC 访问。 */
+  deviceNavigation?: {
+    deviceName?: string;
+    /** 目标电脑平台（darwin / win32 / linux），来自本机记住的设备记录，只用于展示图标。 */
+    devicePlatform?: string;
+    chooseOtherDevice(): void;
+  };
   listWorkspaces(): Promise<WebRemoteControlWorkspaceListResult>;
+  openProjectDraft?(request: CreateTaskOptions): Promise<void>;
   onWorkspaceListUpdated?(
     listener: (result: WebRemoteControlWorkspaceListResult) => void,
   ): () => void;
@@ -30,9 +40,11 @@ export interface WebRemoteControlWorkspaceSwitcherApi {
     workspaceKey: string,
     options?: WebRemoteControlWorkspaceSwitchOptions,
   ): Promise<void>;
-  /** Phone task home confirms the user saw unread tasks in the current bridge; unused by desktop task selection. */
+  /** 手机端项目侧栏确认用户查看了当前 bridge 内的未读 task；桌面任务选择链路不使用。 */
   markTaskRead?(task: WebRemoteControlTaskTarget): Promise<void>;
   updateMobileViewState?(workspaceKey: string, taskId?: string): Promise<void>;
+  /** 只上报前台实际显示的任务；连接代际与 bridge 校验由 Web/Main 负责。 */
+  updateMobileTaskView?(view: WebRemoteControlMobileTaskView | null): Promise<void>;
   reconnectWorkspace?(workspaceKey: string): Promise<void>;
   startDraft?(
     workspaceKey: string,
@@ -43,47 +55,51 @@ export interface WebRemoteControlWorkspaceSwitcherApi {
 export interface RootProps {
   services: IServiceAccessor;
   platform: IPlatformService;
-  /** Skips the project picker when passed from the main process. */
+  /** 如果从 main 进程传入则跳过项目选择页 */
   initialWorkspaceAbsPath?: string;
-  /** App-owned workspace display kind; defaults to a real project. */
+  /** app-owned workspace 展示分类；缺省为真实项目。 */
   initialWorkspacePurpose?: import("@zcode/shared").WorkspacePurpose;
-  /** The desktop-startup exactly-active local workspace was unavailable; this renderer session only. */
+  /** 桌面启动时精确 active 的本地 workspace 不可用；仅用于本次 renderer 生命周期。 */
   unavailableWorkspacePath?: string;
-  /** Identity isolation key of the initial workspace; required for remote workspaces. */
+  /** 初始 workspace 的身份隔离键，远程工作区需要透传 */
   initialWorkspaceIdentity?: string;
-  /** Initial task to open, passed when entering from the global task list. */
+  /** 初始要打开的 task，从全局 task 列表进入时透传 */
   initialTaskId?: string;
-  /** True in the Electron renderer; enables the custom title bar. */
+  /** 手机目录 admission 完成后，在 prewarm 前接收项目和输入草稿。 */
+  initialTaskDraft?: CreateTaskOptions;
+  /** 本客户端连接目标的稳定身份，手机跨设备切换必须隔离草稿和 Recent。 */
+  composerClientNamespace?: string;
+  terminalOwnerId?: string;
+  /** Electron renderer 传 true，用于启用自绘标题栏 */
   isDesktop?: boolean;
-  /** macOS desktop reserves safe space for the traffic lights. */
+  /** macOS 桌面端需要给红绿灯按钮预留安全区 */
   isMacDesktop?: boolean;
-  /** Windows desktop needs more precise Explorer copy. */
+  /** Windows 桌面端需要展示更准确的资源管理器文案 */
   isWindowsDesktop?: boolean;
-  /** Restore tabs closed last session; true for the first window, false for new ones. */
+  /** 是否恢复上次关闭时的标签页，首个窗口 true，新窗口 false */
   restoreSession?: boolean;
-  /** Whether the local settings service is reachable; false in remote windows. */
+  /** 是否允许访问本地设置服务，远程窗口 false */
   supportsSettings?: boolean;
-  /** Whether this shell may switch or add workspaces. */
+  /** 是否允许在当前壳层里切换/新开工作区 */
   allowOpenWorkspace?: boolean;
-  /** Prefer the server directory browser; plain web cannot rely on the system picker. */
+  /** 是否优先使用服务端目录浏览器，Web 普通模式不能依赖系统目录选择框 */
   preferDirectoryBrowser?: boolean;
-  /** Whether the Electron embedded-browser side pane is supported (desktop only by default). */
+  /** 是否支持 Electron 内嵌浏览器 side pane，默认仅桌面端支持 */
   supportsEmbeddedBrowser?: boolean;
-  /** Whether remote workspaces are enabled; plain web starts local-server-only. */
+  /** 是否启用远程工作区能力，Web 普通模式先只支持本地 server 工作区 */
   allowRemoteWorkspace?: boolean;
-  /** Switcher for already-open workspaces in web remote control mode. */
+  /** Web 远程控制模式下的已打开 workspace 切换入口 */
   webRemoteControlWorkspaceSwitcher?: WebRemoteControlWorkspaceSwitcherApi;
-  /** One-shot mobile destination after a cross-workspace task click in web remote. */
+  /** Web 远控跨 workspace 点击任务后的单次移动端落点 */
+  initialSidebarFileTreeOpen?: boolean;
   initialWebRemoteControlMobileNavigationIntent?: WebRemoteControlMobileNavigationIntent;
-  /** Workspaces/tasks prefetched for the phone home when no bridgeable workspace exists. */
-  initialWebRemoteControlWorkspaceList?: WebRemoteControlWorkspaceListResult;
-  /** Relay terminal transport state for phone web remote; drives the light recovery hint after entry. */
+  /** Web 远控手机端 relay terminal transport 状态，用于已进入页面后的轻量恢复提示 */
   webRemoteControlTerminalTransportState?: WebRemoteControlTerminalTransportState;
-  /** Entry loading kept until the phone web-remote initial workspace is injected; unused on desktop. */
+  /** 手机 Web 远控初始 workspace 注入前继续展示的入口 loading，桌面端不使用 */
   initialWorkspaceLoadingFallback?: ReactNode;
-  /** Web remote control entry flag; development-only by default. */
+  /** Web 远程控制入口能力开关；默认只在 development 启用 */
   webRemoteControlFeatureEnabled?: boolean;
-  /** Assistant code-comment card rollout; off keeps the raw directive. */
+  /** Assistant code-comment 卡片灰度；默认关闭，关闭时保留原始 directive。 */
   assistantCodeCommentCardsEnabled?: boolean;
 }
 
@@ -96,8 +112,11 @@ export interface WorkspaceSettingsLayerProps {
   windowsWindowControlsRightPaddingPx?: number;
   captionWorkspacePath?: string | null;
   onBack?: () => void;
+  /** 设置页分享管理「跳转对话」；与 Root 层 SettingsPage 使用同一导航入口。 */
+  onOpenTask?: (target: SettingsShareTaskTarget) => void;
   onCreateTask?: (request?: CreateTaskRequest) => void;
   onOpenWorkspace?: () => void;
+  onOpenRemoteWorkspace?: () => void;
   allowOpenWorkspace?: RootProps["allowOpenWorkspace"];
   onLogin?: () => void;
   onLogout?: () => void;

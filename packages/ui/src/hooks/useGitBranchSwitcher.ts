@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   GitBranchMutationResult,
   GitLocalBranchListResult,
@@ -26,9 +26,9 @@ import { logger } from "@/logger.js";
 
 interface UseGitBranchSwitcherOptions {
   workspacePath: string;
-  // gitSummary is the source of truth for HEAD (fed back live by the file watcher). Its
-  // current branch/HEAD type is passed in to discard possibly stale local branch snapshots
-  // whenever the underlying HEAD changes.
+  scopeKey?: string;
+  // gitSummary 是 HEAD 的真实来源(由文件 watcher 实时回灌)。传入它的当前分支/HEAD 类型，
+  // 用于在底层 HEAD 变化时丢弃可能过期的本地分支快照。
   currentBranchName: string | null;
   headRefType: GitRepositorySummary["headRefType"];
   onRefreshGit: () => void;
@@ -36,13 +36,24 @@ interface UseGitBranchSwitcherOptions {
 
 export function useGitBranchSwitcher({
   workspacePath,
+  scopeKey = workspacePath,
   currentBranchName,
   headRefType,
   onRefreshGit,
 }: UseGitBranchSwitcherOptions) {
   const { gitService } = useServices();
   const { intl, locale } = useZCodeIntl();
-  const numberFormatter = new Intl.NumberFormat(locale);
+  const numberFormatter = useMemo(() => new Intl.NumberFormat(locale), [locale]);
+  const scope = useMemo(() => ({ scopeKey, workspacePath }), [scopeKey, workspacePath]);
+  const activeScopeRef = useRef<object | null>(scope);
+  activeScopeRef.current = scope;
+  const isCurrentScope = useCallback(() => activeScopeRef.current === scope, [scope]);
+  useEffect(() => {
+    activeScopeRef.current = scope;
+    return () => {
+      if (activeScopeRef.current === scope) activeScopeRef.current = null;
+    };
+  }, [scope]);
   const [open, setOpen] = useState(false);
   const [createDialogOpen, setCreateDialogOpen] = useState(false);
   const [createBranchName, setCreateBranchName] = useState("");
@@ -58,6 +69,22 @@ export function useGitBranchSwitcher({
   const [loadingBranches, setLoadingBranches] = useState(false);
   const [mutationPending, setMutationPending] = useState(false);
 
+  const [renderedScope, setRenderedScope] = useState(scope);
+  if (renderedScope !== scope) {
+    // 只重置 Git 状态，不能用包住会话内容的 key 重建 Composer；旧异步响应由 scope 身份拒收。
+    setRenderedScope(scope);
+    setOpen(false);
+    setCreateDialogOpen(false);
+    setCreateBranchName("");
+    setCommitMessage("");
+    setCommitError(null);
+    setSwitchAssistStep(null);
+    setSwitchAssistState(null);
+    setBranchesResult(null);
+    setLoadingBranches(false);
+    setMutationPending(false);
+  }
+
   const resetSwitchAssistState = useCallback(() => {
     setSwitchAssistStep(null);
     setSwitchAssistState(null);
@@ -70,10 +97,11 @@ export function useGitBranchSwitcher({
 
     try {
       const nextResult = await gitService.getLocalBranches({ workspacePath });
-      setBranchesResult(nextResult);
+      if (isCurrentScope()) setBranchesResult(nextResult);
     } catch (error: unknown) {
+      if (!isCurrentScope()) return;
       const message = getErrorMessage(error);
-      logger.warn("[GitBranchSwitcher] Failed to load local branches", {
+      logger.warn("[GitBranchSwitcher] 读取本地分支失败", {
         workspacePath,
         error: message,
       });
@@ -81,30 +109,19 @@ export function useGitBranchSwitcher({
         intl.formatMessage({ id: "git.branchSwitcher.error.requestFailed" }, { error: message }),
       );
     } finally {
-      setLoadingBranches(false);
+      if (isCurrentScope()) setLoadingBranches(false);
     }
-  }, [gitService, intl, workspacePath]);
-
-  useEffect(() => {
-    setOpen(false);
-    setCreateDialogOpen(false);
-    setCreateBranchName("");
-    setBranchesResult(null);
-    resetSwitchAssistState();
-  }, [resetSwitchAssistState, workspacePath]);
+  }, [gitService, intl, workspacePath, isCurrentScope]);
 
   const openRef = useRef(open);
   openRef.current = open;
   useEffect(() => {
-    // Key behavior: as soon as gitSummary's HEAD changes (external branch switch, live
-    // watcher feedback), drop the local branch snapshot cached when the dropdown last opened
-    // so the footer branch label falls back to gitSummary.branchName. Otherwise a stale
-    // branchesResult.currentBranchName masks the real branch and switching "does nothing".
-    // Note: this only resets local UI state -- no refresh/RPC -- to avoid re-introducing a
-    // refresh<->watcher feedback loop.
+    // 关键业务逻辑：gitSummary 的 HEAD 一旦变化(例如外部命令切分支、watcher 实时回灌)，
+    // 就丢弃上一次展开下拉框时缓存的本地分支快照，让底部分支标签回落到 gitSummary.branchName。
+    // 否则 branchesResult.currentBranchName 的旧值会长期遮挡真实分支名，出现“切了不变”。
+    // 注意：这里只重置本地 UI state，不触发任何刷新 / RPC，避免重新引入 refresh<->watcher 自激回路。
     if (openRef.current) {
-      // While open, the live list is shown; clearing it would flicker. The next open
-      // refetches via loadBranches.
+      // 下拉框展开时正展示实时列表，不清空以免列表闪烁；关闭后下次展开会通过 loadBranches 重新拉取。
       return;
     }
     setBranchesResult(null);
@@ -115,8 +132,7 @@ export function useGitBranchSwitcher({
       return;
     }
 
-    // Key behavior: refetch the branch list on every open so a successful switch never
-    // reuses the snapshot from the previous open.
+    // 关键业务逻辑：分支列表每次展开都重新读取一次，避免切换成功后还复用上一次打开时的旧快照。
     void loadBranches();
   }, [loadBranches, open]);
 
@@ -168,13 +184,13 @@ export function useGitBranchSwitcher({
         workspacePath,
         result,
       });
+      if (!isCurrentScope()) return true;
       if (!nextSwitchAssistState) {
         return false;
       }
 
-      // Key behavior: overwrite-style blocks no longer toast directly; they convert to a
-      // "failure card -> commit -> auto-retry switch" flow so the user sees the affected
-      // files first and decides whether to commit and continue.
+      // 关键业务逻辑：overwrite 型阻塞不再直接 toast，而是转成“失败卡片 -> 提交 -> 自动重试切换”流程。
+      // 这样用户能先看见真正受影响的文件，再决定是否提交当前更改继续。
       setOpen(false);
       setCreateDialogOpen(false);
       setCommitError(null);
@@ -183,13 +199,14 @@ export function useGitBranchSwitcher({
       setSwitchAssistStep("blocked");
       return true;
     },
-    [gitService, workspacePath],
+    [gitService, workspacePath, isCurrentScope],
   );
 
   const handleMutationResult = useCallback(
     async (result: GitBranchMutationResult, actionLabel: string) => {
+      if (!isCurrentScope()) return;
       if (!result.ok) {
-        logger.warn("[GitBranchSwitcher] Branch mutation blocked", {
+        logger.warn("[GitBranchSwitcher] 分支变更被阻塞", {
           workspacePath,
           action: result.action,
           branchName: result.branchName,
@@ -198,7 +215,7 @@ export function useGitBranchSwitcher({
         if (await prepareSwitchAssistState(result)) {
           return;
         }
-        notifyMutationFailure(result);
+        if (isCurrentScope()) notifyMutationFailure(result);
         return;
       }
 
@@ -207,7 +224,7 @@ export function useGitBranchSwitcher({
         toast(intl.formatMessage({ id: successMessageId }, { branchName: result.branchName }));
       }
 
-      logger.info(`[GitBranchSwitcher] ${actionLabel} succeeded`, {
+      logger.info(`[GitBranchSwitcher] ${actionLabel}成功`, {
         workspacePath,
         branchName: result.branchName,
         action: result.action,
@@ -233,9 +250,8 @@ export function useGitBranchSwitcher({
             }
           : current,
       );
-      // Key behavior: refresh global git state only when the branch actually changed.
-      // No-op switches to the current branch are success results, but there is no reason to
-      // trigger another refetch.
+      // 关键业务逻辑：只有真正发生分支变更时才刷新全局 Git 状态。
+      // 切到当前分支这类 no-op 已经是成功结果，但没必要再触发一轮额外重拉。
       if (result.didChange || result.created) {
         onRefreshGit();
       }
@@ -245,6 +261,7 @@ export function useGitBranchSwitcher({
       notifyMutationFailure,
       onRefreshGit,
       prepareSwitchAssistState,
+      isCurrentScope,
       resetSwitchAssistState,
       workspacePath,
     ],
@@ -260,10 +277,11 @@ export function useGitBranchSwitcher({
           workspacePath,
           targetBranchName,
         });
-        await handleMutationResult(result, "Switch branch");
+        await handleMutationResult(result, "切换分支");
       } catch (error: unknown) {
+        if (!isCurrentScope()) return;
         const message = getErrorMessage(error);
-        logger.warn("[GitBranchSwitcher] Switch branch request failed", {
+        logger.warn("[GitBranchSwitcher] 切换分支请求失败", {
           workspacePath,
           targetBranchName,
           error: message,
@@ -272,10 +290,10 @@ export function useGitBranchSwitcher({
           intl.formatMessage({ id: "git.branchSwitcher.error.requestFailed" }, { error: message }),
         );
       } finally {
-        setMutationPending(false);
+        if (isCurrentScope()) setMutationPending(false);
       }
     },
-    [gitService, handleMutationResult, intl, workspacePath],
+    [gitService, handleMutationResult, intl, workspacePath, isCurrentScope],
   );
 
   const createBranchAndSwitch = useCallback(async () => {
@@ -292,10 +310,11 @@ export function useGitBranchSwitcher({
         workspacePath,
         branchName,
       });
-      await handleMutationResult(result, "Create and switch branch");
+      await handleMutationResult(result, "创建并切换分支");
     } catch (error: unknown) {
+      if (!isCurrentScope()) return;
       const message = getErrorMessage(error);
-      logger.warn("[GitBranchSwitcher] Create-and-switch request failed", {
+      logger.warn("[GitBranchSwitcher] 创建并切换分支请求失败", {
         workspacePath,
         branchName,
         error: message,
@@ -304,9 +323,9 @@ export function useGitBranchSwitcher({
         intl.formatMessage({ id: "git.branchSwitcher.error.requestFailed" }, { error: message }),
       );
     } finally {
-      setMutationPending(false);
+      if (isCurrentScope()) setMutationPending(false);
     }
-  }, [createBranchName, gitService, handleMutationResult, intl, workspacePath]);
+  }, [createBranchName, gitService, handleMutationResult, intl, workspacePath, isCurrentScope]);
 
   const openSwitchCommitDialog = useCallback(() => {
     setCommitError(null);
@@ -338,7 +357,7 @@ export function useGitBranchSwitcher({
     setMutationPending(true);
 
     try {
-      logger.info("[GitBranchSwitcher] Committing and retrying branch switch", {
+      logger.info("[GitBranchSwitcher] 开始提交并重试切换分支", {
         workspacePath,
         targetBranchName: switchAssistState.targetBranchName,
         stagedPathCount: switchAssistState.stagePaths.length,
@@ -354,16 +373,18 @@ export function useGitBranchSwitcher({
         workspacePath,
         message: nextCommitMessage,
       });
-      onRefreshGit();
+      // 已确认的 Git 操作继续在来源目录完成；切走后不刷新新会话，也不把结果写回新 scope。
+      if (isCurrentScope()) onRefreshGit();
 
       const result = await gitService.switchBranch({
         workspacePath,
         targetBranchName: switchAssistState.targetBranchName,
       });
-      await handleMutationResult(result, "Switch branch after commit");
+      await handleMutationResult(result, "提交后切换分支");
     } catch (error: unknown) {
+      if (!isCurrentScope()) return;
       const message = getErrorMessage(error);
-      logger.warn("[GitBranchSwitcher] Commit-and-switch failed", {
+      logger.warn("[GitBranchSwitcher] 提交并切换分支失败", {
         workspacePath,
         targetBranchName: switchAssistState.targetBranchName,
         error: message,
@@ -375,12 +396,13 @@ export function useGitBranchSwitcher({
         ),
       );
     } finally {
-      setMutationPending(false);
+      if (isCurrentScope()) setMutationPending(false);
     }
   }, [
     commitMessage,
     gitService,
     handleMutationResult,
+    isCurrentScope,
     intl,
     onRefreshGit,
     switchAssistState,

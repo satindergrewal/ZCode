@@ -1,4 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { mkdtemp } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { BashFileOutput } from "./bash-file-output.js";
 import { readCapturedCwd } from "./cwd-capture.js";
 import { defaultCwdDialect } from "./execution-command.js";
@@ -10,10 +12,12 @@ import {
   abortSignalReason,
   isBashMergedOutputRequest,
   isExpectedChildStdinClosureError,
+  resolveDefaultOutputRootDir,
 } from "./execution-utils.js";
 import type {
   ExitState,
   InternalExecutionRunOptions,
+  PreparedBashOutput,
   StopReason,
 } from "./execution-adapter-types.js";
 import type {
@@ -23,7 +27,107 @@ import type {
   ExecutionShellDialect,
 } from "@zcode/contracts";
 
+const BASH_TEMP_DIRECTORY_PREFIX = "zcode-bash-";
+const BASH_TEMP_UNAVAILABLE_CODES = new Set([
+  "EACCES",
+  "EPERM",
+  "EROFS",
+  "ENOENT",
+  "ENOTDIR",
+  "ENOSPC",
+  "EDQUOT",
+]);
+
 export class NodeExecutionAdapterRun extends NodeExecutionAdapterProcess {
+  private bashTempRoot?: Promise<string>;
+
+  protected usesBashTempOutput(request: ExecutionRequest): boolean {
+    return this.options.bashOutputTempDir !== undefined && isBashMergedOutputRequest(request);
+  }
+
+  private getBashTempRoot(): Promise<string> {
+    if (!this.bashTempRoot) {
+      const pending = mkdtemp(join(this.options.bashOutputTempDir!, BASH_TEMP_DIRECTORY_PREFIX));
+      this.bashTempRoot = pending;
+      void pending.catch(() => {
+        if (this.bashTempRoot === pending) this.bashTempRoot = undefined;
+      });
+    }
+    return this.bashTempRoot;
+  }
+
+  protected async prepareBashOutput(
+    request: ExecutionRequest,
+    options: ExecutionRunOptions,
+  ): Promise<{ prepared: PreparedBashOutput } | { result: ExecutionResult }> {
+    const startedAt = new Date();
+    let stopped = false;
+    const executionId = this.registerActiveExecution(() => {
+      stopped = true;
+    });
+    const releasePreparation = () => this.completeActiveExecution(executionId);
+    const isStopped = () => stopped || this.closePromise !== undefined || options.signal?.aborted;
+    let file: BashFileOutput | undefined;
+    const cancelled = async () => {
+      await file?.discard();
+      releasePreparation();
+      return {
+        result: this.createStoppedResult(
+          startedAt,
+          "cancelled",
+          "Execution cancelled before spawn",
+        ),
+      };
+    };
+    try {
+      if (isStopped()) return await cancelled();
+      const legacyOutputEncoding = resolveLegacyExecutionOutputEncoding({
+        platform: this.platform,
+        processEnv: this.processEnv,
+      });
+      const knownPath = this.outputPathForRequest(request, "stdout")!;
+      // 请求可能被复用；缓存保存的是实际路径，降级根必须始终来自原有配置。
+      const fallbackPath = join(
+        this.options.outputRootDir ?? resolveDefaultOutputRootDir(this.options.processEnv),
+        basename(dirname(knownPath)),
+        basename(knownPath),
+      );
+      try {
+        const root = await this.getBashTempRoot();
+        if (isStopped()) return await cancelled();
+        const path = join(root, basename(dirname(fallbackPath)), basename(fallbackPath));
+        file = new BashFileOutput(path, this.platform, legacyOutputEncoding);
+        await file.prepare();
+      } catch (error) {
+        if (isStopped()) return await cancelled();
+        if (!BASH_TEMP_UNAVAILABLE_CODES.has((error as NodeJS.ErrnoException).code ?? ""))
+          throw error;
+        await file?.discard();
+        // 搜索数据目录会把正在写入的输出再次读回；优先隔离到 tmp，失败后完整复用旧文件实现。
+        file = new BashFileOutput(fallbackPath, this.platform, legacyOutputEncoding);
+        await file.prepare();
+      }
+      if (isStopped()) return await cancelled();
+      // 路径必须在后台记录和文件入口发布之前确定，不能在 spawn 后再降级或重新打开。
+      this.outputPathsByRequest.set(request, {
+        outputPath: file.path,
+        stdoutPersistedOutputPath: file.path,
+      });
+      return { prepared: { file, legacyOutputEncoding, releasePreparation } };
+    } catch (error) {
+      await file?.discard();
+      releasePreparation();
+      if (isStopped()) return await cancelled();
+      return {
+        result: this.createStoppedResult(
+          startedAt,
+          "spawn_error",
+          this.toFailure("spawn_error", error).message,
+        ),
+      };
+    }
+  }
+
   async run(
     request: ExecutionRequest,
     options: ExecutionRunOptions = {},
@@ -33,6 +137,15 @@ export class NodeExecutionAdapterRun extends NodeExecutionAdapterProcess {
     let requestStop: (reason: StopReason) => void = () => undefined;
     let outputLimitExceeded = false;
     const internalOptions = options as InternalExecutionRunOptions;
+    let preparedOutput = internalOptions.preparedBashOutput;
+    if (!preparedOutput && this.usesBashTempOutput(request)) {
+      const preparation = await this.prepareBashOutput(request, options);
+      if ("result" in preparation) {
+        this.emitResult(options, preparation.result);
+        return preparation.result;
+      }
+      preparedOutput = preparation.prepared;
+    }
     const aggregatePersistedBudget = internalOptions.sharePersistedOutputLimitAcrossStreams
       ? {
           bytes: 0,
@@ -41,10 +154,14 @@ export class NodeExecutionAdapterRun extends NodeExecutionAdapterProcess {
       : undefined;
 
     if (this.closePromise) {
+      await preparedOutput?.file.discard();
+      preparedOutput?.releasePreparation();
       return this.createStoppedResult(startedAt, "cancelled", "Execution adapter is shutting down");
     }
 
     if (options.signal?.aborted) {
+      await preparedOutput?.file.discard();
+      preparedOutput?.releasePreparation();
       return this.createStoppedResult(startedAt, "cancelled", "Execution cancelled before spawn");
     }
 
@@ -65,19 +182,23 @@ export class NodeExecutionAdapterRun extends NodeExecutionAdapterProcess {
             }
           }
         : undefined;
-    const legacyOutputEncoding = resolveLegacyExecutionOutputEncoding({
-      platform: this.platform,
-      processEnv: this.processEnv,
-    });
-    // Resolving the task record separately would sync-run Windows chcp again; reuse the execution's encoding.
+    const legacyOutputEncoding = preparedOutput
+      ? preparedOutput.legacyOutputEncoding
+      : resolveLegacyExecutionOutputEncoding({
+          platform: this.platform,
+          processEnv: this.processEnv,
+        });
+    // 任务记录单独解析会重复同步执行 Windows chcp；复用执行时的编码值。
     internalOptions.onOutputEncodingResolved?.(legacyOutputEncoding);
-    const file = useBashMergedOutput
-      ? new BashFileOutput(
-          this.outputPathForRequest(request, "stdout")!,
-          this.platform,
-          legacyOutputEncoding,
-        )
-      : undefined;
+    const file =
+      preparedOutput?.file ??
+      (useBashMergedOutput
+        ? new BashFileOutput(
+            this.outputPathForRequest(request, "stdout")!,
+            this.platform,
+            legacyOutputEncoding,
+          )
+        : undefined);
     const stdout = file
       ? undefined
       : this.createOutputCollector(
@@ -113,7 +234,7 @@ export class NodeExecutionAdapterRun extends NodeExecutionAdapterProcess {
     const timeoutMs = request.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     let finishExit: (state: ExitState) => void = () => undefined;
     let finishResourceTelemetry: (state: ExitState) => void = () => undefined;
-    // The timeout timer starts only after spawn (see below); a stop before spawn means cancel or adapter close.
+    // timeout 计时器在 spawn 后才启动（见下），spawn 前的停止只可能来自取消或 adapter 关闭。
     const createPreSpawnStoppedResult = () =>
       this.createStoppedResult(
         startedAt,
@@ -133,8 +254,8 @@ export class NodeExecutionAdapterRun extends NodeExecutionAdapterProcess {
       }
       const startedChild = child;
       terminationRequested = true;
-      // Root shell exit does not mean its group and pipe-inheriting descendants exited.
-      // cancel/close must still clean up the whole execution after the leader exits, avoiding orphans.
+      // root shell exit 不代表其进程组和继承 pipe 的后代已经退出。
+      // cancel/close 必须在组长 exit 后仍能清理整个 execution，避免 orphan。
       this.terminateProcessTree(startedChild, useBashMergedOutput);
       if (file) {
         finishExit({ code: timedOut ? 143 : 137 });
@@ -146,8 +267,8 @@ export class NodeExecutionAdapterRun extends NodeExecutionAdapterProcess {
             signal: "SIGKILL",
           });
         }
-        // Detached descendants may be unreachable via taskkill or PGID;
-        // release ZCode's read ends so unknown processes cannot keep the CLI alive.
+        // Windows 的 taskkill 或 POSIX 的 PGID 都可能已无法寻址脱离的后代；
+        // 最终释放 ZCode 持有的读端，不能继续让未知进程保活 CLI。
         this.destroyChildOutputStreams(startedChild);
       }, FORCE_EXIT_AFTER_KILL_MS);
       forceExitTimer.unref?.();
@@ -167,6 +288,7 @@ export class NodeExecutionAdapterRun extends NodeExecutionAdapterProcess {
     };
 
     const executionId = this.registerActiveExecution(requestStop);
+    preparedOutput?.releasePreparation();
     const abortHandler = () => {
       const reason = abortSignalReason(options.signal);
       requestStop(reason === "output_limit" ? "output_limit" : "cancelled");
@@ -178,17 +300,18 @@ export class NodeExecutionAdapterRun extends NodeExecutionAdapterProcess {
     }
 
     try {
-      const prepared = await this.prepareChildSpawn(request);
+      const prepared = await this.prepareChildSpawn(request, options.signal);
 
-      // Shell init snapshot creation is async; the user may cancel or close the adapter while waiting.
+      // shell init snapshot 创建是异步的；用户可能在等待期间取消或关闭 adapter。
 
       const stoppedAfterCommandPreparation = stoppedBeforeSpawn();
       if (stoppedAfterCommandPreparation) {
+        if (preparedOutput) await file?.discard();
         return stoppedAfterCommandPreparation;
       }
 
       if (file) {
-        await file.prepare();
+        if (!preparedOutput) await file.prepare();
         const stoppedAfterOutputPreparation = stoppedBeforeSpawn();
         if (stoppedAfterOutputPreparation) {
           await file.discard();
@@ -273,10 +396,10 @@ export class NodeExecutionAdapterRun extends NodeExecutionAdapterProcess {
 
       this.emit(options, { type: "started", pid: spawnedChild.pid, timestamp: startedAt });
 
-      // Rationale: moving the timer to the prepare phase dates from the protected-resource sandbox era, where the
-      // capability probe could hang forever and the total timeout had to cover setup. Without the sandbox, prepare
-      // only runs known async steps (shell snapshot, artifacts), so timeoutMs again covers just the child run;
-      // this avoids timed_out before start on slow shell init or short timeouts. Cancel/close in prepare is still caught by stoppedBeforeSpawn.
+      // 复原原因：计时器提前到准备阶段是 protected-resource sandbox 时代的行为——capability
+      // probe 可能无限挂起，总超时必须覆盖准备期。sandbox 撤除后准备阶段只剩 shell snapshot /
+      // artifact 等既有异步步骤，timeoutMs 恢复为只约束子进程运行，避免 shell 初始化较慢或
+      // timeout 较短时命令尚未启动就被判 timed_out；准备期间的取消与关闭仍由 stoppedBeforeSpawn 兜底。
       if (timeoutMs > 0) {
         timeoutTimer = setTimeout(() => requestStop("timeout"), timeoutMs);
       }

@@ -1,14 +1,18 @@
-/* oxlint-disable eslint(max-lines) -- share error/preflight contracts and cross-RPC redaction rules share one boundary so UI, Host and API never drift. */
+/* oxlint-disable eslint(max-lines) -- Share 的错误/预检公共契约与跨 RPC 脱敏规则必须保持在同一边界，避免 UI、Host 和 API 各自漂移。 */
 import type {
   ConversationShareAccessMode,
   ConversationShareCapabilities,
   ConversationShareContinuation,
+  ConversationShareManagedItem,
+  ConversationShareManagedList,
   ConversationSharePreview,
   ConversationShareRecord,
+  ConversationShareRejection,
+  ConversationShareTtlOptions,
   Locale,
 } from "@zcode/shared";
-import { ServiceChannels } from "@zcode/shared";
-import type { ConversationRow } from "@zcode/shared/zcode-protocol-v4";
+import { conversationShareRejectionSchema, ServiceChannels } from "@zcode/shared";
+import type { WireConversationRow } from "@zcode/shared/zcode-protocol-v4";
 import { Event as RpcEvent, type Event } from "@zcode/rpc";
 
 import { createServiceDescriptor } from "../descriptors.js";
@@ -26,10 +30,12 @@ export interface PublishTextConversationInput {
   sessionId: string;
   title: string;
   accessMode: ConversationShareAccessMode;
+  /** 分享有效时长；省略时使用服务端默认值。必须落在预检返回的 ttlOptions 范围内。 */
+  ttlMs?: number;
   selection: ConversationShareSelection;
   clientRequestId: string;
   disclosureAcceptedAt: number;
-  /** UI locale; decides whether the returned share_url points at the zh or en site. By default the server-issued URL is untouched. */
+  /** 界面语言；决定返回的 share_url 落在中文站还是英文站。缺省不改写服务端下发的链接。 */
   locale?: Locale;
 }
 
@@ -49,8 +55,17 @@ export interface ConversationShareAllowedArtifact {
 }
 
 export interface ConversationShareTurnPreflightResult {
-  /** Converted public row count; re-aggregable per turn on selection changes, with no cached capacity errors across the set. */
+  /** 已转换的公开行数；选择变化时可按轮重新聚合，不缓存整组选中项的容量错误。 */
   rowBudget?: { count: number; limit: number };
+  /**
+   * 该轮会上传的文件（不透明去重键 + 字节数）。数量与总大小上限是整组选中项的约束，
+   * 由 UI 按当前选中轮按 key 去重后重算，不作为某一轮的阻断项缓存。
+   */
+  artifactBudget?: {
+    items: readonly { key: string; bytes: number }[];
+    countLimit: number;
+    bytesLimit: number;
+  };
   productTurnId: string;
   turnFingerprint?: string;
   blockingIssues: readonly ConversationShareFailureIssue[];
@@ -66,6 +81,8 @@ export interface ConversationSharePreflightResult {
   skippableWarnings: readonly ConversationShareFailureIssue[];
   deferredIssues: readonly ConversationShareFailureIssue[];
   supportedArtifactTypes: readonly ConversationShareAllowedArtifact[];
+  /** 发布方服务端声明的有效期范围；未声明时省略，UI 不显示有效期选择。 */
+  ttlOptions?: ConversationShareTtlOptions;
   turnResults: readonly ConversationShareTurnPreflightResult[];
 }
 
@@ -92,9 +109,10 @@ export type ConversationShareFailureReasonCode =
   | "artifact_extension_missing"
   | "artifact_outside_workspace"
   | "artifact_changed"
+  | "content_unavailable"
   | "artifact_read_failed"
-  // Known size overflow: the artifact exceeds the server max_artifact_bytes or the channel limit.
-  // Unlike artifact_read_failed (uncertain), it is a definite block at selection time.
+  // 已知容量超限：附件真实大小超过服务端 max_artifact_bytes 或通道可搬运上限。
+  // 与 artifact_read_failed（不确定）不同，它在选择阶段就是确定阻断。
   | "artifact_size_limit"
   | "artifact_manifest"
   | "payload_limit"
@@ -104,12 +122,33 @@ export type ConversationShareFailureReasonCode =
   | "invalid_conversation";
 
 export type ConversationShareFailureIssueCode =
+  | "authentication_required"
+  | "network"
+  | "service_unavailable"
+  | "rate_limited"
+  | "feature_disabled"
+  | "connection_unavailable"
+  | "invalid_contract"
+  | "disclosure_required"
   | ConversationShareFailureReasonCode
   | "rows_limit"
   | "artifact_count_limit"
   | "artifact_total_size_limit"
   | "payload_size_limit"
   | "upload_incomplete"
+  // 以下由服务端拒绝的 rule 映射而来（见 conversationShareServerRejection.ts）。
+  | "unsupported_content"
+  | "artifact_type_rejected"
+  | "artifact_format_mismatch"
+  | "artifact_dimensions_exceeded"
+  | "artifact_corrupted"
+  | "artifact_encoding_invalid"
+  | "artifact_upload_rejected"
+  | "artifact_upload_missing"
+  | "content_blocks_limit"
+  | "preparation_stale"
+  | "conversation_safety_rejected"
+  | "artifact_safety_rejected"
   | "unknown";
 
 export interface ConversationShareFailureIssue {
@@ -118,12 +157,12 @@ export interface ConversationShareFailureIssue {
   rowId?: number;
   turnOrdinal?: number;
   /**
-   * Product-turn identity of the question.
+   * 问题所属的 product turn 身份。
    *
-   // The UI's deselect-turn once indexed its per-query list by turnOrdinal, but turnOrdinal is
-   // the service's index over ALL turnHeaders; the two numberings misalign in conversations with
-   // system-context turns or multiple steer queries, deselecting the wrong turn. Address turns by
-   // identity; turnOrdinal is display copy only.
+   * UI 的「取消选择该轮」曾用 turnOrdinal 去索引自己的 per-query 列表，
+   * 而 turnOrdinal 是 service 按全部 turnHeader 编号的序号，两套编号在含系统上下文轮
+   * 或多 steer query 的会话里必然错位，导致取消到别的轮次。轮次定位必须按身份，
+   * turnOrdinal 只用于展示文案。
    */
   productTurnId?: string;
   artifactDisplayName?: string;
@@ -172,8 +211,8 @@ function inferFailureReasonCode(message: string): ConversationShareFailureReason
   if (/extension is missing/iu.test(message)) return "artifact_extension_missing";
   if (/outside the workspace/iu.test(message)) return "artifact_outside_workspace";
   if (/changed after|file changed|size\/mtime/iu.test(message)) return "artifact_changed";
-  // The local/remote artifact sources' fallback message is artifact-cannot-be-read; the old regex
-  // covered only ended|source|chunk|readable, so read failures were misjudged invalid_conversation.
+  // 本地/远程 artifact source 的兜底消息是 "artifact cannot be read"，
+  // 旧正则只覆盖 ended|source|chunk|readable，读失败因此被误判为 invalid_conversation。
   if (/artifact (?:ended|source|chunk|readable|cannot be read)/iu.test(message)) {
     return "artifact_read_failed";
   }
@@ -186,6 +225,7 @@ function inferFailureReasonCode(message: string): ConversationShareFailureReason
 
 export interface ConversationShareFailureDetails {
   requestId?: string;
+  clientRequestId?: string;
   status?: number;
   code?: number;
   reasonCode?: ConversationShareFailureReasonCode;
@@ -193,7 +233,9 @@ export interface ConversationShareFailureDetails {
   issues?: readonly ConversationShareFailureIssue[];
   issueCount?: number;
   omittedIssueCount?: number;
-  /** Underlying error for host-side diagnostics only; never enters the details sent to renderers. */
+  /** 服务端拒绝的结构化坐标，已由 shared schema 限长校验；原样进入错误详情弹层。 */
+  rejection?: ConversationShareRejection;
+  /** 仅用于 host 侧诊断的底层错误；绝不进入发给 Renderer 的 details。 */
   cause?: unknown;
 }
 
@@ -221,9 +263,8 @@ function sanitizeFailureIssue(
       ? value
       : undefined;
   const artifactDisplayName = issue.artifactDisplayName?.trim();
-  // When displayName holds a path/URL or is overlong, returning null filters the whole issue -
-  // redaction should hide the path, not discard the diagnosis. Strip only the field and keep
-  // code/scope and other locators.
+  // displayName 含路径/URL 或超长时，整条 issue 返回 null 会被过滤——脱敏目标是
+  // 不泄露路径，而不是丢掉整条诊断信息。改为只剥离该字段，保留 code/scope 等定位信息。
   const safeArtifactDisplayName =
     artifactDisplayName &&
     artifactDisplayName.length <= 128 &&
@@ -277,8 +318,8 @@ function sanitizeFailureIssue(
 }
 
 /**
- * Trim and sanitize an issue list into an RPC-safe payload; returns the dropped count.
- * Non-blocking warnings and blocking issues share one redaction ruleset.
+ * 把 issue 列表裁剪并清洗成可安全跨 RPC 的载荷，返回被省略的条数。
+ * 非阻断 warning 与阻断 issue 共用同一套脱敏规则。
  */
 export function sanitizeConversationShareIssues(issues: readonly ConversationShareFailureIssue[]): {
   issues: readonly ConversationShareFailureIssue[];
@@ -312,6 +353,8 @@ function sanitizeFailureDiagnostics(
 export class ConversationShareServiceError extends Error {
   readonly kind: ConversationShareServiceErrorKind;
   readonly requestId?: string;
+  readonly clientRequestId?: string;
+  readonly rejection?: ConversationShareRejection;
   readonly status?: number;
   readonly code?: number;
   readonly reasonCode: ConversationShareFailureReasonCode;
@@ -319,7 +362,7 @@ export class ConversationShareServiceError extends Error {
   readonly issues?: readonly ConversationShareFailureIssue[];
   readonly issueCount: number;
   readonly omittedIssueCount: number;
-  /** Safety-error payload delivered to the renderer via the existing RPC details field. */
+  /** 通过现有 RPC details 字段传给 Renderer 的安全错误载荷。 */
   readonly details?: ConversationShareFailureDetails;
 
   constructor(
@@ -334,6 +377,12 @@ export class ConversationShareServiceError extends Error {
     if (requestId && /^[A-Za-z0-9._:-]{1,128}$/u.test(requestId)) {
       this.requestId = requestId;
     }
+    const clientRequestId = details.clientRequestId?.trim();
+    if (clientRequestId && /^[A-Za-z0-9._:-]{1,128}$/u.test(clientRequestId)) {
+      this.clientRequestId = clientRequestId;
+    }
+    const rejection = conversationShareRejectionSchema.safeParse(details.rejection);
+    if (rejection.success) this.rejection = rejection.data;
     if (Number.isSafeInteger(details.status)) this.status = details.status;
     if (Number.isSafeInteger(details.code)) this.code = details.code;
     this.reasonCode = details.reasonCode ?? inferFailureReasonCode(message);
@@ -349,6 +398,8 @@ export class ConversationShareServiceError extends Error {
     }
     const safeDetails: ConversationShareFailureDetails = {
       ...(this.requestId === undefined ? {} : { requestId: this.requestId }),
+      ...(this.clientRequestId === undefined ? {} : { clientRequestId: this.clientRequestId }),
+      ...(this.rejection === undefined ? {} : { rejection: this.rejection }),
       ...(this.status === undefined ? {} : { status: this.status }),
       ...(this.code === undefined ? {} : { code: this.code }),
       reasonCode: this.reasonCode,
@@ -369,8 +420,8 @@ export interface ConversationSharePublishProgress {
   completedArtifacts: number;
   totalArtifacts: number;
   /**
-   * Non-blocking: publishing continues but these artifacts are skipped (e.g. a referenced file no
-   * longer exists). Already sanitized via sanitizeConversationShareIssues; RPC-safe.
+   * 非阻断提示：发布照常继续，但这些结果物被跳过（例如正文引用的文件已不存在）。
+   * 已过 sanitizeConversationShareIssues 脱敏，可安全跨 RPC。
    */
   warnings?: readonly ConversationShareFailureIssue[];
   omittedWarningCount?: number;
@@ -386,23 +437,24 @@ export interface ConversationShareImportProgress {
 export interface ImportConversationShareInput {
   shareCode: string;
   clientRequestId: string;
-  /** Target captured by the current renderer; the deep link itself carries no path or identity. */
+  /** 当前 renderer 捕获的目标；Deep Link 本身不得携带路径或 identity。 */
   targetWorkspacePath?: string;
   targetWorkspaceIdentity?: string;
   targetWorkspaceKind?: "local" | "remote";
-  /** UI locale; decides the imported session title prefix. The back link always stores the canonical path. */
+  /** 界面语言；决定导入会话的标题前缀。回链本身固定存规范路径。 */
   locale?: Locale;
 }
 
-/** Public-rows copy persisted at import; renders the read-only block offline, no re-fetch. */
+/** 导入时落盘的公开 rows 副本；会话里的只读块靠它渲染，不回源。 */
 export interface ImportedConversationShare {
+  contentBlocks?: unknown[];
   shareId: string;
   contextId: string;
   title: string;
-  rows: ConversationRow[];
+  rows: WireConversationRow[];
   /**
-   * Rows skipped because this build cannot render them (newer row kind or formatVersion).
-   * When >0 the read-only block must show a soft notice, or users assume content is lost.
+   * 本端渲染不了、已跳过的行数（副本里有新 row kind，或 formatVersion 比本端新）。
+   * >0 时只读块顶部必须出软提示，否则用户会以为内容丢了。
    */
   unsupportedRowCount: number;
   artifacts: Array<{
@@ -437,7 +489,7 @@ export interface IConversationShareService {
     operationId: string,
   ): Promise<ImportConversationShareResult>;
   onDynamicImportProgress(operationId: string): Event<ConversationShareImportProgress>;
-  /** Reads the public rows persisted at import; null when absent (no read-only block renders). */
+  /** 读取导入时落盘的公开 rows；找不到返回 null（会话里就不渲染只读块）。 */
   getImportedConversation(input: {
     workspacePath: string;
     contextId: string;
@@ -447,6 +499,13 @@ export interface IConversationShareService {
     shareCode: string;
     clientRequestId: string;
   }): Promise<ConversationShareContinuation>;
+  /** 当前 Host 登录账号的分享管理列表；cursor 原样回传上一页的 next_cursor。 */
+  listManagedShares(input: { cursor?: string }): Promise<ConversationShareManagedList>;
+  /** 停止分享（服务端 revoke）；重复调用幂等。 */
+  revokeManagedShare(shareId: string): Promise<ConversationShareManagedItem>;
+  restoreManagedShare(shareId: string): Promise<ConversationShareManagedItem>;
+  /** 删除分享，不可恢复；重复调用幂等。 */
+  deleteManagedShare(shareId: string): Promise<void>;
 }
 
 export const IConversationShareService = createServiceDescriptor<IConversationShareService>(
@@ -454,15 +513,15 @@ export const IConversationShareService = createServiceDescriptor<IConversationSh
 );
 
 /**
- * Uniform unavailable-share gate.
+ * 分享能力不可用时的统一门禁实现。
  *
- * Every host without share support (desktop-attached remote, server remote, ...) must reject all
- * writes and return empty event streams. Hand-writing one per host misses methods when
- * IConversationShareService grows, so generate them here.
+ * 每个不支持分享的宿主（desktop-attached remote、server remote 等）都要拒绝全部
+ * 写操作并返回空事件流。手写会让 IConversationShareService 新增方法时漏改某个宿主，
+ * 所以由这里集中生成。
  */
 export function createUnsupportedConversationShareService(options: {
   message: string;
-  /** Optional audit hook for hosts that log rejected action names. */
+  /** 可选审计钩子：宿主想记录被拒绝的动作名时传入。 */
   onRejected?: (action: string) => void;
 }): IConversationShareService {
   const reject = (action: string) => async (): Promise<never> => {
@@ -477,9 +536,13 @@ export function createUnsupportedConversationShareService(options: {
     onDynamicPublishProgress: noEvents,
     importShare: reject("importShare"),
     onDynamicImportProgress: noEvents,
-    // Read-only query: return null instead of throwing when unavailable - the read-only block simply does not render.
+    // 只读查询：不可用环境下返回 null 而不是抛错，会话里就是不渲染只读块。
     getImportedConversation: async () => null,
     getPreview: reject("getPreview"),
     getContinuation: reject("getContinuation"),
+    listManagedShares: reject("listManagedShares"),
+    revokeManagedShare: reject("revokeManagedShare"),
+    restoreManagedShare: reject("restoreManagedShare"),
+    deleteManagedShare: reject("deleteManagedShare"),
   };
 }

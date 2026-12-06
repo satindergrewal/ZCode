@@ -1,5 +1,5 @@
 /**
- * * MCP user-directory module: main entry.
+ * MCP 用户目录模块 - 主入口
  */
 
 import { readFile } from "node:fs/promises";
@@ -15,11 +15,13 @@ import type {
   NativeMcpServerRecord,
   SaveCliMcpToUserDirectoryRequest,
 } from "@zcode/shared";
+import { readJsonObjectFileForUpdate, updateJsonObjectFile } from "@zcode/services/node";
 import type { McpConfigKeyName } from "./types.js";
-import { isRecord, readJsonObject, writeTextAtomic } from "./utils.js";
+import { isRecord } from "./utils.js";
 import { migrateLegacyCommonMcp } from "./legacy.js";
+import { logger } from "../logger.js";
 
-// // Re-exports types and functions.
+// 重新导出类型和函数
 export type { McpConfigKeyName, OpenCodeMcpServerConfig, McpSourceDescriptor } from "./types.js";
 export { MCP_SOURCE_DESCRIPTORS, getSourceDescriptor } from "./types.js";
 export { migrateLegacyCommonMcp } from "./legacy.js";
@@ -44,9 +46,9 @@ const ZCODE_MCP_DESCRIPTOR: DirectoryMcpDescriptor = {
   configKeyName: "mcp.servers",
 };
 const ENABLED_KEY = "enabled";
-// # Legacy: early desktop wrote the disabled state as enable while the CLI contract (contracts McpServerConfigBase)
-// # always used enabled, giving one server two truths and restarting disabled servers.
-// # Reads/writes honor enabled only; this one-time migration goes away once legacy configs drain.
+// 历史遗留：桌面端早期把停用状态写成 enable，而 CLI 契约字段（contracts McpServerConfigBase）
+// 一直是 enabled，导致同一条 server 出现两套口径、停用后仍被 agent 拉起。
+// 现在读写逻辑一律只认 enabled，这里只保留一次性迁移；存量配置清空后整块删除。
 const LEGACY_ENABLE_KEY = "enable";
 
 const AGENTS_MCP_DESCRIPTOR: DirectoryMcpDescriptor = {
@@ -149,14 +151,6 @@ function writeServerMapToJson(
   };
 }
 
-async function readUserCliConfig(): Promise<Record<string, unknown>> {
-  return (await readJsonObject(getUserCliConfigPath())) ?? {};
-}
-
-async function writeUserCliConfig(config: Record<string, unknown>): Promise<void> {
-  await writeTextAtomic(getUserCliConfigPath(), `${JSON.stringify(config, null, 2)}\n`);
-}
-
 function readServerEnabled(config: Record<string, unknown>): boolean {
   return config[ENABLED_KEY] !== false;
 }
@@ -165,8 +159,8 @@ function setServerEnabled(
   config: Record<string, unknown>,
   enabled: boolean,
 ): Record<string, unknown> {
-  // # Enabled is the default: persist no extra field and scrub any legacy enable,
-  // # avoiding enable:false + enabled:true contradictions.
+  // 启用是默认态，不落盘冗余字段；同时清掉可能残留的 legacy enable，
+  // 避免再产出 enable:false + enabled:true 这类自相矛盾的配置。
   const { [LEGACY_ENABLE_KEY]: _legacyEnable, [ENABLED_KEY]: _enabled, ...rest } = config;
   if (enabled) {
     return rest;
@@ -187,8 +181,8 @@ function migrateLegacyEnableFlag(serverMap: Record<string, Record<string, unknow
       continue;
     }
     changed = true;
-    // # On conflict, disabled wins: desktop enable:false writes never cleaned legacy enabled:true from imports,
-    // # so honoring enabled would revive servers the user turned off.
+    // 两个字段冲突时以「停用」为准：桌面端写 enable:false 时不会清理外部导入残留的
+    // enabled:true，若按 enabled 取值会把用户关掉的 server 重新拉起。
     const disabled = config[LEGACY_ENABLE_KEY] === false || config[ENABLED_KEY] === false;
     migrated[name] = setServerEnabled(config, !disabled);
   }
@@ -240,15 +234,25 @@ function findDescriptorByLocation(location: SettingsDirectoryLocation): Director
   return descriptor;
 }
 
+// 修复：设置页的三个写入方原来用宽松读取（读失败、JSON 损坏或根节点不是对象都当作空对象），
+// 再用不设权限的原子写落盘，会把整份 config.json（provider、MCP secret）冲成只剩 MCP 字段，且权限跟随 umask。
+// 现在统一走 updateJsonObjectFile：严格读取（损坏时抛错、字节不变）+ 写前重读 + 原子替换（0600）。
+// 没有改动时先用严格读取判断并直接返回，不新建或重写文件。
 async function cleanupLegacyMcpEnabledOverride(
   location: SettingsDirectoryLocation,
   name: string,
 ): Promise<void> {
-  const userConfig = await readUserCliConfig();
-  const result = removeLegacyMcpEnabledOverride(userConfig, location, name);
-  if (result.changed) {
-    await writeUserCliConfig(result.config);
+  const filePath = getUserCliConfigPath();
+  if (
+    !removeLegacyMcpEnabledOverride(await readJsonObjectFileForUpdate(filePath), location, name)
+      .changed
+  ) {
+    return;
   }
+  await updateJsonObjectFile(
+    filePath,
+    (current) => removeLegacyMcpEnabledOverride(current, location, name).config,
+  );
 }
 
 async function writeServerEnabledToFile(
@@ -260,25 +264,26 @@ async function writeServerEnabledToFile(
   const scope: Exclude<McpScope, "common"> = location.scope === "project" ? "workspace" : "user";
   const workspacePath = scope === "workspace" ? location.projectPath : undefined;
   const filePath = buildDirectoryConfigPath(descriptor, scope, workspacePath);
-  const current = (await readJsonObject(filePath)) ?? {};
-  const serverMap = readServerMapFromJson(current, descriptor.configKeyName);
-  const currentServer = serverMap[name];
-  if (!isRecord(currentServer)) {
+  const hasServer = (current: Record<string, unknown>) =>
+    isRecord(readServerMapFromJson(current, descriptor.configKeyName)[name]);
+  if (!hasServer(await readJsonObjectFileForUpdate(filePath))) {
     return;
   }
 
-  // # MCP already has mcp.servers/mcpServers; keep the disabled flag inside the server object
-  // # instead of a top-level dir key mixed into real MCP config.
-  const nextServerMap = {
-    ...serverMap,
-    [name]: setServerEnabled(currentServer, enabled),
-  };
-  let next = writeServerMapToJson(current, descriptor.configKeyName, nextServerMap);
-  const legacyCleanup = removeLegacyMcpEnabledOverride(next, location, name);
-  if (legacyCleanup.changed) {
-    next = legacyCleanup.config;
-  }
-  await writeTextAtomic(filePath, `${JSON.stringify(next, null, 2)}\n`);
+  await updateJsonObjectFile(filePath, (current) => {
+    if (!hasServer(current)) {
+      return current;
+    }
+    const serverMap = readServerMapFromJson(current, descriptor.configKeyName);
+    // MCP 自身已有 mcp.servers/mcpServers 结构；禁用状态写在 server 配置对象内，
+    // 避免把目录路径写到 mcp 顶层后和真实 MCP 配置混在一起。
+    const nextServerMap = {
+      ...serverMap,
+      [name]: setServerEnabled(serverMap[name]!, enabled),
+    };
+    const next = writeServerMapToJson(current, descriptor.configKeyName, nextServerMap);
+    return removeLegacyMcpEnabledOverride(next, location, name).config;
+  });
 }
 
 async function readDirectoryServersFromFile(
@@ -297,13 +302,19 @@ async function readDirectoryServersFromFile(
     const serverMap = migration.servers;
 
     if (migration.changed) {
-      // # Fold legacy enable into enabled in place; skip the write when nothing remains, keeping it idempotent.
-      // # A failed write (read-only dir, permissions) must not block loading: memory is already correct; retry next load.
+      // 就地把存量 enable 折叠成 enabled 并落盘，用户无感；没有残留时不写文件，保证幂等。
+      // 写盘失败（只读目录、权限不足等）不应阻断加载：内存结果已是正确口径，下次加载会重试。
       try {
-        const next = writeServerMapToJson(parsed, descriptor.configKeyName, serverMap);
-        await writeTextAtomic(filePath, `${JSON.stringify(next, null, 2)}\n`);
+        await updateJsonObjectFile(filePath, (current) =>
+          writeServerMapToJson(
+            current,
+            descriptor.configKeyName,
+            migrateLegacyEnableFlag(readServerMapFromJson(current, descriptor.configKeyName))
+              .servers,
+          ),
+        );
       } catch (error) {
-        console.warn("[mcp-user-directory] legacy enable migration failed:", filePath, error);
+        logger.warn("[mcp-user-directory] legacy enable migration failed:", filePath, error);
       }
     }
 
@@ -325,8 +336,8 @@ async function readDirectoryServersFromFile(
     if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
       return [];
     }
-    // # Parse/permission failure is not no-MCP-config; swallowing it lets the renderer feed an empty list
-    // # into replace as explicit config, disconnecting running servers.
+    // 解析/权限失败不等于没有 MCP 配置；吞掉异常会让 renderer 把空列表
+    // 作为显式配置送入 replace 路径，进而断开已经运行的 server。
     throw error;
   }
 }
@@ -340,22 +351,26 @@ async function readDirectoryServersFromPreferredSources(
     scope,
     workspacePath,
   );
-  // # .zcode outranks everything: once it yields MCP servers, same-scope .agents drops out.
+  // `.zcode` 是强优先级来源；只要读到 MCP server，同 scope 的 `.agents` 就不再参与。
   if (zcodeServers.length > 0) {
     return zcodeServers;
   }
   return readDirectoryServersFromFile(AGENTS_MCP_DESCRIPTOR, scope, workspacePath);
 }
 
-async function writeZCodeServersToFile(
+/** 写前重读 `.zcode` 的 server map，只改 update 涉及的 server，其他字段原样保留。 */
+async function updateZCodeServersInFile(
   scope: Exclude<McpScope, "common">,
-  servers: Record<string, Record<string, unknown>>,
-  workspacePath?: string,
+  workspacePath: string | undefined,
+  update: (servers: Record<string, Record<string, unknown>>) => void,
 ): Promise<void> {
   const filePath = buildDirectoryConfigPath(ZCODE_MCP_DESCRIPTOR, scope, workspacePath);
-  const current = (await readJsonObject(filePath)) ?? {};
-  const next = writeServerMapToJson(current, ZCODE_MCP_DESCRIPTOR.configKeyName, servers);
-  await writeTextAtomic(filePath, `${JSON.stringify(next, null, 2)}\n`);
+  const key = ZCODE_MCP_DESCRIPTOR.configKeyName;
+  await updateJsonObjectFile(filePath, (current) => {
+    const servers = { ...migrateLegacyEnableFlag(readServerMapFromJson(current, key)).servers };
+    update(servers);
+    return writeServerMapToJson(current, key, servers);
+  });
 }
 
 export async function loadCliMcpFromUserDirectory(
@@ -363,7 +378,7 @@ export async function loadCliMcpFromUserDirectory(
 ): Promise<LoadCliMcpFromUserDirectoryResult> {
   const servers: NativeMcpServerRecord[] = [];
 
-  // # With other providers gone, the ZCode Agent reads by convention: workspace first, then user.
+  // 去掉其他 provider 后，ZCode Agent 只按目录约定读取；先 workspace，再 user。
   if (request?.workspacePath) {
     servers.push(
       ...(await readDirectoryServersFromPreferredSources("workspace", request.workspacePath)),
@@ -397,23 +412,15 @@ export async function saveCliMcpToUserDirectory(
   }
 
   const scope: Exclude<McpScope, "common"> = payload.projectPath ? "workspace" : "user";
-  const existingServers = await readDirectoryServersFromFile(
-    ZCODE_MCP_DESCRIPTOR,
-    scope,
-    payload.projectPath,
-  );
-  const nextServers = Object.fromEntries(
-    existingServers.map((server) => [server.name, server.config]),
-  );
-
-  if (payload.action === "upsert") {
-    if (!payload.config) {
-      throw new Error("Missing MCP config for upsert action");
-    }
-    nextServers[payload.name] = payload.config;
-  } else {
-    delete nextServers[payload.name];
+  const config = payload.action === "upsert" ? payload.config : undefined;
+  if (payload.action === "upsert" && !config) {
+    throw new Error("Missing MCP config for upsert action");
   }
-
-  await writeZCodeServersToFile(scope, nextServers, payload.projectPath);
+  await updateZCodeServersInFile(scope, payload.projectPath, (servers) => {
+    if (config) {
+      servers[payload.name] = config as Record<string, unknown>;
+    } else {
+      delete servers[payload.name];
+    }
+  });
 }

@@ -358,6 +358,7 @@ export const createWorkflowToolEntry: ToolEntry = {
   capability:
     "Typecheck a dynamic-workflow TypeScript script against the facade and, once confirmed, start the run in the background",
   metadata: {
+    shouldDefer: true,
     name: CREATE_WORKFLOW_TOOL_NAME,
     description: CREATE_WORKFLOW_TOOL_DESCRIPTION,
     // Wired, this call starts an executor child and several actor sessions; the read-only claim flips with execution semantics

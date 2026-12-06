@@ -63,6 +63,10 @@ export type ZCodeAutomationRunOutcome = "running" | "succeeded" | "failed" | "st
 
 /** One scheduled-task definition plus scheduling state. */
 export interface ZCodeAutomation {
+  projectId?: string | null;
+  hostId?: string;
+  /** 创建定义时固化，之后不跟随虚拟项目 roots 编辑。 */
+  additionalDirectories?: string[];
   automationId: string;
   title: string;
   /// 5-field cron, local timezone.
@@ -147,6 +151,10 @@ export interface ZCodeAutomationRun {
 
 /** create-inputs of an automation (workspace injected by the caller from session context). */
 export interface ZCodeAutomationCreateParams {
+  projectId?: string | null;
+  hostId?: string;
+  /** 创建定义时固化，之后不跟随虚拟项目 roots 编辑。 */
+  additionalDirectories?: string[];
   title: string;
   cronExpr: string;
   /// Creation-time only: the service layer converts from real now into cronExpr; never persisted.
@@ -199,4 +207,13 @@ export interface ZCodeAutomationUpdateParams {
   interval?: number;
   /// Written by the manage page only on real schedule edits; undefined = keep the provenance state.
   scheduleEditedByUser?: boolean;
+}
+
+/** Host 在定义创建时解析的执行目录；派发只读取此快照，不重新解析项目 roots。 */
+export interface ProjectExecutionSnapshot {
+  projectId: string | null;
+  hostId: string;
+  workspacePath: string;
+  workspaceIdentity?: string;
+  additionalDirectories: string[];
 }

@@ -1,15 +1,24 @@
+import type { SqliteMigration } from "@zcode/shared/sqlite-migrations";
+export type { SqliteMigration } from "@zcode/shared/sqlite-migrations";
 import { PROVIDER_MODEL_SELECTION_MIGRATION_SQL } from "./migrations/0020-provider-model-selection.js";
+import { SESSION_DATABASE_IDENTITY_MIGRATION } from "@zcode/shared/sqlite-migrations";
 
-export interface SqliteMigration {
-  appVersion: string;
-  id: string;
-  sql: string;
-}
+import { OFFICIAL_GLM_SELECTION_MIGRATION_SQL } from "./migrations/0021-official-glm-selection.js";
+import { BACKFILLED_SESSION_REASONING_MIGRATION_SQL } from "./migrations/0022-backfilled-session-reasoning.js";
 
 export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
   {
     appVersion: "0.2.0",
     id: "0001_base_session_store",
+    touchedTables: [
+      "input_history",
+      "message",
+      "part",
+      "permission",
+      "session",
+      "session_entry",
+      "todo",
+    ],
     sql: `
       create table if not exists session (
         id text primary key,
@@ -112,6 +121,7 @@ export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
   {
     appVersion: "0.2.0",
     id: "0002_local_setting",
+    touchedTables: ["local_setting"],
     sql: `
       create table if not exists local_setting (
         scope text not null,
@@ -135,6 +145,7 @@ export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
   {
     appVersion: "0.2.0",
     id: "0003_backfill_permission_local_setting",
+    touchedTables: ["local_setting"],
     sql: `
       insert or ignore into local_setting (
         scope,
@@ -162,6 +173,7 @@ export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
   {
     appVersion: "0.7.0",
     id: "0004_session_target",
+    touchedTables: ["session_target"],
     sql: `
       create table if not exists session_target (
         session_id text primary key references session(id) on delete cascade,
@@ -176,6 +188,7 @@ export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
   {
     appVersion: "0.7.0",
     id: "0005_session_target_accounting",
+    touchedTables: ["session_target", "session_target_next"],
     sql: `
       create table if not exists session_target_next (
         session_id text primary key references session(id) on delete cascade,
@@ -219,6 +232,7 @@ export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
   {
     appVersion: "0.11.0",
     id: "0006_input_history_attachments",
+    touchedTables: ["input_history"],
     sql: `
       alter table input_history add column attachments text;
     `,
@@ -226,6 +240,14 @@ export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
   {
     appVersion: "0.13.0",
     id: "0007_workflow_script_runtime",
+    touchedTables: [
+      "session",
+      "session_task_link",
+      "workflow_activity",
+      "workflow_definition",
+      "workflow_event",
+      "workflow_run",
+    ],
     sql: `
       alter table session add column task_type text not null default 'interactive';
 
@@ -368,6 +390,7 @@ export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
   {
     appVersion: "0.13.0",
     id: "0008_workflow_definition_scope",
+    touchedTables: ["workflow_definition"],
     sql: `
       alter table workflow_definition
         add column scope text not null default 'explicit'
@@ -377,6 +400,7 @@ export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
   {
     appVersion: "0.14.0",
     id: "0009_session_title_metadata",
+    touchedTables: ["session"],
     sql: `
       alter table session
         add column title_source text not null default 'first_input'
@@ -392,6 +416,7 @@ export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
   {
     appVersion: "0.15.0",
     id: "0010_usage_observability",
+    touchedTables: ["model_usage", "tool_usage", "turn_usage"],
     sql: `
       create table if not exists model_usage (
         id text primary key,
@@ -519,6 +544,7 @@ export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
   {
     appVersion: "0.15.0",
     id: "0011_session_target_summary_title",
+    touchedTables: ["session_target"],
     sql: `
       alter table session_target add column summary_title text;
     `,
@@ -526,6 +552,7 @@ export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
   {
     appVersion: "0.15.0",
     id: "0012_session_trace_id",
+    touchedTables: ["session"],
     sql: `
       alter table session add column trace_id text;
 
@@ -535,6 +562,7 @@ export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
   {
     appVersion: "0.15.0",
     id: "0013_session_target_active_run_accounting",
+    touchedTables: ["session_target"],
     sql: `
       alter table session_target add column active_input_id text;
       alter table session_target add column active_run_started_at integer;
@@ -544,6 +572,7 @@ export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
   {
     appVersion: "0.15.0",
     id: "0014_message_part_sequence",
+    touchedTables: ["message", "part"],
     sql: `
       alter table message add column sequence integer;
       alter table part add column sequence integer;
@@ -595,15 +624,16 @@ export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
   {
     appVersion: "0.15.2",
     id: "0015_message_part_sequence_backfill_and_guard",
-    // Background: NULL sequence kept appearing after the 0014 backfill
-    // (observed: 1,690 message / 5,933 part rows across 331 sessions); prime suspect is an old binary
-    // writing the same DB (its INSERT lacks the sequence column). This migration:
-    // 1. incremental backfill of NULL rows only, numbering from each scope's max(sequence)+1 ordered by
-    //    time_created/rowid, exactly matching the read fallback (NULLs after non-null) so hydrate order is
-    //    unchanged. Do not reuse 0014's row_number-1 form:
-    //    it numbers all rows and, mixed with data, collides with existing sequences and front-ranks NULL rows.
-    // 2. an AFTER INSERT trigger backstop: legacy binaries writing NULL get the scope tail,
-    //    preventing new NULLs at the source; current code always sets sequence so the trigger is inert there.
+    touchedTables: ["message", "part"],
+    // 背景（16-timeline-authority-plan P0）：0014 backfill 之后仍持续出现 NULL sequence
+    // （本机观测 message 1,690 / part 5,933 行，跨 331 sessions），主要嫌疑是旧版本二进制
+    // 并存写同一 DB（其 INSERT 不含 sequence 列）。本迁移做两件事：
+    // 1. 增量 backfill：只补 NULL 行，序号从各 scope 现有 max(sequence)+1 起、按
+    //    time_created/rowid 排——与读路径 fallback（sequence is null 排在非空之后）完全
+    //    一致，backfill 前后 hydrate 顺序不变。不能复用 0014 的 row_number-1 写法：
+    //    它按全量行编号，混排数据下会与既有 sequence 撞号并把 NULL 行重排到前面。
+    // 2. AFTER INSERT 触发器兜底：旧二进制再写入 NULL sequence 时自动补当前 scope 队尾，
+    //    从源头阻止新的 NULL 产生；新代码路径 sequence 恒非空，触发器不生效。
     sql: `
       with session_max as (
         select session_id, coalesce(max(sequence), -1) as max_sequence
@@ -683,10 +713,11 @@ export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
   {
     appVersion: "0.15.2",
     id: "0016_session_input_ledger",
-    // session_input ledger: the durable lifecycle of an input,
-    // admitted -> promoted/cancelled/discarded. If queue/wakeup existence lived only in
-    // process memory (event log included), a crash loses it silently; the ledger makes vanish-without-history
-    // impossible and gives input commands durable idempotency.
+    touchedTables: ["session_input"],
+    // session_input 账本（16-timeline-authority-plan P3）：输入的 durable 生命周期
+    // admitted -> promoted / cancelled / discarded。旧实现里队列/唤醒的存在性只在
+    // 进程内存（事件日志也是内存的），崩溃即静默丢；账本让「queue 消失但不进
+    // history」不可能静默发生，并为输入类 command 提供 durable 幂等。
     sql: `
       create table if not exists session_input (
         id text primary key,
@@ -712,8 +743,9 @@ export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
   {
     appVersion: "0.15.2",
     id: "0017_session_input_start_now_delivery",
-    // Every input command takes durable admission before running; startNow needs its own
-    // delivery and must not pose as a queue. SQLite cannot alter CHECK in place: rebuild the table, preserve the ledger.
+    touchedTables: ["session_input", "session_input_before_start_now"],
+    // 05C：所有 input command 都在执行前落 durable admission，startNow 也需要独立
+    // delivery，不能伪装成 queue。SQLite 不能原地修改 CHECK，必须重建表并保全账本。
     sql: `
       alter table session_input rename to session_input_before_start_now;
 
@@ -754,9 +786,10 @@ export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
   {
     appVersion: "0.15.2",
     id: "0018_session_input_failed_status",
-    // A child runtime may still fail to start synchronously after the fork bundle commits. The input was
-    // accepted by the parent fact; never disguise it as cancelled/discarded. Add a durable failed terminal state and
-    // rebuild the CHECK so upgraded old DBs can write it; restarts neither consume nor rewrite it.
+    touchedTables: ["session_input", "session_input_before_failed_status"],
+    // Bugfix：fork bundle 提交后 child runtime 仍可能同步启动失败。该输入已经被 parent
+    // accepted fact 接受，不能伪装成 cancelled/discarded；新增 durable failed 终态，并通过
+    // 重建 CHECK 保证旧库升级后也能写入，重启不会再次消费或改写它。
     sql: `
       alter table session_input rename to session_input_before_failed_status;
 
@@ -797,36 +830,37 @@ export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
   {
     appVersion: "0.16.5",
     id: "0019_dwf_journal",
-    // Durable journal of the dynamic-workflow engine.
-    // The legacy workflow_* tables are a template, not home: dwf_* stands alone, independent of existing workflow machinery.
+    touchedTables: ["dwf_run", "dwf_actor", "dwf_artifact", "dwf_node", "dwf_event"],
+    // dynamic-workflow 执行引擎的 durable journal（docs/execution-engine.md 的 "Journal & storage"）。
+    // legacy 的 workflow_* 表只是模板不是家：dwf_* 自成一套，与既有 workflow 机制彼此独立。
     //
-    // This entry squashes the twelve dev migrations 0019-0030 into one baseline before beta: all four tables created
-    // at once in their post-0030 shape. Intermediate states (three CHECK-relaxing rebuilds, 0028's drop/rename)
-    // exist only in internal preview DBs; to converge, drop the four dwf_* tables and the dwf ledger rows in
-    // schema_migration, and this entry rebuilds on next start. After beta this entry
-    // is frozen: the runner ledgers by checksum and history is append-only.
+    // 本条是 beta 前把开发期 0019–0030 十二条迁移**压成的单一基线**：四张表一次建齐、形状即
+    // 0030 之后的终态。中间态（三次为放宽 CHECK 的整表重建、0028 的删列改名）只存在于
+    // 内部预览库里，收敛办法是删掉四张 dwf_* 表并清掉 schema_migration 里的 dwf 记账行，
+    // 下次启动由本条重建。beta 之后本条
+    // 不可再改：runner 按 checksum 记账，历史迁移只能追加。
     //
-    // Placeholder holding the 0019 slot so
-    // post-staging migrations number from 0020 and feature branches never collide in the ledger. Idle tables are harmless.
+    // 只为占住 0019 这个槽位，让
+    // staging 后续迁移从 0020 起编号，功能分支合回时 ledger 不会撞号。四张表在功能落地前闲置无害。
     //
-    // Deliberate design choices:
-    // 1) parent_session_id/session_id are plain text, no FOREIGN KEY: subagent sessions run on the in-memory
-    //    event store with no session row, and the runner sets pragma foreign_keys=on, so a real FK would
-    //    reject legitimate journal rows. No table outside dwf_* is referenced, none references others.
-    // 2) dwf_run has no node cap/token budget columns: run-level
-    //    token usage is observational only, spent_tokens.
-    // 3) dwf_node unique(run_id, actor_id, actor_seq) is unimplementable: putNode is an
-    //    admit->settle->stats backfill upsert with actor coordinates across three nullable columns;
-    //    per-subagent actor_seq uniqueness is the engine's job. report/artifact rows have no node:
-    //    4) Nullable columns mean NULL=absent: result_json/name/tool_call_id/args_json/
-    //    resumed_from/resolved_model/message_boundary/artifact_id/input_json all decode to
-    //    absent keys (args_json to {}), never dummy values.
-    // 5) Indexes are query shapes (wrong column order means table scans):
-    //    - dwf_run_cwd_idx: enumerate runs by cwd, cwd equality + time_updated desc + limit.
-    //    - dwf_node_artifact_idx: this run's artifact rows and labeled report lookups by id.
-    //    - dwf_event_artifact_idx: board pages by journal sequence from dwf_event, not
-    //      dwf_node; the expression index (SQLite 3.9+) avoids scanning the journal. The third sequence column is not
-    //      decoration: without it the planner prefers unique(run_id, sequence) then filters row by row.
+    // 几条刻意为之的设计：
+    // 1) parent_session_id / session_id 是纯 text，不加 FOREIGN KEY——子代理会话跑在内存
+    //    event store 上、没有 session 行，而 runner 开着 pragma foreign_keys = on，真加 FK
+    //    会把合法的 journal 记录挡在门外。dwf_* 之外的任何表都不被引用，也不引用它们。
+    // 2) dwf_run 没有节点上限 / token 预算列：run 级
+    //    token 用量只作观察面，即 spent_tokens。
+    // 3) dwf_node 的 unique(run_id, actor_id, actor_seq) 不可实现：putNode 是准入→结算→统计
+    //    回填的 upsert，actor 坐标分散在三个可空列上；每子代理的 actor_seq 唯一性由引擎守。
+    //    report / artifact 行有行无节点：一次写入、status 恒为 completed、actor 三列全空。
+    // 4) 可空列一律「NULL 即缺席」：result_json / name / tool_call_id / args_json /
+    //    resumed_from / resolved_model / message_boundary / artifact_id / input_json 都解码成
+    //    缺席的键（args_json 解成 `{}`），不存哑值。
+    // 5) 索引即查询形状（列序反了就只能全表扫）：
+    //    - dwf_run_cwd_idx：按 cwd 枚举历史 run，「cwd 等值 + time_updated 倒序 + limit」。
+    //    - dwf_node_artifact_idx：本 run 的产物行与按 id 取带标签的 report 行。
+    //    - dwf_event_artifact_idx：看板取数按 journal sequence 分页，取数源是 dwf_event 而不是
+    //      dwf_node；表达式索引（SQLite ≥ 3.9）让它不必扫整条 journal。第三列 sequence 不是
+    //      装饰——没有它规划器宁可走 unique(run_id, sequence) 的自动索引再逐行筛产物。
     sql: `
       create table if not exists dwf_run (
         id text primary key,
@@ -914,17 +948,165 @@ export const SQLITE_MIGRATIONS: readonly SqliteMigration[] = [
     appVersion: "0.16.5",
     id: "0020_provider_model_selection",
     sql: PROVIDER_MODEL_SELECTION_MIGRATION_SQL,
+    touchedTables: ["message", "part", "session_entry"],
   },
   {
     appVersion: "0.16.5",
     id: "0021_official_glm_selection",
     sql: OFFICIAL_GLM_SELECTION_MIGRATION_SQL,
+    touchedTables: ["session_entry"],
   },
   {
     appVersion: "0.16.5",
     id: "0022_backfilled_session_reasoning",
     sql: BACKFILLED_SESSION_REASONING_MIGRATION_SQL,
+    touchedTables: ["session_entry"],
+  },
+  {
+    appVersion: "0.16.9",
+    id: "0023_session_soft_delete_outcome",
+    previousIds: ["0020_session_soft_delete_outcome"],
+    touchedTables: ["session"],
+    apply: (db) => {
+      const columns = new Set(
+        db
+          .prepare("pragma table_info(session)")
+          .all()
+          .map((row) => row.name),
+      );
+      if (!columns.has("time_deleted"))
+        db.exec("alter table session add column time_deleted integer");
+      if (!columns.has("last_outcome")) db.exec("alter table session add column last_outcome text");
+    },
+    sql: `
+      alter table session add column time_deleted integer;
+      alter table session add column last_outcome text;
+    `,
+  },
+  { ...SESSION_DATABASE_IDENTITY_MIGRATION, touchedTables: ["zcode_database_identity"] },
+  {
+    id: "0025_session_permanent_deletion",
+    appVersion: "0.17.1",
+    touchedTables: ["session_purge", "session_runtime_presence"],
+    apply(db) {
+      // 结构已存在但迁移未记账时，只补缺失对象，保留删除凭据和现有触发器。
+      // 原 SQL 已发布且参与 checksum，守卫仅用于执行，避免已升级数据库校验失败。
+      db.exec(this.sql.replaceAll(/create (table|index|trigger) /g, "create $1 if not exists "));
+    },
+    sql: `
+      create table session_purge (
+        session_id text primary key,
+        root_id text not null,
+        operation_id text not null,
+        retained_artifacts text not null,
+        workspace_path text not null,
+        workspace_identity text,
+        state text not null check(state in ('deleting', 'deleted'))
+      );
+      create index session_purge_root_idx on session_purge(root_id);
+      create table session_runtime_presence (
+        session_id text not null,
+        owner_id text not null,
+        process_id integer not null,
+        primary key(session_id, owner_id)
+      );
+      create trigger session_purge_insert_guard before insert on session
+      when exists(select 1 from session_purge where session_id=new.id)
+      begin select raise(abort, 'session-data.deleting'); end;
+      create trigger session_purge_child_guard before insert on session
+      when exists(select 1 from session_purge where session_id=new.parent_id)
+      begin select raise(abort, 'session-data.deleting'); end;
+      create trigger session_purge_update_guard before update on session
+      when exists(select 1 from session_purge where session_id=new.id or (new.parent_id is not old.parent_id and session_id=new.parent_id))
+      begin select raise(abort, 'session-data.deleting'); end;
+      ${["insert", "update"]
+        .map(
+          (action) => `
+        create trigger session_purge_link_${action} before ${action} on session_task_link
+        when ${action === "update" ? "(new.parent_session_id is not old.parent_session_id or new.child_session_id is not old.child_session_id) and new.parent_session_id is not null and" : ""} exists(select 1 from session_purge where session_id=new.parent_session_id or session_id=new.child_session_id)
+        begin select raise(abort, 'session-data.deleting'); end;
+      `,
+        )
+        .join("\n")}
+      create trigger session_purge_runtime_guard before insert on session_runtime_presence
+      when exists(select 1 from session_purge where session_id=new.session_id)
+      begin select raise(abort, 'session-data.deleting'); end;
+      ${[
+        "message",
+        "part",
+        "session_input",
+        "session_entry",
+        "todo",
+        "model_usage",
+        "session_target",
+        "turn_usage",
+        "tool_usage",
+        "input_history",
+      ]
+        .flatMap((table) =>
+          ["insert", "update"].map(
+            (action) => `
+        create trigger session_purge_${table}_${action} before ${action} on ${table}
+        when exists(select 1 from session_purge where session_id=new.session_id)
+        begin select raise(abort, 'session-data.deleting'); end;
+      `,
+          ),
+        )
+        .join("\n")}
+      ${["dwf_run", "workflow_run"]
+        .flatMap((table) =>
+          ["insert", "update"].map(
+            (action) => `
+        create trigger session_purge_owner_${table}_${action} before ${action} on ${table}
+        when new.parent_session_id is not null and exists(select 1 from session_purge where session_id=new.parent_session_id)
+        begin select raise(abort, 'session-data.deleting'); end;
+      `,
+          ),
+        )
+        .join("\n")}
+      ${[
+        ["dwf_run", "args_json"],
+        ["dwf_run", "result_json"],
+        ["dwf_run", "failure_json"],
+        ["workflow_run", "args_json"],
+        ["workflow_run", "stats_json"],
+        ["workflow_run", "failure_json"],
+        ["dwf_node", "input_json"],
+        ["dwf_node", "result_json"],
+        ["dwf_node", "error_json"],
+        ["dwf_event", "payload_json"],
+        ["dwf_actor", "persona_json"],
+        ["workflow_activity", "prompt"],
+        ["workflow_activity", "opts_json"],
+        ["workflow_activity", "result_json"],
+        ["workflow_activity", "error_json"],
+        ["workflow_event", "payload_json"],
+        ["part", "data"],
+        ["message", "data"],
+        ["session_entry", "data"],
+        ["session_input", "payload"],
+        ["session", "revert"],
+        ["input_history", "attachments"],
+      ]
+        .flatMap(([table, column]) =>
+          ["insert", "update"].map(
+            (action) => `
+        create trigger session_purge_reference_${table}_${column}_${action} before ${action}${action === "update" ? ` of ${column}` : ""} on ${table}
+        when exists(select 1 from session_purge where state='deleting'
+          and instr(new.${column}, 'zcode-artifact://' || session_id || '/')>0)
+        begin select raise(abort, 'session-data.deleting'); end;
+      `,
+          ),
+        )
+        .join("\n")}
+    `,
+  },
+  {
+    id: "0026_dwf_run_parent_session_index",
+    appVersion: "0.17.3",
+    touchedTables: ["dwf_run"],
+    // 完整活动历史按父会话查询；缺少索引会同步扫描其他会话的 run 和 actor。
+    // 追加迁移而不修改已发布 SQL，保留现有数据及 checksum。
+    sql: `create index if not exists dwf_run_parent_session_idx on dwf_run(parent_session_id);`,
   },
 ];
-import { OFFICIAL_GLM_SELECTION_MIGRATION_SQL } from "./migrations/0021-official-glm-selection.js";
-import { BACKFILLED_SESSION_REASONING_MIGRATION_SQL } from "./migrations/0022-backfilled-session-reasoning.js";

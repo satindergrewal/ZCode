@@ -20,14 +20,20 @@ export type { ToolSchedule, ToolScheduleItem, ToolDependency } from "./tool/sche
 export { createToolRegistry, ToolRegistry, ToolRegistryImpl } from "./tool/registry.js";
 export { createToolExecutor, ToolExecutor, ToolExecutorImpl } from "./tool/executor.js";
 export { builtInTools, registerBuiltInTools } from "./tool/handlers/index.js";
-// The dwf driver's submit-profile runtime guard needs the typed declaration swapped back to the generic one.
+export {
+  supportsBackgroundTaskWaiter,
+  supportsBashBackgroundLifecycle,
+  type BackgroundTaskWaiterExecutionPort,
+  type BashBackgroundLifecycleExecutionPort,
+} from "./tool/handlers/bash-background-lifecycle.js";
+// dwf driver 的 submit profile 运行时守卫要把 typed 声明换回通用声明。
 export {
   createSubmitResultToolEntry,
   submitResultToolEntry,
 } from "./tool/handlers/submit-result.js";
-// Saved-workflow store/codec: the GUI hub's protocol handlers live in bootstrap, but the parser and
-// serializer must exist exactly once -- write/read sides drifting apart shows up as "just-saved
-// workflows not listing", so export from here instead of letting bootstrap copy it again.
+// 已保存工作流的 store / codec：GUI 中枢的协议处理器住在
+// bootstrap，但解析器与序列化器只能有一份——写侧与读侧各自演化的症状是「刚保存的 workflow
+// 列不出来」，所以从这里导出而不是让 bootstrap 再抄一份。
 export {
   SAVED_WORKFLOW_SENTINEL,
   findSavedWorkflowShadowing,
@@ -44,12 +50,12 @@ export {
   serializeSavedWorkflow,
   validateWorkflowArgs,
 } from "./tool/handlers/saved-workflows/index.js";
-// One and the same typechecker (docs/dynamic-workflow/launch.md "SaveWorkflow"): a save issued straight from a run in the GUI
-// must pass through it too — "it saves but never runs" is the hardest failure of this feature to explain, and two entry
-// points each compiling once is the canonical birthplace of that guarantee.
+// 同一个类型检查器（docs/dynamic-workflow/launch.md「`SaveWorkflow`」）：GUI 从一次 run 直接
+// 保存时走的也必须是它——「存得下来却跑不起来」是这个特性最难解释的一种坏掉方式，而两个入口
+// 各编译一次就是它的标准产地。
 export { analyzeScript } from "./tool/handlers/workflow-script-analysis.js";
-// The draft-naming rule lives here exactly once (docs/dynamic-workflow/launch.md "The draft after a fill"): bootstrap's run
-// service gets it injected to mint a draft for a fill on a run launched without one, instead of duplicating the slug / `-2` / `wx` logic.
+// 草稿铸名规则只此一份（docs/dynamic-workflow/launch.md「The draft after a fill」）：bootstrap 的 run
+// service 经注入拿它给启动时没写成草稿的 run 在补全时补铸一份，而不是把 slug / `-2` / `wx` 再抄一遍。
 export {
   writeWorkflowDraft,
   type WriteWorkflowDraftInput,
@@ -92,7 +98,7 @@ export * from "./hooks/index.js";
 // MCP components
 export * from "./mcp/index.js";
 
-// Plugin conversation references (@ plugin capability hint)
+// Plugin 对话引用（@ Plugin capability hint）
 export * from "./plugin-reference/index.js";
 
 // Node REPL/browser-use plugin runtime primitives
@@ -142,11 +148,32 @@ export type { PermissionConfig } from "./permission/index.js";
 export { AgentRuntime } from "./runtime.js";
 export { createExternalTurnFaultError } from "./runtime/helpers/turn-errors.js";
 export { repairPersistedRemoteSessionPaths } from "./runtime/helpers/persisted-remote-session-path-repair.js";
-// Cloner that copies a transcript by value into another session. Besides fork, dwf's amend-resume
-// transcript truncation (bootstrap workflow-actor-transcript.ts) is the second consumer: the same
-// move -- the new session continues on local ids while parentID/part anchors are remapped. Exported
-// because symptoms of a missed remap (dangling parentID, parent-pointing anchors) sit far from the cause.
+// 「按值把一段转录复制进另一个会话」的克隆器。fork 之外的第二个消费者是 dwf 的 amend-resume
+// 转录截断（bootstrap 的 workflow-actor-transcript.ts）：同一个动作——新会话用本地 id 续写，
+// parentID / part 内嵌锚点随之重映射。导出而不是让它再写一份，是因为漏掉任何一处重映射的症状
+// （悬空 parentID、指向父会话的锚点）离成因都很远。
 export { cloneMessageForFork, clonePartForFork } from "./runtime/helpers/steering.js";
+// context 组成：bootstrap 的 v4 contextComposition 处理器消费查询结果类型。
+export type {
+  ContextCompositionChangeListener,
+  ContextCompositionChangeReason,
+  ContextCompositionMeasurement,
+  ContextCompositionQuery,
+} from "./runtime/context-composition/index.js";
+// 手机远控输入预测：bootstrap 的 v4 inputPrediction 处理器直接消费这些纯函数。
+export {
+  decideInputPrediction,
+  generateInputPredictionCandidates,
+  normalizeInputPredictionDraft,
+  inputPredictionMinTurns,
+  INPUT_PREDICTION_QUERY_SOURCE,
+} from "./runtime/methods/input-prediction-sidecar.js";
+export type {
+  InputPredictionCandidate,
+  InputPredictionModelCall,
+  InputPredictionOutcome,
+  InputPredictionTurnContext,
+} from "./runtime/methods/input-prediction-sidecar.js";
 export type {
   ChildClientPortsContext,
   ClientFacingPorts,
@@ -156,7 +183,11 @@ export type {
   AgentRuntimeConfig,
   AgentRuntimeDeps,
   ConversationRewindResult,
+  EditPendingInputOptions,
+  EditPendingInputResult,
   ExecuteTurnOptions,
+  LockPendingInputEditResult,
+  McpStartupPolicy,
   ModelExecutionContext,
   PromptAdmissionOptions,
   PromptAdmissionReceipt,
@@ -164,6 +195,7 @@ export type {
   ResumeSessionOptions,
   ResumeSessionResult,
   StartSavedWorkflowRunResult,
+  StableConversationForkTargetCwd,
   AmendWorkflowRunSettingsInput,
   AmendWorkflowRunSettingsResult,
   TurnResult,
@@ -194,3 +226,5 @@ export type {
   SessionEventSink,
 } from "@zcode/contracts";
 export { LogLevel, SessionEventType } from "@zcode/contracts";
+
+export { normalizeGenUiInput } from "./agent/message-history.js";

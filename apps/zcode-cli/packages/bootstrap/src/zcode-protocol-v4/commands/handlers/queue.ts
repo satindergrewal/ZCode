@@ -1,6 +1,7 @@
-// queue command group: deleteQueueItem / editQueueItem / reorderQueueItem / setAutoDrain /
-// setFollowupMode / sendQueuedNow (native rework; group-file boilerplate: see session-flow.ts).
-// Decision logic drives core directly (the app-level queue API, batch 1); queueItemId = core's
+// queue command group: deleteQueueItem / editQueueItem / lockQueueItemEdit / releaseQueueItemEdit /
+// reorderQueueItem / setAutoDrain / setFollowupMode / sendQueuedNow (native rework; group-file
+// boilerplate: see session-flow.ts).
+// Decision logic drives core directly (the app-level queue API, batch 1); queueItemId == core's
 // pendingInputId (one id space, no translation). Queue-change events are emitted by the core runtime
 // and reach the v4 projection via gateway ingest -- this group needs no legacy broadcast hooks.
 import type {
@@ -9,10 +10,10 @@ import type {
   CommandResult,
 } from "@zcode/shared/zcode-protocol-v4";
 import { isHighspeedProviderId } from "@zcode/shared";
-import { createModelExecutionContext } from "../../../zcode-protocol/model-execution.js";
+import { createModelExecutionContext } from "../../../session-execution/index.js";
 import { mapAttachmentRefsToTurnAttachments } from "../attachment-refs.js";
 import { inputIntentMetadataFromQueueItem } from "../input-intent.js";
-import { startPromptTurn } from "../prompt-turn.js";
+import { startPromptTurn, turnBackgroundAttributionOf } from "../prompt-turn.js";
 import { requireRecord } from "../record-access.js";
 import type { V4CommandCoreHost } from "../types.js";
 import {
@@ -59,6 +60,24 @@ export class V4QueueItemNotEditableError extends Error {
   }
 }
 
+/** Edit-locked items (composer edit state, docs/ui/composer-edit-mode.md) reject delete, reorder, send-now, and third-party rewrites. */
+export class V4QueueItemEditLockedError extends Error {
+  readonly reasonCode = "guard.queueItemEditLocked";
+  constructor(queueItemId: string) {
+    super(`v4 queue item is locked by composer edit: ${queueItemId}`);
+    this.name = "V4QueueItemEditLockedError";
+  }
+}
+
+/** The edit lock declared by editQueueItem was released or retaken: the submit must not clobber what others see afterwards. */
+export class V4QueueEditLockLostError extends Error {
+  readonly reasonCode = "guard.queueEditLockLost";
+  constructor(queueItemId: string) {
+    super(`v4 queue edit lock is no longer held: ${queueItemId}`);
+    this.name = "V4QueueEditLockLostError";
+  }
+}
+
 export class V4QueuePromotionLeaseUnavailableError extends Error {
   readonly reasonCode = "guard.queuePromotionBusy";
   constructor(activeLeaseId?: string) {
@@ -78,6 +97,11 @@ async function deleteQueueItem(
   const payload = envelope.payload as CommandPayloadMap["deleteQueueItem"];
   const record = requireRecord(host, envelope.sessionId);
   const queueItem = host.getQueueItem?.(record.app.sessionId, payload.queueItemId) ?? null;
+  // Core rejects deletes of edit-locked items too; raise the discriminable guard here first so
+  // it is not misreported as itemMissing.
+  if (record.app.runtime.getPendingInputEditLock?.(payload.queueItemId)) {
+    throw new V4QueueItemEditLockedError(payload.queueItemId);
+  }
   // A miss (concurrent drain/duplicate-delete race) = noop, not a failure; keep the warn for observability.
   const removed = await record.app.removeQueueItem(payload.queueItemId);
   if (!removed) {
@@ -107,14 +131,115 @@ async function editQueueItem(
     // while commandKind stays compact, producing compression side effects inconsistent with the UI copy at consume time.
     throw new V4QueueItemNotEditableError(payload.queueItemId);
   }
+  // Attachment refs resolve before the write-back: a dead reference must surface before the
+  // queue item is rewritten.
+  const attachments = payload.attachments
+    ? await mapAttachmentRefsToTurnAttachments(record.app, payload.attachments)
+    : undefined;
+  // The user changed the model while editing: the Highspeed card and staged credentials frozen
+  // at enqueue time must not override the newer choice.
+  const modelChanged =
+    payload.modelSelection !== undefined &&
+    JSON.stringify(payload.modelSelection) !== JSON.stringify(queueItem?.modelSelection);
   // The core reducer updates in place by id (position kept); a miss = noop + warn (same race semantics as delete).
-  const edited = await record.app.editQueueItem(payload.queueItemId, payload.newText);
-  if (!edited) {
+  const result = await record.app.editQueueItem(payload.queueItemId, payload.newText, {
+    ...(payload.editorId ? { editorId: payload.editorId } : {}),
+    ...(payload.attachments
+      ? {
+          attachmentRefs: payload.attachments.map((ref) => ({ ...ref })),
+          ...(attachments ? { attachments } : {}),
+        }
+      : {}),
+    ...(payload.conversationQuotes ? { conversationQuotes: payload.conversationQuotes } : {}),
+    ...(payload.modelSelection ? { modelSelection: payload.modelSelection } : {}),
+    ...(payload.mode ? { mode: payload.mode } : {}),
+    ...(payload.planEnabled !== undefined ? { planEnabled: payload.planEnabled } : {}),
+    ...(modelChanged ? { dropHighspeed: true } : {}),
+  });
+  if (result === "editLocked") throw new V4QueueItemEditLockedError(payload.queueItemId);
+  if (result === "lockLost") throw new V4QueueEditLockLostError(payload.queueItemId);
+  if (result === "missing") {
     host.logger?.warn?.("v4 editQueueItem missed", {
       queueItemId: payload.queueItemId,
       sessionId: record.app.sessionId,
     });
+    // The edit state turns stale on this (item consumed or deleted); a miss must not read as saved.
+    throw new V4CommandNoopError("queue.itemMissing");
   }
+  if (modelChanged && queueItem) {
+    host.deleteQueuedTurnExecution?.(record.app.sessionId, queueItem.sourceCommandId);
+  }
+  // A submitted edit also unlocks; when the locked item was the queue head, re-evaluate auto-continuation.
+  await host.afterLegacyStateMutation?.(record, "queue_item_edited");
+  return undefined;
+}
+
+/**
+ * Applies the edited model/mode to the other queued items (docs/ui/composer-edit-mode.md).
+ * Each item goes through editQueueItem's in-place rewrite inside one command; the body defaults
+ * to core keeping the original input. Items promoted, deleted, or edit-locked while the dialog
+ * was open are skipped silently -- the user's intent only covers still-waiting items.
+ */
+async function applyQueueItemsConfig(
+  host: V4CommandCoreHost,
+  envelope: CommandEnvelope,
+): Promise<CommandResult | undefined> {
+  const payload = envelope.payload as CommandPayloadMap["applyQueueItemsConfig"];
+  const record = requireRecord(host, envelope.sessionId);
+  let applied = 0;
+  for (const queueItemId of payload.queueItemIds) {
+    const queueItem = host.getQueueItem?.(record.app.sessionId, queueItemId) ?? null;
+    if (!queueItem || queueItem.kind === "compact" || queueItem.dispatch.state !== "queued") {
+      continue;
+    }
+    const modelChanged =
+      payload.modelSelection !== undefined &&
+      JSON.stringify(payload.modelSelection) !== JSON.stringify(queueItem.modelSelection);
+    const result = await record.app.editQueueItem(queueItemId, undefined, {
+      ...(payload.modelSelection ? { modelSelection: payload.modelSelection } : {}),
+      ...(payload.mode ? { mode: payload.mode } : {}),
+      ...(modelChanged ? { dropHighspeed: true } : {}),
+    });
+    if (result !== "edited") continue;
+    applied += 1;
+    if (modelChanged) host.deleteQueuedTurnExecution?.(record.app.sessionId, queueItem.sourceCommandId);
+  }
+  if (applied === 0) throw new V4CommandNoopError("queue.itemMissing");
+  return undefined;
+}
+
+/** Composer edit state locks a queued item: auto-continuation pauses before it, and every end sees the lock owner. */
+async function lockQueueItemEdit(
+  host: V4CommandCoreHost,
+  envelope: CommandEnvelope,
+): Promise<CommandResult | undefined> {
+  const payload = envelope.payload as CommandPayloadMap["lockQueueItemEdit"];
+  const record = requireRecord(host, envelope.sessionId);
+  const queueItem = host.getQueueItem?.(record.app.sessionId, payload.queueItemId) ?? null;
+  if (queueItem?.kind === "compact") throw new V4QueueItemNotEditableError(payload.queueItemId);
+  const result = await record.app.lockQueueItemEdit(payload.queueItemId, {
+    editorId: payload.editorId,
+    clientId: envelope.clientId,
+    // inputOrigin is Host-trusted; it only tells other ends whether the lock came from desktop or phone.
+    ...(envelope.inputOrigin ? { inputOrigin: envelope.inputOrigin } : {}),
+  });
+  if (result === "reserved") throw new V4QueueItemReservedError(payload.queueItemId);
+  if (result === "lockedByOther") throw new V4QueueItemEditLockedError(payload.queueItemId);
+  if (result === "missing") throw new V4CommandNoopError("queue.itemMissing");
+  return undefined;
+}
+
+/** Releases the edit lock: initiator cancel/refresh self-healing, or manual release from another end while the initiator is offline. */
+async function releaseQueueItemEdit(
+  host: V4CommandCoreHost,
+  envelope: CommandEnvelope,
+): Promise<CommandResult | undefined> {
+  const payload = envelope.payload as CommandPayloadMap["releaseQueueItemEdit"];
+  const record = requireRecord(host, envelope.sessionId);
+  const released = await record.app.releaseQueueItemEdit(payload.queueItemId);
+  if (!released) throw new V4CommandNoopError("queue.editLockMissing");
+  // The locked item may be the queue head: re-evaluate auto-continuation after unlocking, or an idle session stalls here forever.
+  await host.afterLegacyStateMutation?.(record, "queue_edit_lock_released");
   return undefined;
 }
 
@@ -124,6 +249,9 @@ async function reorderQueueItem(
 ): Promise<CommandResult | undefined> {
   const payload = envelope.payload as CommandPayloadMap["reorderQueueItem"];
   const record = requireRecord(host, envelope.sessionId);
+  if (record.app.runtime.getPendingInputEditLock?.(payload.queueItemId)) {
+    throw new V4QueueItemEditLockedError(payload.queueItemId);
+  }
   // beforeQueueItemId = null -> move to the end (protocol and app API share the shape; pass through).
   const moved = await record.app.reorderQueueItem(payload.queueItemId, payload.beforeQueueItemId);
   if (!moved) {
@@ -201,8 +329,16 @@ async function sendQueuedNow(
       }
       foregroundPromotionLeaseAcquired = true;
     };
+    // Edit-locked items must not be promoted; auto-drain uses this to pause only, never to misread the queue as failed.
+    if (record.app.runtime.getPendingInputEditLock?.(payload.queueItemId)) {
+      throw new V4QueueItemEditLockedError(payload.queueItemId);
+    }
     if (autoDrainPromotion) acquirePromotionLease("idle-only");
     if (!(await record.app.reserveQueueItem(payload.queueItemId, reservationId, traceOptions))) {
+      // There is an await window between reserve and lock; a lock race still raises the discriminable lock error.
+      if (record.app.runtime.getPendingInputEditLock?.(payload.queueItemId)) {
+        throw new V4QueueItemEditLockedError(payload.queueItemId);
+      }
       throw new V4QueueItemReservedError(payload.queueItemId);
     }
     queueItemReserved = true;
@@ -218,9 +354,8 @@ async function sendQueuedNow(
         ? undefined
         : await mapAttachmentRefsToTurnAttachments(record.app, queueItem.attachments);
     if (!autoDrainPromotion) acquirePromotionLease("after-current");
-    let preempted = false;
     if (!autoDrainPromotion) {
-      preempted = await preemptActiveTurnAndWait(host, record, {
+      await preemptActiveTurnAndWait(host, record, {
         abortMessage: "v4 sendQueuedNow preempts active turn",
         goalPausedMutationReason: "send_queued_now_goal_paused",
         preserveQueueAutoDrainOnCancel: true,
@@ -235,7 +370,14 @@ async function sendQueuedNow(
       throw new V4QueueItemReservedError(payload.queueItemId);
     }
     if (queueItem.kind === "compact") {
-      await startManualCompact(host, record, queueItem.sourceCommandId, foregroundPromotionLeaseId);
+      // Legacy promotion passed only commandId, losing the enqueue-time intent; restore the full intent like plain input does and never re-read the Composer.
+      const intent = inputIntentMetadataFromQueueItem(queueItem, queueItem.text);
+      intent.modelSelection ??= resolveSessionFallbackModelSelection(record);
+      await startManualCompact(host, record, {
+        inputId: queueItem.sourceCommandId,
+        foregroundPromotionLeaseId,
+        intent,
+      });
       leaseReleaseOwnedByBackground = true;
     } else if (queueItem.kind === "sendGoalCommand") {
       const intent = inputIntentMetadataFromQueueItem(queueItem, objective ?? queueItem.text);
@@ -260,27 +402,42 @@ async function sendQueuedNow(
         queueItem.highspeed !== undefined &&
         payload.highspeedMeta.cardId === queueItem.highspeed.cardId &&
         payload.highspeedMeta.taskId === queueItem.highspeed.taskId;
+      const ordinarySelection = isHighspeedProviderId(intent.modelSelection?.providerId)
+        ? resolveSessionFallbackModelSelection(record)
+        : intent.modelSelection;
+      // Root cause: older builds persisted the temporary Highspeed Selection onto the
+      // QueueItem; after a process upgrade the execution bundle is necessarily lost. Without
+      // migrating at the promotion boundary the turn keeps the internal Provider and fails.
+      intent.modelSelection = ordinarySelection;
       if (refreshedHighspeedMatchesQueue && payload.highspeedMeta) {
         intent.highspeed = payload.highspeedMeta;
-        // Selection and execution material must swap as one batch (the protocol's superRefine guarantees pair arrival).
-        if (payload.modelSelection) intent.modelSelection = payload.modelSelection;
       }
-      // Credentials never enter the queue's persisted face: prefer this submission's material, else the CLI's in-memory stash by sourceCommandId.
+      // Credentials never enter the queue's persisted face: prefer the complete bundle supplied
+      // with this refresh, else the CLI's in-memory stash.
+      const refreshedExecution =
+        refreshedHighspeedMatchesQueue && payload.modelSelection && payload.modelExecution
+          ? { modelSelection: payload.modelSelection, modelExecution: payload.modelExecution }
+          : undefined;
       const stagedExecution =
-        (refreshedHighspeedMatchesQueue ? payload.modelExecution : undefined) ??
+        refreshedExecution ??
         host.readQueuedTurnExecution?.(record.app.sessionId, queueItem.sourceCommandId);
-      const highspeedSelected = isHighspeedProviderId(intent.modelSelection?.providerId);
-      // Rule 9: cards may expire while queued. Re-validate before promotion; expired or credential-less falls back to the session model.
+      // Root cause: QueueItem.modelSelection used to carry both the ordinary model and the
+      // temporary Highspeed model, letting edit-restore and downgrade targets pollute each
+      // other. The bundle is applied only at the promotion boundary; on failure the queue item
+      // keeps its own ordinary Selection (spec rule 9).
       const highspeedStillValid =
-        highspeedSelected &&
         intent.highspeed !== undefined &&
         intent.highspeed.expiresAt > Date.now() &&
-        stagedExecution !== undefined;
-      if (highspeedSelected && !highspeedStillValid) {
-        if (intent.highspeed && intent.highspeed.expiresAt > Date.now()) {
-          // Root cause: a queue item with a valid card silently fell back to the plain model on manual promotion; old logs covered
-          // only provider-install failures, unable to tell "missing credential stash" from "expired card".
-          host.logger?.warn?.("v4 queued Highspeed execution unavailable; using session model", {
+        stagedExecution !== undefined &&
+        isHighspeedProviderId(stagedExecution.modelSelection.providerId);
+      if (highspeedStillValid && stagedExecution) {
+        intent.modelSelection = stagedExecution.modelSelection;
+      } else if (intent.highspeed) {
+        if (intent.highspeed.expiresAt > Date.now()) {
+          // Root cause: a queue item with a still-valid card silently fell back to the plain
+          // model at promotion; the old warn only covered provider-install failures and could
+          // not tell a missing credential stash from an expired card.
+          host.logger?.warn?.("v4 queued Highspeed execution unavailable; using queued model", {
             cardId: intent.highspeed.cardId,
             queueItemId: queueItem.queueItemId,
             reason: "execution_missing",
@@ -290,9 +447,26 @@ async function sendQueuedNow(
         // The fallback must rewrite the Selection too: dropping only the card flag leaves the turn on the speed-up provider with no credentials.
         // Shares the retry/edit fallback resolver (spec 3, rule 13).
         delete intent.highspeed;
-        intent.modelSelection = resolveSessionFallbackModelSelection(record);
         host.deleteQueuedTurnExecution?.(record.app.sessionId, queueItem.sourceCommandId);
       }
+      // The fallback target unifies on the ordinary Selection above (rule 9). A new queue item's
+      // bundle target already matches; for an older send-now item whose card the service still
+      // holds, the Renderer re-prepared against the persisted temporary Provider, so retarget
+      // here and keep the downgrade off the internal Provider.
+      const turnExecution =
+        highspeedStillValid && stagedExecution
+          ? {
+              ...stagedExecution.modelExecution,
+              ...(stagedExecution.modelExecution.selectionFallback
+                ? {
+                    selectionFallback: {
+                      ...stagedExecution.modelExecution.selectionFallback,
+                      target: ordinarySelection,
+                    },
+                  }
+                : {}),
+            }
+          : undefined;
       const started = await startPromptTurn(host, record, {
         content: queueItem.text,
         inputId: queueItem.sourceCommandId,
@@ -300,10 +474,11 @@ async function sendQueuedNow(
         ...(preempted && !attachments?.length ? { inputPresentation: "user_steer" as const } : {}),
         intent,
         requireIdle: true,
+        // Root cause: promotion used to replay only inputId and the denylist, dropping the
+        // trusted automation attribution.
+        ...turnBackgroundAttributionOf({ automationId: queueItem.automationId }),
         toolDisallowlist: queueItem.toolDisallowlist,
-        ...(highspeedStillValid && stagedExecution
-          ? { modelExecution: createModelExecutionContext(stagedExecution) }
-          : {}),
+        ...(turnExecution ? { modelExecution: createModelExecutionContext(turnExecution) } : {}),
         ...(attachments ? { attachments } : {}),
       });
       // Legacy fake apps/compat commands may not return an admission receipt; real apps validate started
@@ -345,8 +520,11 @@ async function sendQueuedNow(
 }
 
 export const queueHandlers = {
+  applyQueueItemsConfig,
   deleteQueueItem,
   editQueueItem,
+  lockQueueItemEdit,
+  releaseQueueItemEdit,
   reorderQueueItem,
   setAutoDrain,
   setFollowupMode,

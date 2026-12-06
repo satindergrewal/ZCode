@@ -58,6 +58,29 @@ manual-review/live provider，并
 每个 shard 有独立 HOME、run id、artifact、network capture 和 Chromium profile。同一
 shard 内不能直接提高 WDIO `maxInstances`，否则多个 worker 会重置同一个 HOME。
 
+### 进程身份与回收
+
+macOS 上 Electron main 的命令行可能只剩 `ZCode E2E`，不再保留 run id 和 HOME 参数。
+运行时采样确认：Chromium 子进程仍带有当前 run 的 `--user-data-dir`，但该目录位于
+run cache 而非 HOME。仅按 HOME 和 run id 扫描会漏掉 main，只命中独立的 crashpad 等
+进程，导致退出屏障失败并阻塞后续 worker。
+
+清理身份必须包含当前 run 独占的 Chromium profile 根目录，覆盖该 run 下所有 worker
+profile。路径匹配必须遵守目录边界并兼容 Windows 分隔符，不能命中相邻 run 或相似前缀。
+
+```text
+当前 run 的 profile -> Chromium 子进程 -> Electron main -> ChromeDriver
+                                            |
+                                            v
+                                      收集完整子进程树
+HOME / run id -> 独立或孤儿进程 ------------> 退出屏障 -> 下一个 worker
+```
+
+仅允许从已确认身份的子进程补齐 Electron/ChromeDriver 父链，不允许只凭进程名称清理。
+单 session reload 仍须保留 ChromeDriver。单测覆盖丢失启动参数、相邻 run 隔离和
+Windows 路径；session lifecycle E2E 使用真实进程快照验证无显式 main PID 时仍能找到
+main，并通过连续 worker 运行验证退出屏障。
+
 ```text
 pnpm test:e2e（默认）
   -> e2e-report build
@@ -560,6 +583,19 @@ ChromeDriver 后再访问死亡端口）——唯一允许的前置 delete 必�
 launcher/capability 合同，并把旧 service 吞掉的初始化失败提升为一次有界重连或显式失败。
 该改动只作用于 Desktop E2E runner，不改变产品进程职责、desktop continuous、手机 replayable
 或 workspace identity 语义。
+
+Windows 重启失败的诊断合同：退出屏障的原始错误必须进入顶层错误消息，不能只放在
+`Error.cause` 中。WDIO 的 case 报告只保存顶层 message/stack；超时的残留 PID、扫描或
+清理错误必须在该报告中可见。屏障失败仍禁止创建新会话，不延长超时，也不忽略残留。
+工程回归应证明超时 PID 能穿过 reload 包装进入报告消息，并断言 cause 与注入的原始 Error 是同一对象；屏障失败后不得创建新会话。
+
+2026-11-18 验证：旧 Windows run `ci-conversation-windows-343978-1150637-1-1` 在
+DWU-02 退出屏障失败，后两项因已删除的 WebDriver 会话及缺失 run 连锁失败；App 日志
+记录了 Host/Agent 清理完成和准备退出，未记录屏障的底层 cause，不能确定残留进程。
+后续未改退出逻辑的 Windows run `ci-conversation-windows-343996-1150746-1-1` 六项全部通过。
+诊断修复的工程回归 33/33、本机 macOS 重启 spec 4/4 通过，证据
+`packages/desktop/.e2e-artifacts/desktop-e2e-20261118-123906-763`；这只证明诊断信息保留和
+现有路径可运行，不证明 Windows 间歇性退出失败的根因已消除。
 
 ## 历史实施与验证顺序
 

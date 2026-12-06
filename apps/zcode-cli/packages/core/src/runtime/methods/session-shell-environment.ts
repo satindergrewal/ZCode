@@ -1,18 +1,8 @@
 import { countContextPrefixMessages } from "../deps.js";
-import type { EnvInfo, ExecutionShellSelection, TraceContext } from "../deps.js";
+import type { ExecutionShellSelection } from "../deps.js";
 import type { AgentRuntimeInternal } from "../internal.js";
 import type { AgentRuntimeConfig } from "../types.js";
-import {
-  persistBashShellSelectionSnapshot,
-  readPersistedBashShellSelectionSnapshot,
-  resolveBashShellSnapshotForResume,
-  type BashShellSnapshotRestore,
-} from "./bash-shell-snapshot.js";
 import { rebuildContextPrefix } from "./context-refresh.js";
-import {
-  buildShellEnvironmentResumeNotice,
-  getShellEnvironmentResumeNoticeKind,
-} from "./shell-environment.js";
 import { refreshBranchAwareBuiltInTools } from "./embedded-search-branch.js";
 
 type SessionShellConfig = Pick<AgentRuntimeConfig, "bashShellSelection">;
@@ -63,26 +53,14 @@ export function initializeSessionShellEnvironmentIfNeeded(
     return false;
   }
 
-  // The Bash shell is a session-start snapshot; entrances express a candidate only,
-  // initialized once by the runtime before the first real execution. A candidate may lazy-resolve,
-  // so snapshotted sessions never re-probe upstream.
-  applySessionShellEnvironment(runtime, resolveSessionShellCandidate(candidate), {
-    refreshPreConversationContext: true,
-  });
-  return true;
-}
-
-export function applySessionShellEnvironment(
-  runtime: AgentRuntimeInternal,
-  selection: ExecutionShellSelection | undefined,
-  options: { refreshPreConversationContext?: boolean } = {},
-): void {
+  // Bash shell 在 runtime 第一次用户执行或冷恢复前初始化一次，之后不热更新；
+  // 新 runtime 都读取当前设置，变化由环境公告告诉模型。所有入口都只表达“当前候选值”，
+  // candidate 可以是 lazy resolver，已初始化的 runtime 不会在外层重复探测 shell。
+  const selection = resolveSessionShellCandidate(candidate);
   runtime.config.bashShellSelection = selection;
   refreshBranchAwareBuiltInTools(runtime);
-
-  if (options.refreshPreConversationContext !== false) {
-    refreshPreConversationShellContext(runtime, selection);
-  }
+  refreshPreConversationShellContext(runtime, selection);
+  return true;
 }
 
 function resolveSessionShellCandidate(
@@ -112,90 +90,6 @@ export function applySessionShellToEnvInfo<T extends { shell?: string }>(
   };
 }
 
-export async function persistSessionShellEnvironmentSnapshot(
-  runtime: AgentRuntimeInternal,
-  traceContext: TraceContext,
-): Promise<void> {
-  await persistBashShellSelectionSnapshot({
-    logger: runtime.logger,
-    selection: getSessionShellSelection(runtime),
-    sessionId: runtime.sessionId,
-    sessionStore: runtime.sessionStore,
-    traceContext,
-  });
-}
-
-export async function restoreSessionShellEnvironmentSelectionForResume(
-  runtime: AgentRuntimeInternal,
-  options: {
-    currentSelection: ExecutionShellSelection | undefined;
-    traceContext: TraceContext;
-  },
-): Promise<BashShellSnapshotRestore> {
-  const restore = resolveBashShellSnapshotForResume({
-    currentSelection: options.currentSelection,
-    logger: runtime.logger,
-    restore: await readPersistedBashShellSelectionSnapshot({
-      logger: runtime.logger,
-      sessionId: runtime.sessionId,
-      sessionStore: runtime.sessionStore,
-      traceContext: options.traceContext,
-    }),
-    traceContext: options.traceContext,
-  });
-
-  if (restore.status === "restored" || restore.status === "fallback") {
-    applySessionShellEnvironment(runtime, restore.selection, {
-      refreshPreConversationContext: false,
-    });
-  }
-
-  return restore;
-}
-
-export function announceSessionShellEnvironmentNoticeAfterResume(
-  runtime: AgentRuntimeInternal,
-  options: {
-    persistedEnvInfo: EnvInfo | undefined;
-    restore: BashShellSnapshotRestore;
-  },
-): void {
-  const selection = getSessionShellSelection(runtime);
-  const noticeKind = getShellEnvironmentResumeNoticeKind({
-    persistedShell: options.persistedEnvInfo?.shell,
-    restoreStatus: options.restore.status,
-    selection,
-  });
-  if (!selection || !noticeKind) {
-    return;
-  }
-
-  const notice = buildShellEnvironmentResumeNotice(noticeKind, selection);
-  if (hasShellEnvironmentChangeAttachment(runtime, notice)) {
-    return;
-  }
-
-  // Legacy Windows sessions without a usable snapshot may fall under auto Git Bash
-  // after upgrade; history can still pull the model to old shell habits, so a
-  // provider-visible shell reminder follows resume; with a usable snapshot, none, keeping
-  // the shell-changes-apply-to-new-sessions-only contract.
-  runtime.messageHistory.addAttachment("shell_environment_change", notice);
-}
-
-function hasShellEnvironmentChangeAttachment(
-  runtime: AgentRuntimeInternal,
-  content: string,
-): boolean {
-  return runtime.messageHistory
-    .borrowReadOnlyRuntimeEntries()
-    .some(
-      (entry) =>
-        entry.kind === "attachment" &&
-        entry.metadata?.source === "shell_environment_change" &&
-        entry.content === content,
-    );
-}
-
 function refreshPreConversationShellContext(
   runtime: AgentRuntimeInternal,
   selection: ExecutionShellSelection | undefined,
@@ -214,9 +108,9 @@ function refreshPreConversationShellContext(
     return;
   }
 
-  // A deferred draft is hidden warmup: at first-send refresh there is no real
-  // conversation message; refresh the session-start # Environment block too,
-  // or the model Shell and the Bash-executing shell diverge.
+  // deferred draft 是隐藏预热态，首发前刷新 shell 时还没有真实
+  // conversation message。此时应把 session-start # Environment 一并刷新，
+  // 避免模型看到的 Shell 和 Bash 实际执行 shell 不一致。
   runtime.config.envInfo = applySessionShellToEnvInfo(runtime.config.envInfo, selection);
   runtime.contextSourceSnapshot = {
     ...runtime.contextSourceSnapshot,

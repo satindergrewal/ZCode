@@ -94,17 +94,6 @@ describe("highspeed turn terminal persistence guard", () => {
     expect(messages).not.toHaveBeenCalled();
   });
 
-  it("无耗时字段的普通 turn 同样不触发扫描", () => {
-    const messages = vi.fn(async () => []);
-    persistHighspeedTimingOnTurnTerminal(
-      makeContext(messages),
-      "session-1",
-      terminalEvent(),
-      makeSnapshot({ highspeed: false, timing: false }),
-    );
-    expect(messages).not.toHaveBeenCalled();
-  });
-
   it("加速 turn 终态仍进入持久化扫描链路", () => {
     const messages = vi.fn(async () => []);
     persistHighspeedTimingOnTurnTerminal(

@@ -1,5 +1,9 @@
-/* eslint-disable max-lines -- quota, entitlement and monitor requests share one provider-auth surface; splitting the file would make the Coding Plan strict-key boundary harder to trace. */
+/* eslint-disable max-lines -- quota、entitlement 与 monitor 请求共用同一套 provider 鉴权逻辑，拆文件会让 Coding Plan strict key 边界更难追踪。 */
 import { z } from "zod";
+import {
+  isSameOAuthAccountMaterial,
+  type OAuthAccountMaterial,
+} from "#src/oauth/repo/oauthCredentialRepo.js";
 import type {
   ApiClient,
   ApiRequestInit,
@@ -32,7 +36,6 @@ import {
 } from "@zcode/shared";
 import type { ProviderFamilyDomain } from "@zcode/shared";
 import { createServiceLogger } from "#src/logger/serviceLogger.js";
-import type { ICredentialService } from "../../credential/credential.js";
 import type { IAccountRequestAuthService } from "../../model-provider/accountRequestAuthService.js";
 import { readApiJson } from "../../providers/api/apiJson.js";
 import { readEnv } from "../../oauth/providers/configUtils.js";
@@ -72,9 +75,6 @@ import { normalizeLimits, pickPrimaryLimit } from "./bigmodelUsageQuotaMapper.js
 
 const BIGMODEL_QUOTA_PATH = "/api/monitor/usage/quota/limit";
 const CODING_PLAN_RESET_BASE_PATH = "/api/v1/coding-plan/reset";
-const ZCODE_JWT_TOKEN_KEY = "zcodejwttoken";
-const ZAI_OAUTH_ACCESS_TOKEN_KEY = "oauth:zai:access_token";
-const BIGMODEL_OAUTH_ACCESS_TOKEN_KEY = "oauth:bigmodel:access_token";
 const REQUEST_TIMEOUT_MS = 15_000;
 const log = createServiceLogger("usage-stats");
 const EMPTY_MODEL_USAGE_PAYLOAD = {} satisfies BigModelUsageModelUsagePayload;
@@ -125,18 +125,18 @@ export interface UsageApiAuthorization {
 
 interface BigModelUsageQuotaProviderOptions {
   apiClient: ApiClient;
+  loadOAuthAccountMaterial(family: "zai" | "bigmodel"): Promise<OAuthAccountMaterial | null>;
   accountRequestAuthService: Pick<
     IAccountRequestAuthService,
-    "resolveAccessCurrent" | "resolveCurrent" | "assertCurrent"
+    "resolveAccessCurrent" | "resolveCurrent"
   >;
   resolveApiAuthorization?: (
     request: UsageApiAuthorizationRequest,
   ) => Promise<UsageApiAuthorization | null>;
-  credentialService?: Pick<ICredentialService, "load">;
   env?: NodeJS.ProcessEnv;
   /**
-   * Official server MCP credential source. When absent the entitlement snapshot's mcpQuota stays
-   * null, so existing assemblies (including unit tests) keep their behavior unchanged.
+   * 官方 Server MCP 的凭证来源。缺省时 entitlement 快照的 mcpQuota 恒为 null，
+   * 既有装配（含单测）无需改动即可保持原行为。
    */
   officialMcpCredentialSource?: OfficialMcpCredentialSource;
 }
@@ -154,9 +154,9 @@ interface ResolvedQuotaAuthorization {
 interface TeamPlanContext {
   organizationId: string;
   projectId: string;
-  // Team Plan usage queries exist symmetrically on the zai/bigmodel families, but the copied team
-  // project API key host, OAuth token key and auth header are all family-scoped. family must be
-  // carried so downstream resolveTeamPlanProjectApiKey picks the right zai/bigmodel domain+token.
+  // Team Plan 用量查询在 zai/bigmodel 两个 family 上对称存在，
+  // 但复制团队项目 API Key 的 host、OAuth token key、鉴权 header 都按 family 分离。
+  // 这里必须带上 family，下游 resolveTeamPlanProjectApiKey 才能选对 zai/bigmodel 的业务域名和 token。
   family: ProviderFamilyDomain;
 }
 
@@ -166,27 +166,27 @@ interface CodingPlanResetAuthorization {
   teamContext: TeamPlanContext | null;
 }
 
-// Reuse the response type directly so local copies never miss new bucket/period fields.
+// 直接复用响应类型，避免本地副本遗漏新 bucket/周期字段。
 type ZaiStartPlanBalance = NonNullable<
   NonNullable<ZaiStartPlanBalanceEnvelope["data"]>["balances"]
 >[number];
 
 export class BigModelUsageQuotaProvider {
   private readonly apiClient: ApiClient;
+  private readonly loadOAuthAccountMaterial: BigModelUsageQuotaProviderOptions["loadOAuthAccountMaterial"];
   private readonly accountRequestAuthService: Pick<
     IAccountRequestAuthService,
-    "resolveAccessCurrent" | "resolveCurrent" | "assertCurrent"
+    "resolveAccessCurrent" | "resolveCurrent"
   >;
   private readonly resolveApiAuthorization?: BigModelUsageQuotaProviderOptions["resolveApiAuthorization"];
-  private readonly credentialService?: Pick<ICredentialService, "load">;
   private readonly env: NodeJS.ProcessEnv;
   private readonly officialMcpCredentialSource?: OfficialMcpCredentialSource;
 
   constructor(options: BigModelUsageQuotaProviderOptions) {
     this.apiClient = options.apiClient;
+    this.loadOAuthAccountMaterial = options.loadOAuthAccountMaterial;
     this.accountRequestAuthService = options.accountRequestAuthService;
     this.resolveApiAuthorization = options.resolveApiAuthorization;
-    this.credentialService = options.credentialService;
     this.env = options.env ?? process.env;
     this.officialMcpCredentialSource = options.officialMcpCredentialSource;
   }
@@ -198,9 +198,8 @@ export class BigModelUsageQuotaProvider {
   async getSnapshotForRequest(
     request: UsageEntitlementRequest = {},
   ): Promise<UsageEntitlementSnapshot> {
-    // The settings page only gets static family/mode from the Registry. Dynamic planKind and Team
-    // scope must be read from the current account connection at the service boundary; the UI must
-    // not fabricate dynamic entitlement facts from Effective Config.
+    // 设置页只能从 Registry 取得静态 family/mode。动态 planKind 与 Team scope
+    // 必须在服务边界读取当前账号连接；不能要求 UI 从 Effective Config 伪造动态权益事实。
     const accountAccess = await this.resolveRequestAccountAccess(request.accountAccess);
     const resolvedRequest: UsageEntitlementRequest = {
       ...request,
@@ -217,7 +216,11 @@ export class BigModelUsageQuotaProvider {
     const generatedAt = Date.now();
     const teamContext = accountAccess ? resolveTeamPlanContext(accountAccess) : null;
     const providerId = request.preferredProviderId?.trim() ?? "";
-    // Team entitlement does not depend on the invocation key; keep the confirmed subscription even when key creation/copy fails.
+    const account = accountAccess
+      ? await this.loadOAuthAccountMaterial(accountAccess.family)
+      : null;
+    if (teamContext && !account) throw new Error("coding_plan_account_required");
+    // 团队权益不以调用 Key 为前置条件；即使 Key 创建/复制失败也保留已确认的订阅。
     const teamEntitlement = teamContext
       ? await fetchBigModelSubscriptionSummary({
           apiClient: this.apiClient,
@@ -228,9 +231,7 @@ export class BigModelUsageQuotaProvider {
               ? buildZaiQuotaUrl(this.env)
               : buildBigModelQuotaUrl(this.env)),
           teamContext,
-          businessToken: await this.credentialService?.load(
-            `oauth:${teamContext.family}:access_token`,
-          ),
+          businessToken: account?.accessToken,
           timeoutMs: REQUEST_TIMEOUT_MS,
         })
       : null;
@@ -243,14 +244,10 @@ export class BigModelUsageQuotaProvider {
         allowEnvApiKey: request.allowEnvApiKey,
       });
     } catch (error) {
-      log.warn(
-        undefined,
-        "Failed to read usage credentials; keeping standalone entitlement decision",
-        {
-          error: error instanceof Error ? error.message : String(error),
-          preferredProviderId: providerId,
-        },
-      );
+      log.warn(undefined, "读取用量凭据失败，保留独立订阅判定", {
+        error: error instanceof Error ? error.message : String(error),
+        preferredProviderId: providerId,
+      });
     }
     const entitlement =
       teamEntitlement ??
@@ -262,10 +259,8 @@ export class BigModelUsageQuotaProvider {
             timeoutMs: REQUEST_TIMEOUT_MS,
           })
         : { kind: "unknown" as const });
-    // Unknown entitlement must not be published as a successful empty snapshot, or the hook would
-    // overwrite a confirmed entitlement for the same identity and clear failure backoff. The
-    // unconfigured no-credential state still returns normally; with a query identity present, let
-    // the unified failure path preserve the snapshot.
+    // 订阅未知不能发布为成功空快照，否则 hook 会覆盖同身份已确认权益并清除失败退避。
+    // 无凭据的未配置状态仍正常返回；已有查询身份时让统一失败路径保留快照。
     if (entitlement.kind === "unknown" && (resolved || teamContext)) {
       throw new Error("Coding Plan entitlement refresh failed");
     }
@@ -277,16 +272,18 @@ export class BigModelUsageQuotaProvider {
           this.fetchMcpQuota(resolved).catch(() => null),
         ])
       : [null, null];
-    // Quota failure or presence of level never changes the entitlement; an exhausted quota only affects usage display.
+    // quota 失败或 level 存在都不改变权益；额度耗尽也只影响用量显示。
     const quotaData = payload && isSuccessfulBigModelEnvelope(payload) ? payload.data : null;
     const limits = normalizeLimits(quotaData?.limits);
     const primaryLimit = pickPrimaryLimit(limits);
     if (accountAccess && providerId) {
-      await this.accountRequestAuthService.assertCurrent({
-        providerId,
-        accountAccess,
-      });
+      await this.assertUnchangedRequestAccess(request.accountAccess, accountAccess);
     }
+    if (
+      account &&
+      !isSameOAuthAccountMaterial(account, await this.loadOAuthAccountMaterial(account.family))
+    )
+      throw new Error("coding_plan_account_changed");
     return {
       generatedAt,
       authenticated: true,
@@ -329,9 +326,30 @@ export class BigModelUsageQuotaProvider {
     return (await this.accountRequestAuthService.resolveAccessCurrent(accountAccess)) ?? undefined;
   }
 
+  private async assertUnchangedRequestAccess(
+    requested: UsageEntitlementRequest["accountAccess"],
+    expected: ZCodeAccountAccess,
+  ): Promise<void> {
+    // 静态请求表示当前连接，须重解析原请求；具体 access 是浏览指定套餐，不能强绑当前选择。
+    if (!requested || !("mode" in requested)) return;
+    const current = await this.resolveRequestAccountAccess(requested);
+    const scope = (access: ZCodeAccountAccess | undefined) =>
+      access
+        ? [
+            access.family,
+            access.planKind,
+            access.planKind === "team-coding-plan"
+              ? [access.organizationId, access.projectId, access.productId]
+              : null,
+          ]
+        : null;
+    if (JSON.stringify(scope(current)) !== JSON.stringify(scope(expected)))
+      throw new Error("coding_plan_account_changed");
+  }
+
   /**
-   * Read the official server MCP quota. Only Coding Plan providers request it: env-var keys,
-   * plain API Key providers and Start Plan do not carry that entitlement.
+   * 读取官方 Server MCP 额度。仅 Coding Plan provider 会发起：
+   * 环境变量 key、普通 API Key provider 与 Start Plan 都没有该权益。
    */
   private async fetchMcpQuota(
     resolved: ResolvedQuotaAuthorization,
@@ -380,15 +398,14 @@ export class BigModelUsageQuotaProvider {
     try {
       const balanceUrl = buildZaiStartPlanBalanceUrl();
       const balanceStartedAt = Date.now();
-      // billing/current is deprecated; balance returns plans and balances together. The Start Plan
-      // snapshot must issue a single balance request, avoiding cold-start duplicate requests and
-      // further reliance on the legacy endpoint.
+      // billing/current 已废弃，balance 会同时返回 plans 与 balances。
+      // Start Plan 快照必须只发起一次 balance 请求，避免冷启动重复请求并继续依赖旧接口。
       balancePayload = await fetchZaiStartPlanBalanceEnvelope(
         this.apiClient,
         resolved.authorization,
         invalidateBalanceCache,
       );
-      log.info(undefined, "billing/balance request completed", {
+      log.info(undefined, "billing/balance 请求完成", {
         balanceCount: balancePayload.data?.balances?.length ?? 0,
         balances: summarizeStartPlanBalances(balancePayload.data?.balances),
         code: balancePayload.code ?? null,
@@ -402,14 +419,14 @@ export class BigModelUsageQuotaProvider {
         url: balanceUrl,
       });
     } catch (error) {
-      log.warn(undefined, "billing/balance request failed", {
+      log.warn(undefined, "billing/balance 请求失败", {
         error: error instanceof Error ? error.message : String(error),
         providerId,
         responseHeaders: error instanceof ApiError ? (error.responseHeaders ?? null) : null,
         status: error instanceof ApiError ? error.status : null,
         url: buildZaiStartPlanBalanceUrl(),
       });
-      // Preserve HTTP 429 etc. so callers back off and keep the confirmed entitlement.
+      // 保留 HTTP 429 等错误信息，让调用方退避并保留已确认的权益。
       throw error;
     }
 
@@ -444,7 +461,7 @@ export class BigModelUsageQuotaProvider {
       authenticated: true,
       context: { scope: "personal" },
       provider: resolved.provider,
-      // Pair balance's server time with this response's effective_at; never overwrite with the local clock.
+      // balance 的服务端时间与本响应的 effective_at 配对，不能用本机时钟覆盖。
       ...(typeof balancePayload.data?.server_time === "number" &&
       Number.isFinite(balancePayload.data.server_time) &&
       balancePayload.data.server_time >= 0
@@ -499,8 +516,8 @@ export class BigModelUsageQuotaProvider {
       allowEnvApiKey: request.allowEnvApiKey,
     });
     if (!resolved) {
-      // Usage stats in the settings page can be pinned explicitly to a Coding Plan provider.
-      // With a strict provider, no fallback to plain API key, env vars or local session aggregation.
+      // 设置页使用统计可被显式收口到 Coding Plan provider。
+      // 严格指定 provider 时不允许回退到普通 API Key、环境变量或本地 session 聚合。
       throw new Error("no_bigmodel_api_key");
     }
 
@@ -610,9 +627,8 @@ export class BigModelUsageQuotaProvider {
         { acceptedBusinessCodes: [3301] },
       );
     } catch (error) {
-      // The backend answers HTTP 429 without a 3301 envelope or next_try_at on request floods /
-      // card-issuing lock contention. Map it to a stable error code so the client can apply a
-      // backoff cooldown instead of hammering the rate limit on the 30s poll.
+      // 后端在请求过快/发卡锁竞争时直接回 HTTP 429，不带 3301 信封和 next_try_at。
+      // 映射成稳定错误码，客户端据此写兜底冷却，避免 30 秒轮询持续撞限流。
       if (error instanceof ApiError && error.status === 429) {
         throw new Error("coding_plan_reset_opportunity_throttled", {
           cause: error,
@@ -624,9 +640,8 @@ export class BigModelUsageQuotaProvider {
     if (!envelope.success) {
       throw new Error("coding_plan_reset_invalid_response");
     }
-    // 3301's next_try_at is the server-side rate-limit boundary and must be passed through intact;
-    // dropping it makes the 30s poll keep re-triggering eligibility checks, bypassing the
-    // server-required retry interval.
+    // 3301 的 next_try_at 是服务端限流边界，必须完整透传给客户端；
+    // 丢弃该字段会让 30 秒轮询持续触发资格判断，绕过后端要求的重试间隔。
     if (envelope.data.code === 3301) {
       const denied = codingPlanResetOpportunityDeniedDataSchema.safeParse(envelope.data.data);
       if (!denied.success) {
@@ -649,8 +664,7 @@ export class BigModelUsageQuotaProvider {
       {
         method: "POST",
         timeoutMs: REQUEST_TIMEOUT_MS,
-        // history/read authenticates with the current Coding Plan credential but shares the
-        // read cursor per user, without target scope.
+        // history/read 使用当前 Coding Plan credential 校验身份，但按用户共享已读游标，不带 target scope。
         headers: createCodingPlanResetHeaders(authorization, false),
       },
     );
@@ -664,27 +678,22 @@ export class BigModelUsageQuotaProvider {
     if (!accountAccess) {
       throw new Error("coding_plan_reset_account_access_required");
     }
-    await this.accountRequestAuthService.assertCurrent({
-      providerId: request.preferredProviderId,
-      accountAccess,
-    });
-    const zcodeJwt = (await this.credentialService?.load(ZCODE_JWT_TOKEN_KEY))?.trim() ?? "";
-    if (!zcodeJwt) {
-      throw new Error("coding_plan_reset_zcode_jwt_required");
-    }
-    // reset supports both Z.ai and BigModel Coding Plan. Hardcoding oauth:bigmodel:access_token
-    // would fail before the request for Z.ai-only users; the business JWT must be selected by the
-    // current provider family exactly, with no cross-family fallback. Headers stay verbatim per the
-    // backend contract, without a Bearer prefix.
-    const codingPlanJwtKey =
-      accountAccess.family === "zai" ? ZAI_OAUTH_ACCESS_TOKEN_KEY : BIGMODEL_OAUTH_ACCESS_TOKEN_KEY;
-    const codingPlanJwt = (await this.credentialService?.load(codingPlanJwtKey))?.trim() ?? "";
-    if (!codingPlanJwt) {
-      throw new Error("coding_plan_reset_maas_jwt_required");
-    }
+    const account = await this.loadOAuthAccountMaterial(accountAccess.family);
+    if (!account?.zcodeJwtToken) throw new Error("coding_plan_reset_zcode_jwt_required");
+    if (!account.accessToken.trim()) throw new Error("coding_plan_reset_maas_jwt_required");
+    await this.assertUnchangedRequestAccess(request.accountAccess, accountAccess);
+    // 关联套餐未必与主登录渠道同名。两种 JWT 必须来自同一会话快照，防止换号时拼接。
+    if (
+      !isSameOAuthAccountMaterial(
+        account,
+        await this.loadOAuthAccountMaterial(accountAccess.family),
+      )
+    )
+      throw new Error("coding_plan_reset_account_changed");
+    const zcodeJwt = account.zcodeJwtToken;
     return {
       zcodeAuthorization: /^Bearer\s/i.test(zcodeJwt) ? zcodeJwt : `Bearer ${zcodeJwt}`,
-      codingPlanAuthorization: codingPlanJwt,
+      codingPlanAuthorization: account.accessToken.trim(),
       teamContext: resolveTeamPlanContext(accountAccess),
     };
   }
@@ -699,16 +708,15 @@ export class BigModelUsageQuotaProvider {
       allowEnvApiKey: false,
     });
     if (!resolved) {
-      // Coding Plan usage now uses the matching Coding Plan provider API key directly. With no key,
-      // no fallback to plain API key, env vars, OAuth or local App Usage.
+      // Coding Plan 用量现在直接使用对应 Coding Plan provider 的 API Key。
+      // 缺少 key 时不能回退普通 API Key、环境变量、OAuth 或本地 App Usage。
       throw new Error(resolveCodingPlanApiKeyError(request.preferredProviderId));
     }
 
     const usageRange = resolveCodingPlanUsageTimeRange(request);
-    // The monitor request must not be all-or-nothing. Quota keeps its existing must-succeed
-    // semantic (transport failure fails the whole request; business failure degrades to quota:
-    // null), while activity / detail / health are optional data planes: transport failure only
-    // clears the affected section with a warn, and no single path may take down the whole panel.
+    // monitor 请求不能全有全无。quota 保持原有必须成功语义
+    // （传输失败时整体失败，业务失败降级为 quota: null）；activity / detail / health
+    // 是可选数据面，传输失败只清空对应区域并记 warn，任一路故障不能拖垮整张面板。
     const [quotaPayload, activityData, modelDetailData, toolDetailData, health7dData] =
       await Promise.all([
         this.fetchQuota(resolved),
@@ -823,9 +831,9 @@ export class BigModelUsageQuotaProvider {
       );
       return data.proMaxDecodeSpeed?.findLast((value) => Number.isFinite(value) && value > 0);
     } catch (error) {
-      // Bug: highspeed TPS failures were logged only renderer-side, losing the monitor's
-      // HTTP status and request id for backend reconciliation. Log only the safe diagnostic headers from ApiError.
-      log.warn(undefined, "Highspeed standard TPS health check failed", {
+      // Bug 原因：Highspeed 仅在 Renderer 记录了 TPS 读取失败文案，Host 层丢失了
+      // monitor 的 HTTP status 和 request id，无法与后端日志对账。只输出 ApiError 中的安全诊断头。
+      log.warn(undefined, "Highspeed 普通 TPS 健康检查失败", {
         error: error instanceof Error ? error.message : String(error),
         providerId: request.preferredProviderId,
         durationMs: Date.now() - startedAt,
@@ -1032,10 +1040,9 @@ function readApiDiagnosticHeaders(headers: Headers): Record<string, string> | un
   return Object.keys(result).length > 0 ? result : undefined;
 }
 
-// Integration-reconciliation suffix: envelope business errors (e.g. 2007 dependency failure) must
-// carry the backend x-request-id in the error message so RPC logs and UI warns can be matched to
-// backend logs by request id. For log correlation only, no client branching; return an empty
-// string when missing to preserve the message contract.
+// 联调对账后缀：envelope 业务错误（如 2007 依赖失败）需要把后端 x-request-id
+// 带进错误 message，RPC 日志和 UI warn 才能与后端日志按请求 id 精确对上。
+// 仅用于日志定位，客户端不做分支；缺失时返回空串保持原 message 契约。
 function readCodingPlanResetErrorDiagnostics(headers: Headers): string {
   const requestId = headers.get("x-request-id")?.trim();
   return requestId ? ` (x-request-id:${requestId})` : "";
@@ -1056,8 +1063,8 @@ async function readCodingPlanResetApiJson(
     parseError = error;
   }
 
-  // The reset backend still returns a stable business code via the unified envelope on HTTP 4xx.
-  // Read code first; the volatile msg must not drive client branching.
+  // reset 后端在 HTTP 4xx 时仍通过统一 envelope 返回稳定业务 code。
+  // 必须先读取 code，不能把易变的 msg 当成客户端分支依据。
   const envelope = codingPlanResetEnvelopeSchema.safeParse(payload);
   if (envelope.success && envelope.data.code !== 0) {
     if (options.acceptedBusinessCodes?.includes(envelope.data.code)) {
@@ -1160,13 +1167,13 @@ function buildUsageEntitlementContext(
 
 function createBigModelUsageHeaders(resolved: ResolvedQuotaAuthorization): Record<string, string> {
   const headers: Record<string, string> = {
-    // The monitor API expects the full credential in authorization directly. Both plain usage and
-    // Coding Plan usage use the API key; never add a Bearer prefix.
+    // monitor 接口要求 authorization 直接传完整凭据。
+    // 普通用量和 Coding Plan 用量都走 API Key，不能额外加 Bearer 前缀。
     authorization: resolved.authorization,
   };
   if (resolved.teamContext) {
-    // Team Plan quota / usage is isolated per organization and project. Provider id alone always
-    // reads the default project, so with multiple teams the balance diverges from the selection.
+    // Team Plan 的 quota / usage 按组织和项目隔离。
+    // 只用 provider id 会固定读取默认项目，多个团队时余额会和当前选择不一致。
     headers["bigmodel-organization"] = resolved.teamContext.organizationId;
     headers["bigmodel-project"] = resolved.teamContext.projectId;
   }
@@ -1178,9 +1185,8 @@ function buildQuotaLimitUrl(resolved: ResolvedQuotaAuthorization): string {
     return resolved.quotaUrl;
   }
 
-  // The BigModel Team Plan quota/limit backend routes to the team plan via type=2. Only switching
-  // the team project key/headers still lands in the personal Coding Plan branch and returns
-  // "no coding plan for current user".
+  // BigModel Team Plan 的 quota/limit 后端按 type=2 路由到团队套餐。
+  // 只切换团队项目 key/header 仍会走个人 Coding Plan 分支并返回“当前用户不存在 coding plan”。
   const url = new URL(resolved.quotaUrl);
   url.searchParams.set("type", "2");
   return url.toString();
@@ -1205,19 +1211,18 @@ function readSuccessfulBigModelMonitorData<TData extends object>(
     return payload.data;
   }
   if (options.allowMissingData === true && hasExplicitBigModelSuccessSignal(payload)) {
-    // BigModel monitor tool-usage returns code=200, msg="operation successful" but omits data when
-    // a team project has no tool calls. Empty usage must render as empty stats, not abort the
-    // whole stats page.
+    // BigModel monitor 的 tool-usage 在团队项目无工具调用时会返回
+    // code=200、msg=“操作成功”但省略 data。空用量应显示为空统计，不能中断整个统计页。
     return emptyData;
   }
   throw new Error(readBigModelEnvelopeMessage(payload) || fallbackMessage);
 }
 
-// credit-usage/activity, usage-detail and model-performance-day are optional data planes. On
-// transport failure (non-2xx HTTP, timeout, no network) only clear the affected section with a
-// warn; a rejected Promise.all must not take down the whole Coding Plan Usage panel. HTTP 200 with
-// a failed business envelope still throws inside readSuccessfulBigModelMonitorData: auth/backend
-// errors must be surfaced explicitly, never disguised as empty usage (existing tests lock this).
+// credit-usage/activity、usage-detail、model-performance-day 是可选数据面。
+// 传输层失败（HTTP 非 2xx、超时、断网）时只清空对应区域并记 warn，不能让
+// Promise.all 提前 reject 拖垮整张 Coding Plan Usage 面板。HTTP 200 但业务信封失败
+// （如 token expired）仍由 readSuccessfulBigModelMonitorData 抛错：鉴权/后端错误必须
+// 显式暴露给用户，不能伪装成空用量（既有测试已锁定该语义）。
 async function readBestEffortBigModelMonitorData<TData extends object>(
   request: Promise<{
     code?: number;
@@ -1233,7 +1238,7 @@ async function readBestEffortBigModelMonitorData<TData extends object>(
   try {
     payload = await request;
   } catch (error) {
-    log.warn(undefined, `${fallbackMessage}; section degraded to empty stats`, {
+    log.warn(undefined, `${fallbackMessage}，该区域降级为空统计`, {
       error: error instanceof Error ? error.message : String(error),
       status: error instanceof ApiError ? error.status : null,
     });
@@ -1264,9 +1269,8 @@ function hasExplicitBigModelSuccessSignal(payload: { code?: number; success?: bo
 
 function isSuccessfulBigModelEnvelope(payload: { code?: number; success?: boolean }): boolean {
   const code = payload.code;
-  // BigModel monitor/quota backends also send success envelopes with code=0 and msg="operation
-  // successful". Checking only code=200 would wrongly throw on successful team usage envelopes,
-  // leaving the settings page unable to read stats.
+  // BigModel monitor/quota 后端存在 code=0 且 msg=“操作成功”的成功响应。
+  // 只按 code=200 判断会把团队用量统计的成功包误抛成错误，导致设置页显示无法读取统计。
   return (
     payload.success !== false && (code === undefined || code === null || code === 0 || code === 200)
   );
@@ -1297,12 +1301,12 @@ function buildZaiStartPlanSubscription(
     identityMasked: null,
     details: activePlans.map((plan) => ({
       productId: readNonEmptyString(plan.plan_id) ?? "",
-      productName: readNonEmptyString(plan.name) ?? "Coding plan",
+      productName: readNonEmptyString(plan.name) ?? "编程套餐",
       purchaseTime: null,
       beginTime: formatUnixSecondsAsIso(plan.starts_at),
       billingCycle: pickZaiStartPlanBillingCycle(plan),
-      // Start Plan cards do not show a plan-level renewal time: quota-bucket refresh is expressed
-      // by each limit's nextResetTime (balance.expires_at), and plan expiry by expireTime (ends_at).
+      // Start Plan 卡片不展示套餐级续期时间：额度桶刷新时间由每个 limit 的
+      // nextResetTime（balance.expires_at）表达，套餐到期由 expireTime（ends_at）表达。
       renewTime: null,
       expireTime: formatUnixSecondsAsIso(plan.ends_at),
       entitlements: (plan.entitlements ?? []).flatMap((entitlement) => {
@@ -1321,11 +1325,10 @@ function buildZaiStartPlanSubscription(
 }
 
 /**
- * Tripwire: the server contract guarantees balances belong to active plans and every bucket maps to
- * a plan card via plan_id. An unattributable bucket (including missing plan_id) means the contract
- * is broken - the multi-card settings path silently drops such buckets, so the provider layer must
- * surface it explicitly, otherwise "where did my quota go" becomes untraceable. Zero output on
- * healthy data; warn keeps it visible in production.
+ * tripwire：服务端契约保证 balances 只属于 active plans、每个桶都能按
+ * plan_id 归属到套餐卡。出现无归属桶（含缺失 plan_id 的桶）说明契约被破坏——
+ * 设置页多卡路径会静默丢弃这些桶，必须在 provider 层显式暴露，避免「额度去哪了」
+ * 类问题无迹可查。正常数据下此日志零输出，用 warn 保证生产环境可见。
  */
 function warnOnUnattributedStartPlanBuckets(
   plans: ZaiStartPlanPlan[] | undefined,
@@ -1344,7 +1347,7 @@ function warnOnUnattributedStartPlanBuckets(
   if (orphanBuckets.length === 0) {
     return;
   }
-  log.warn(undefined, "billing/balance returned quota buckets attributable to no active plan", {
+  log.warn(undefined, "billing/balance 返回无法归属到 active 套餐的额度桶", {
     orphanCount: orphanBuckets.length,
     orphanPlanIds: orphanBuckets.map((balance) => balance.plan_id ?? null),
     activePlanIds: [...activePlanIds],
@@ -1400,13 +1403,13 @@ function normalizeZaiStartPlanBalanceLimits(
     .map((balance) => {
       const total = parseNumber(balance.total_units);
       const used = parseNumber(balance.used_units);
-      // The Start Plan balance card must show the backend's remaining_units. available_units also
-      // subtracts reserved_units of in-flight requests and must not serve as the "remaining" floor.
+      // Start Plan 余额卡必须展示后端给出的 remaining_units。
+      // available_units 会再扣除进行中请求的 reserved_units，不能作为“剩余”兜底。
       const remaining = parseNumber(balance.remaining_units);
       if (total === null && used === null && remaining === null) {
         return null;
       }
-      // The bucket's true reset boundary is balance.expires_at; the server contract guarantees it on every bucket.
+      // 额度桶的真实重置边界由 balance.expires_at 表达；服务端契约保证每个桶都带该字段。
       const nextResetSeconds = parseUnixSeconds(balance.expires_at);
       const capabilityLabels = normalizeZaiStartPlanCapabilities(balance.capabilities);
       const capabilityType = readNonEmptyString(capabilityLabels.join(", "));
@@ -1425,8 +1428,7 @@ function normalizeZaiStartPlanBalanceLimits(
       const periodEnd = parseUnixSeconds(balance.period_end);
 
       return {
-        // The legacy mapping dropped bucket/period fields, so the Renderer could only dedupe by
-        // changing balances, causing repeated reminders.
+        // 旧映射丢弃 bucket 和周期字段，Renderer 只能用变化的余额去重，导致反复提醒。
         bucketId: readNonEmptyString(balance.bucket_id) ?? undefined,
         userPlanId: userPlanId ?? undefined,
         periodStart: periodStart === null ? undefined : periodStart * 1000,
@@ -1439,8 +1441,7 @@ function normalizeZaiStartPlanBalanceLimits(
           capabilityType ??
           readNonEmptyString(balance.meter) ??
           "model_usage",
-        // planId lets the settings page group quota buckets by plan card; the server contract
-        // guarantees plan_id on every bucket.
+        // planId 用于设置页按套餐卡片分组额度桶；服务端契约保证每个桶都携带 plan_id。
         ...(planId ? { planId } : {}),
         unit: total ?? undefined,
         number: total ?? undefined,
@@ -1452,8 +1453,8 @@ function normalizeZaiStartPlanBalanceLimits(
         nextResetTime: nextResetSeconds === null ? undefined : nextResetSeconds * 1000,
         usageDetails: capabilityLabels.map((modelCode) => ({
           modelCode,
-          // Both Start Plan Today's-balance APIs already return a user-facing show_name. Deriving
-          // it from capabilities would render GLM-5-Turbo as GLM-5Turbo and lose server naming.
+          // 两个 Start Plan 的 Today's balance 接口已经返回面向用户的 show_name。
+          // 继续从 capabilities 推导会把 GLM-5-Turbo 显示成 GLM-5Turbo，并且丢失服务端名称语义。
           ...(displayName ? { displayName } : {}),
           usage: used ?? 0,
         })),
@@ -1586,8 +1587,8 @@ function buildUsageMonitorUrl(
   const url = new URL(resolved.quotaUrl);
   url.pathname = url.pathname.replace(/\/quota\/limit$/, `/${endpoint}`);
   if (resolved.teamContext) {
-    // BigModel Team Plan routes the monitor usage API by type=2, same as quota/limit. Carrying only
-    // the team project key/headers still lands in the personal Coding Plan branch and reports no plan.
+    // BigModel Team Plan 的 monitor 用量接口和 quota/limit 一样按 type=2 路由。
+    // 只带团队项目 key/header 时仍会落到个人 Coding Plan 分支并返回不存在套餐。
     url.searchParams.set("type", "2");
   }
   url.searchParams.set("startTime", startTime);
@@ -1604,8 +1605,8 @@ function buildCreditUsageMonitorUrl(
 ): string {
   const url = new URL(resolved.quotaUrl);
   url.pathname = url.pathname.replace(/\/usage\/quota\/limit$/, `/credit-usage/${endpoint}`);
-  // Team quota/limit keeps type=2, but credit-usage uses type=3; staying on type=2 triggers the
-  // backend's "only the enterprise owner account may query enterprise aggregates" branch.
+  // Team Plan 的 quota/limit 仍用 type=2，但 credit-usage 使用 type=3；
+  // 继续沿用 type=2 会触发后端“仅企业主账号可查询企业汇总数据”分支。
   url.searchParams.set("type", resolved.teamContext ? "3" : "1");
   url.searchParams.set("startTime", startTime);
   url.searchParams.set("endTime", endTime);
@@ -1701,7 +1702,7 @@ function buildBigModelQuotaUrl(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 function buildZaiQuotaUrl(env: NodeJS.ProcessEnv = process.env): string {
-  // ZAI usage/quota shares the business domain with business login. Test environments must request
-  // the configured ZAI Business origin, never sending test tokens to production api.z.ai.
+  // ZAI usage/quota 与 business login 共用业务域名。
+  // 测试环境必须请求 配置的 ZAI Business origin，不能把测试 token 发送到生产 api.z.ai。
   return buildRuntimeZaiBusinessUrl(env, "/api/monitor/usage/quota/limit");
 }

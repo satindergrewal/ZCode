@@ -1,8 +1,6 @@
 import type { Model, ModelInputMessage } from "@zcode/contracts";
-import { ContextBuilder } from "../context/builder.js";
+import { ContextBuilder, buildMetaUserAttachments } from "../context/builder.js";
 import {
-  buildContextMetaUserBody,
-  buildSkillsMetaUserBody,
   type ContextBuilderConfig,
   type ContextBuildResult,
   type ContextSection,
@@ -10,19 +8,19 @@ import {
 } from "../context/index.js";
 import { buildCliPrefixSection } from "../context/sections/cli-prefix.js";
 import { buildCurrentDateSection } from "../context/sections/current-date.js";
+import { buildEnvironmentSections } from "../context/sections/env-info.js";
 import { buildRequestUserContextSection } from "../context/sections/request-user-context.js";
-import { buildSkillsSection } from "../context/sections/skills.js";
+import { TOTAL_TOKENS_SYSTEM_LINE } from "../context/total-tokens.js";
 import { estimateTokens } from "../context/utils.js";
-import { buildSubagentCommonNotes, buildSubagentEnvironmentContext } from "./system-prompt.js";
+import { SUBAGENT_LAUNCHER_MESSAGES_NOTE, buildSubagentCommonNotes } from "./system-prompt.js";
 
 export interface SubagentContextBuilderConfig {
   agentPrompt: string;
   currentDate?: string;
   envInfo: EnvInfo;
   model?: Model;
-  skillMetadataBudget?: number;
-  skills?: ContextBuilderConfig["skills"];
   userInstructions?: ContextBuilderConfig["userInstructions"];
+  totalTokensReminder?: boolean;
 }
 
 const EPHEMERAL_CACHE_CONTROL = { type: "ephemeral" as const };
@@ -51,7 +49,7 @@ export class SubagentContextBuilder extends ContextBuilder {
     const systemSections = orderedSections.filter(
       (section) => section.injectionTarget === "system",
     );
-    // Per-segment markers would exhaust the cache-breakpoint budget and drop trailing markers; the merged body keeps each segment's own newlines.
+    // 逐段标记会耗尽缓存断点额度，导致对话末尾标记被丢弃；正文合并时保留各段自带的换行。
     const systemMessages = [
       systemSections.filter((section) => section.source === "cli_prefix"),
       systemSections.filter((section) => section.source !== "cli_prefix"),
@@ -64,40 +62,13 @@ export class SubagentContextBuilder extends ContextBuilder {
           cacheControl: EPHEMERAL_CACHE_CONTROL,
         }),
       );
-    const skillsContent = buildSkillsMetaUserBody(
-      orderedSections.filter(
-        (section) => section.injectionTarget === "meta_user" && section.source === "skills",
-      ),
-    );
-    const contextContent = buildContextMetaUserBody(
-      orderedSections.filter(
-        (section) => section.injectionTarget === "meta_user" && section.source !== "skills",
-      ),
-    );
 
     return {
       sections: orderedSections,
       totalChars,
       totalTokens,
       systemMessages,
-      metaUserAttachments: [
-        ...(skillsContent
-          ? [
-              {
-                source: "skills_listing" as const,
-                content: skillsContent,
-              },
-            ]
-          : []),
-        ...(contextContent
-          ? [
-              {
-                source: "context_prefix" as const,
-                content: contextContent,
-              },
-            ]
-          : []),
-      ],
+      metaUserAttachments: buildMetaUserAttachments(orderedSections),
     };
   }
 }
@@ -110,15 +81,16 @@ export function createSubagentContextBuilder(
 
 function buildSubagentContextSections(config: SubagentContextBuilderConfig): ContextSection[] {
   const sections: ContextSection[] = [buildCliPrefixSection()];
-  const agentPrompt = config.agentPrompt.trimEnd();
+  // agent 正文首尾都 trim；左边界换行仍由下方按 ZCode 设计补上。
+  const agentPrompt = config.agentPrompt.trim();
   if (agentPrompt) {
     sections.push(
       createSubagentSection({
         name: "Subagent Agent Prompt",
         source: "subagent_agent_prompt",
         cacheHint: "stable",
-        // An empty prompt is not a semantic segment; a bare left edge must not become its own system block.
-        // ZCode by design: the Subagent agent prompt carries a single-newline left edge vs the CLI prefix.
+        // 空 prompt 不是语义段，不能让左边界单独成为 system block。
+        // ZCode by design：Subagent agent prompt 自带相对 CLI prefix 的单换行左边界。
         content: `\n${agentPrompt}`,
       }),
     );
@@ -129,19 +101,22 @@ function buildSubagentContextSections(config: SubagentContextBuilderConfig): Con
       name: "Subagent Notes",
       source: "subagent_notes",
       cacheHint: "stable",
-      // ZCode by design: later Subagent system blocks all carry a double-newline left edge.
-      content: `\n\n${buildSubagentCommonNotes()}`,
+      // ZCode by design：后续 Subagent system block 统一自带双换行左边界。
+      // 启动方消息段排在 Notes 之前。
+      content: `\n\n${SUBAGENT_LAUNCHER_MESSAGES_NOTE}\n\n${buildSubagentCommonNotes()}`,
     }),
-    createSubagentSection({
-      name: "Subagent Environment",
-      source: "subagent_environment",
-      cacheHint: "dynamic",
-      content: `\n\n${buildSubagentEnvironmentContext({
-        agentPrompt: config.agentPrompt,
-        envInfo: config.envInfo,
-        model: config.model,
-      })}`,
-    }),
+    // 固定的 token 预算行紧跟 Notes，是子 agent system 的最后一段；开关关闭时不产出。
+    ...(config.totalTokensReminder === true
+      ? [
+          createSubagentSection({
+            name: "Total Tokens",
+            source: "total_tokens",
+            cacheHint: "stable",
+            content: `\n\n${TOTAL_TOKENS_SYSTEM_LINE}`,
+          }),
+        ]
+      : []),
+    ...buildEnvironmentSections(config.envInfo, config.model),
   );
 
   const requestUserContextSection = buildRequestUserContextSection({
@@ -154,15 +129,7 @@ function buildSubagentContextSections(config: SubagentContextBuilderConfig): Con
   if (currentDateSection) {
     sections.push(currentDateSection);
   }
-  if (config.skills) {
-    const skillsSection = buildSkillsSection({
-      outcome: config.skills,
-      metadataBudget: config.skillMetadataBudget,
-    });
-    if (skillsSection) {
-      sections.push(skillsSection);
-    }
-  }
+  // skill 列表由 runtime 的 skills_listing 收集器追加，工具表里有 Skill 时才发（与主会话相同）。
 
   return sections;
 }
@@ -195,7 +162,5 @@ function toBaseContextBuilderConfig(config: SubagentContextBuilderConfig): Conte
     envInfo: config.envInfo,
     model: config.model,
     currentDate: config.currentDate,
-    skillMetadataBudget: config.skillMetadataBudget,
-    skills: config.skills,
   };
 }

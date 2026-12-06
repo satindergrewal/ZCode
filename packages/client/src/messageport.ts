@@ -26,6 +26,12 @@ export interface MessagePortServiceConnection {
  */
 export function createMessagePortServiceConnection(
   port: MessagePort,
+  options: {
+    sourceServerManagementService?: boolean;
+    deviceSyncStateService?: boolean;
+    extensionsService?: boolean;
+    managedWorktreeService?: boolean;
+  } = {},
 ): MessagePortServiceConnection {
   logMessagePortDebug("[messageport] creating protocol and client...");
   const protocol = new MessagePortProtocol(port);
@@ -35,7 +41,7 @@ export function createMessagePortServiceConnection(
   });
   logMessagePortDebug("[messageport] client created, waiting for Initialize...");
 
-  const services = new RemoteServiceAccess(client);
+  const services = new RemoteServiceAccess(client, options);
   let disposed = false;
   return {
     services,
@@ -56,6 +62,14 @@ export function createMessagePortServiceConnection(
  * In desktop mode the utilityProcess (or the main process's remote proxy) exposes the
  * ChannelServer over a MessagePort; the renderer calls this to establish the ChannelClient.
  */
-export function connectViaMessagePort(port: MessagePort): IServiceAccessor {
-  return createMessagePortServiceConnection(port).services;
+export function connectViaMessagePort(
+  port: MessagePort,
+  options: {
+    sourceServerManagementService?: boolean;
+    deviceSyncStateService?: boolean;
+    extensionsService?: boolean;
+    managedWorktreeService?: boolean;
+  } = {},
+): IServiceAccessor {
+  return createMessagePortServiceConnection(port, options).services;
 }

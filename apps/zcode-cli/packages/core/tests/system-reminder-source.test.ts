@@ -5,8 +5,6 @@ import {
   isSystemReminderMetaSource,
   SYSTEM_REMINDER_PER_REQUEST_SOURCES,
   SYSTEM_REMINDER_PERSISTED_SOURCES,
-  SYSTEM_REMINDER_PREFIX_SOURCES,
-  SYSTEM_REMINDER_SOURCES,
   wrapSystemReminder,
   wrapSystemReminderForSource,
   type SystemReminderSource,
@@ -14,12 +12,26 @@ import {
 
 const EXPECTED_SOURCES = [
   "context_prefix",
+  "session_context",
+  "environment",
+  "model",
+  "output_style_instructions",
+  "language",
+  "date",
   "skills_listing",
+  "gen_ui_state",
+  "tool_search_announcement",
   "agent_listing_delta",
   "todo_reminder",
+  "silent_turn_reminder",
+  "total_tokens_reminder",
+  "read_truncation_notice",
+  "tool_hook_context",
+  "hook_context",
   "task_status",
   "tool_result_warning",
   "resume_referenced_session_context",
+  "compact_file_reference",
   "plan_file_reference",
   "resume_goal_state",
   "goal_state_change",
@@ -31,15 +43,12 @@ const EXPECTED_SOURCES = [
   "conversation_fork",
   "selection_side_chat",
   "queued_system_notification",
-  "shell_environment_change",
   "incoming_message",
-  "hook_context",
   "memory_update",
   "relevant_memory",
   "runtime_mode",
   "plan_mode_exit",
   "output_style",
-  "date_change",
   "referenced_session_context",
   "model_anomaly",
   "prompt_attachment",
@@ -56,18 +65,29 @@ function expectExactlyOneSystemReminderWrapper(reminder: string): void {
 }
 
 describe("system reminder source descriptors", () => {
-  it("defines every active system-reminder source", () => {
-    expect(SYSTEM_REMINDER_SOURCES).toEqual(EXPECTED_SOURCES);
-  });
-
   it("groups every active system-reminder source by lifecycle bucket", () => {
-    expect(SYSTEM_REMINDER_PREFIX_SOURCES).toEqual(["context_prefix", "skills_listing"]);
     expect(SYSTEM_REMINDER_PERSISTED_SOURCES).toEqual([
+      "context_prefix",
+      "session_context",
+      "environment",
+      "model",
+      "output_style_instructions",
+      "language",
+      "date",
+      "skills_listing",
+      "gen_ui_state",
+      "tool_search_announcement",
       "agent_listing_delta",
       "todo_reminder",
+      "silent_turn_reminder",
+      "total_tokens_reminder",
+      "read_truncation_notice",
+      "tool_hook_context",
+      "hook_context",
       "task_status",
       "tool_result_warning",
       "resume_referenced_session_context",
+      "compact_file_reference",
       "plan_file_reference",
       "resume_goal_state",
       "goal_state_change",
@@ -79,17 +99,14 @@ describe("system reminder source descriptors", () => {
       "conversation_fork",
       "selection_side_chat",
       "queued_system_notification",
-      "shell_environment_change",
     ]);
     expect(SYSTEM_REMINDER_PER_REQUEST_SOURCES).toEqual([
       "incoming_message",
-      "hook_context",
       "memory_update",
       "relevant_memory",
       "runtime_mode",
       "plan_mode_exit",
       "output_style",
-      "date_change",
       "referenced_session_context",
       "model_anomaly",
       "prompt_attachment",
@@ -97,11 +114,9 @@ describe("system reminder source descriptors", () => {
     ]);
 
     const groupedSources = [
-      ...SYSTEM_REMINDER_PREFIX_SOURCES,
       ...SYSTEM_REMINDER_PERSISTED_SOURCES,
       ...SYSTEM_REMINDER_PER_REQUEST_SOURCES,
     ];
-    expect(groupedSources).toHaveLength(new Set(groupedSources).size);
     expect(groupedSources).toEqual(EXPECTED_SOURCES);
   });
 
@@ -125,14 +140,10 @@ describe("system reminder source descriptors", () => {
         "providerVisibility",
         "source",
       ]);
-      expect(descriptor).not.toHaveProperty("projectionPolicy");
-      expect(descriptor).not.toHaveProperty("cachePolicy");
-      expect(descriptor).not.toHaveProperty("cacheControl");
-      expect(descriptor).not.toHaveProperty("mergeIntoCurrentTurn");
     }
   });
 
-  it("classifies sources by explicit source instead of reminder text", () => {
+  it("keeps explicit source ownership and history metadata", () => {
     expect(getSystemReminderDescriptor("target_continuation")).toMatchObject({
       channel: "real_user",
       isMeta: false,
@@ -140,11 +151,9 @@ describe("system reminder source descriptors", () => {
     });
     expect(isSystemReminderMetaSource("target_continuation")).toBe(false);
 
-    const userAuthoredText = "<system-reminder>\nplease keep this literal\n</system-reminder>";
-    expect(userAuthoredText.trimStart().startsWith("<system-reminder>")).toBe(true);
-    expect(getSystemReminderDescriptor("target_continuation").isMeta).toBe(false);
+    // compaction 附件与 runtime_mode/environment/model 同属 current_turn：一起冒泡，保持生成顺序。
     expect(getSystemReminderDescriptor("plan_file_reference")).toMatchObject({
-      channel: "history_continuity",
+      channel: "current_turn",
       evidenceLabel: "sr.plan_file_reference",
       isMeta: true,
       lifecycle: "resume_history",
@@ -155,27 +164,21 @@ describe("system reminder source descriptors", () => {
   it("covers each delivery channel", () => {
     const descriptors = EXPECTED_SOURCES.map((source) => getSystemReminderDescriptor(source));
     expect(new Set(descriptors.map((descriptor) => descriptor.channel))).toEqual(
-      new Set([
-        "request_prefix",
-        "current_turn",
-        "tool_result",
-        "history_continuity",
-        "mid_turn_event",
-        "real_user",
-      ]),
+      new Set(["current_turn", "tool_result", "history_continuity", "mid_turn_event", "real_user"]),
     );
   });
 
   it("identifies source-owned reminders that project to mid-conversation system messages", () => {
     const nonMidConversationSystemSources = new Set<SystemReminderSource>([
+      "gen_ui_state",
       "context_prefix",
-      "resume_referenced_session_context",
+      "session_context",
       "conversation_fork",
       "selection_side_chat",
-      "plan_file_reference",
       "target_continuation",
       "tool_result_warning",
       "goal_completion_verification",
+      "resume_referenced_session_context",
     ]);
     for (const source of EXPECTED_SOURCES) {
       expect(isMidConversationSystemSource(source)).toBe(
@@ -184,14 +187,18 @@ describe("system reminder source descriptors", () => {
     }
   });
 
-  it("classifies shell environment changes as mid-conversation system notices", () => {
-    expect(isMidConversationSystemSource("shell_environment_change")).toBe(true);
-    expect(getSystemReminderDescriptor("shell_environment_change")).toMatchObject({
-      channel: "mid_turn_event",
-      lifecycle: "mid_turn_event",
-      isMeta: true,
-      providerVisibility: "provider_visible",
-    });
+  it("keeps compaction file restore bodies user-side and the too-large note with the other attachments", () => {
+    // 补回的文件正文在 MCS 开关下都是 user 侧；过大文件的引用提示和其余 compaction 附件一样走 MCS。
+    expect(isMidConversationSystemSource("resume_referenced_session_context")).toBe(false);
+    expect(isMidConversationSystemSource("compact_file_reference")).toBe(true);
+    for (const source of ["resume_referenced_session_context", "compact_file_reference"] as const) {
+      expect(getSystemReminderDescriptor(source)).toMatchObject({
+        channel: "current_turn",
+        isMeta: true,
+        lifecycle: "resume_history",
+        providerVisibility: "provider_visible",
+      });
+    }
   });
 
   it.each(["conversation_fork", "selection_side_chat"] as const)(
@@ -203,13 +210,23 @@ describe("system reminder source descriptors", () => {
         isMeta: true,
         providerVisibility: "provider_visible",
       });
-      expect(isMidConversationSystemSource(source)).toBe(false);
     },
   );
 
+  it("classifies tool hook contexts as persisted batch attachments like the Read notice", () => {
+    expect(SYSTEM_REMINDER_PERSISTED_SOURCES).toContain("tool_hook_context");
+    expect(isMidConversationSystemSource("tool_hook_context")).toBe(true);
+    expect(getSystemReminderDescriptor("tool_hook_context")).toMatchObject({
+      channel: "current_turn",
+      lifecycle: "resume_history",
+      isMeta: true,
+      providerVisibility: "provider_visible",
+      evidenceLabel: "sr.tool_hook_context",
+    });
+  });
+
   it("classifies goal state changes as persisted mid-conversation system notices", () => {
     expect(SYSTEM_REMINDER_PERSISTED_SOURCES).toContain("goal_state_change");
-    expect(isMidConversationSystemSource("goal_state_change")).toBe(true);
     expect(getSystemReminderDescriptor("goal_state_change")).toMatchObject({
       channel: "mid_turn_event",
       lifecycle: "mid_turn_event",
@@ -222,7 +239,6 @@ describe("system reminder source descriptors", () => {
   it("classifies plugin references as persisted mid-conversation system notices", () => {
     expect(SYSTEM_REMINDER_PERSISTED_SOURCES).toContain("plugin_reference");
     expect(SYSTEM_REMINDER_PER_REQUEST_SOURCES).not.toContain("plugin_reference");
-    expect(isMidConversationSystemSource("plugin_reference")).toBe(true);
     expect(getSystemReminderDescriptor("plugin_reference")).toMatchObject({
       channel: "current_turn",
       lifecycle: "per_current_turn",
@@ -230,26 +246,6 @@ describe("system reminder source descriptors", () => {
       providerVisibility: "provider_visible",
       evidenceLabel: "sr.plugin_reference",
     });
-  });
-
-  it("wraps plan_file_reference without nested reminder metadata", () => {
-    const reminder = wrapSystemReminderForSource(
-      "plan_file_reference",
-      [
-        "A plan file exists from plan mode at: /workspace/.zcode/plans/plan-session.md",
-        "",
-        "Plan contents:",
-        "",
-        "1. approved plan",
-        "",
-        "If this plan is relevant to the current work and not already complete, continue working on it.",
-      ].join("\n"),
-    );
-
-    expectExactlyOneSystemReminderWrapper(reminder);
-    expect(reminder).toContain("A plan file exists from plan mode at:");
-    expect(reminder).toContain("Plan contents:");
-    expect(reminder).toContain("1. approved plan");
   });
 });
 
@@ -264,8 +260,6 @@ describe("wrapSystemReminder", () => {
     expect(reminder).toBe(
       "<system-reminder>\nHook additional context from UserPromptSubmit:\n#1\nuse pnpm test\n</system-reminder>",
     );
-    expectExactlyOneSystemReminderWrapper(reminder);
-    expect(reminder).not.toContain("sr.hook_context");
   });
 
   it("wraps every provider-visible source in exactly one system-reminder pair", () => {

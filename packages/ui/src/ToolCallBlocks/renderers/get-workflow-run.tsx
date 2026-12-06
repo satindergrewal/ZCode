@@ -36,11 +36,9 @@ export function GetWorkflowRunToolCallBlock(context: ToolCallBlockRenderContext)
     () =>
       run ? (
         <span className="inline-flex min-w-0 items-center gap-2">
-          <span aria-hidden>·</span>
           <span className="min-w-0 truncate">
             {run.label ?? intl.formatMessage({ id: "chat.toolCall.workflow.fallbackName" })}
           </span>
-          <span aria-hidden>·</span>
           {/*
             Let the summary own the collapsed row when present: "in phase 2/4, 5 settled,
             2 running" answers more than "5/7 steps". Truncate via CSS (truncate), never by

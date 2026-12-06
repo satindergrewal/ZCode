@@ -1,4 +1,4 @@
-/* eslint-disable max-lines -- The entitlement hook centralizes caching, shared in-flight requests, polling, and Team Plan context; any split must keep refresh behavior aligned. */
+/* eslint-disable max-lines -- entitlement hook 集中处理缓存、共享 in-flight、轮询和 Team Plan 上下文，后续拆分需保持刷新策略一致。 */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   UsageEntitlementSnapshot,
@@ -8,6 +8,7 @@ import type {
 import type { IUsageStatsService } from "@zcode/services";
 import { useOptionalBaseWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
 import { useStableAccountAccess } from "@/hooks/useStableAccountAccess.js";
+import { useZCodeStoreWithDefault } from "@/store/StoreProvider.js";
 import { logger } from "@/logger.js";
 import {
   readCachedUsageEntitlementSnapshot,
@@ -72,10 +73,9 @@ function getSharedEntitlementSnapshot(params: {
     return inflight;
   }
 
-  // The sidebar, toolbar, settings page, and Usage page all read the same Coding Plan
-  // entitlement at startup/settings-open. Production logs showed 12 identical quota RPCs
-  // within one minute, slowing the renderer. Dedupe in-flight requests per service instance
-  // plus request params while keeping each component's own state-update semantics.
+  // 侧栏、工具栏、设置页和 Usage 页会在启动/打开设置时同时读取同一份
+  // Coding Plan entitlement。生产日志里同一分钟出现 12 个相同 quota RPC，直接拖慢 renderer。
+  // 这里按服务实例 + 请求参数合并 in-flight 请求，保留各组件自己的状态更新语义。
   const upstreamRequest = params.usageStatsService.getEntitlementSnapshot({
     ...(params.options.invalidateBalanceCache ? { invalidateBalanceCache: true } : {}),
     includeSubscription: params.options.includeSubscription,
@@ -159,19 +159,26 @@ export function useUsageEntitlementWithService(
   const requestVersionRef = useRef(0);
   const activeFreshnessKeyRef = useRef<string | null>(null);
   const latestSnapshotRef = useRef<UsageEntitlementSnapshot | null>(null);
-  // Web/SSR renders may mount only the sidebar or settings entry with no ServiceProvider.
-  // Degrade to an empty snapshot so a missing service context never blocks the whole UI behind
-  // the Usage banner.
-  const enabled = (options.enabled ?? true) && Boolean(usageStatsService);
+  // Web/SSR 场景可能只渲染侧栏或设置入口，没有挂载 ServiceProvider。
+  // 这里降级为空快照，避免 Usage banner 因服务上下文缺失阻断整棵 UI。
   const includeSubscription = options.includeSubscription ?? false;
   const preferredProviderId = options.preferredProviderId;
-  // Provider Settings schema parsing yields an equal-but-new object each time; do not restart
-  // the entitlement request over reference changes.
+  // Provider Settings schema 每次解析会产生等值新对象，不能因引用变化重启权益请求。
   const accountAccess = useStableAccountAccess(options.accountAccess);
   const allowDisabledPreferredProvider = options.allowDisabledPreferredProvider === true;
   const requirePreferredProvider = options.requirePreferredProvider === true;
   const allowEnvApiKey = options.allowEnvApiKey;
-  const cacheKey = options.cacheKey?.trim() ?? "";
+  const authScope = useZCodeStoreWithDefault(
+    (store) => (store.user ? `${store.user.id}:${store.authSessionSeq}` : "signed-out"),
+    "unscoped",
+  );
+  const enabled =
+    (options.enabled ?? true) && Boolean(usageStatsService) && authScope !== "signed-out";
+  const suppliedCacheKey = options.cacheKey?.trim() ?? "";
+  const freshnessCacheKey =
+    authScope === "unscoped" ? suppliedCacheKey : `${suppliedCacheKey}:auth:${authScope}`;
+  // 保留空 cacheKey 的不落盘合同；账号隔离仍适用于共享请求和快照。
+  const cacheKey = suppliedCacheKey ? freshnessCacheKey : "";
   const refreshOnMount = options.refreshOnMount ?? false;
   const mountRefreshReason = options.mountRefreshReason ?? "initial";
   const requestOptions = useMemo(
@@ -196,15 +203,26 @@ export function useUsageEntitlementWithService(
   const freshnessKey = useMemo(
     () =>
       buildEntitlementFreshnessKey({
-        cacheKey,
+        cacheKey: freshnessCacheKey,
         options: requestOptions,
       }),
-    [cacheKey, requestOptions],
+    [freshnessCacheKey, requestOptions],
   );
+
+  // 原因：effect 清理之前也可能收到旧回包；请求归属必须跟随渲染时的服务、身份和 enabled。
+  const requestScope = useMemo(() => ({}), [usageStatsService, enabled, freshnessKey]);
+  const currentRequestScope = useRef<object | null>(requestScope);
+  currentRequestScope.current = requestScope;
+  useEffect(() => {
+    currentRequestScope.current = requestScope;
+    return () => {
+      if (currentRequestScope.current === requestScope) currentRequestScope.current = null;
+    };
+  }, [requestScope]);
 
   const refresh = useCallback(
     async (refreshOptions: UsageEntitlementRefreshOptions = {}) => {
-      if (!enabled || !usageStatsService) {
+      if (!enabled || !usageStatsService || currentRequestScope.current !== requestScope) {
         return;
       }
       const reason = refreshOptions.reason ?? "manual";
@@ -221,9 +239,8 @@ export function useUsageEntitlementWithService(
             : reason === "access"
               ? shouldUseSharedEntitlementSnapshot({
                   freshnessKey,
-                  // Context hover, plan card, and Usage page open all read the same entitlement
-                  // within a short window. Access refreshes must share the one-minute window so
-                  // repeated hovers do not amplify quota RPCs.
+                  // Context hover、套餐卡和 Usage 页打开会在短时间内
+                  // 读取同一份额度。访问刷新必须共享一分钟窗口，避免反复 hover 放大 quota RPC。
                   intervalMs: USAGE_ENTITLEMENT_ACCESS_REFRESH_MS,
                   now: Date.now(),
                   usageStatsService,
@@ -280,7 +297,7 @@ export function useUsageEntitlementWithService(
           usageStatsService,
         });
       }
-      logger.debug("[useUsageEntitlement] start entitlement fetch", {
+      logger.debug("[useUsageEntitlement] 开始读取权益信息", {
         reason,
         includeSubscription,
         preferredProviderId,
@@ -290,9 +307,8 @@ export function useUsageEntitlementWithService(
       });
       setState((current) => ({
         snapshot: current.snapshot,
-        // With a fresh short-TTL cache already present, entering the provider only needs a
-        // background entitlement correction. Forcing loading=true would snap the card from
-        // cached back to checking and look like a reload on every entry.
+        // Plan Card 已有短 TTL 缓存时，进入 provider 只需要后台校正权益。
+        // 继续把 loading 置 true 会让卡片从缓存态跳回 checking，用户每次进入都像重新加载。
         loading: refreshOptions.silent && current.snapshot ? false : true,
         error: null,
       }));
@@ -306,7 +322,11 @@ export function useUsageEntitlementWithService(
               ? { ...requestOptions, invalidateBalanceCache: true }
               : requestOptions,
         });
-        if (requestVersionRef.current !== requestVersion || !sharedRequest.isCurrent()) {
+        if (
+          currentRequestScope.current !== requestScope ||
+          requestVersionRef.current !== requestVersion ||
+          !sharedRequest.isCurrent()
+        ) {
           return;
         }
         publishSharedEntitlementSnapshot({
@@ -314,7 +334,7 @@ export function useUsageEntitlementWithService(
           freshnessKey,
           snapshot,
         });
-        logger.debug("[useUsageEntitlement] entitlement updated", {
+        logger.debug("[useUsageEntitlement] 权益信息已更新", {
           reason,
           providerId: snapshot.provider?.id ?? null,
           scope: snapshot.context?.scope ?? null,
@@ -331,7 +351,11 @@ export function useUsageEntitlementWithService(
         });
         writeCachedUsageEntitlementSnapshot({ cacheKey, snapshot });
       } catch (error) {
-        if (requestVersionRef.current !== requestVersion || !sharedRequest.isCurrent()) {
+        if (
+          currentRequestScope.current !== requestScope ||
+          requestVersionRef.current !== requestVersion ||
+          !sharedRequest.isCurrent()
+        ) {
           return;
         }
         recordSharedEntitlementFailure({
@@ -339,7 +363,7 @@ export function useUsageEntitlementWithService(
           freshnessKey,
         });
         const message = getErrorMessage(error);
-        logger.warn("[useUsageEntitlement] Failed to load entitlement", {
+        logger.warn("[useUsageEntitlement] 读取权益信息失败", {
           includeSubscription,
           error: message,
         });
@@ -355,18 +379,16 @@ export function useUsageEntitlementWithService(
             (refreshOptions.silent || current.snapshot.subscription?.details.length)
           ) {
             return {
-              // On background-refresh failure (or a confirmed-subscription manual refresh), keep
-              // the last good result; otherwise network jitter knocks the Plan Card from ready
-              // back to empty/error.
+              // 后台刷新或已确认订阅的手动刷新失败时，保留上次成功结果。
+              // 否则网络抖动会把 Plan Card 从可用状态打回空态/错误态。
               snapshot: current.snapshot,
               loading: false,
               error: message,
             };
           }
           return {
-            // After switching BigModel/Z.AI, keeping the old snapshot on a new-provider failure
-            // would leave the banner/popover showing the previous vendor. Clear the snapshot on
-            // error so stale branding and quotas never mislead the user.
+            // 切换 BigModel/Z.AI 后如果新 provider 查询失败，继续保留旧 snapshot 会让 banner/浮窗显示上一家供应商。
+            // 出错时清空快照，避免用过期品牌和额度误导用户。
             snapshot: null,
             loading: false,
             error: message,
@@ -374,7 +396,7 @@ export function useUsageEntitlementWithService(
         });
       }
     },
-    [cacheKey, enabled, freshnessKey, requestOptions, usageStatsService],
+    [cacheKey, enabled, freshnessKey, requestOptions, usageStatsService, requestScope],
   );
 
   useEffect(() => {
@@ -385,6 +407,7 @@ export function useUsageEntitlementWithService(
       usageStatsService,
       freshnessKey,
       listener: (snapshot, error) => {
+        if (currentRequestScope.current !== requestScope) return;
         latestSnapshotRef.current = snapshot;
         setState({
           snapshot,
@@ -393,14 +416,13 @@ export function useUsageEntitlementWithService(
         });
       },
     });
-  }, [enabled, freshnessKey, usageStatsService]);
+  }, [enabled, freshnessKey, usageStatsService, requestScope]);
 
   useEffect(() => {
     if (!enabled) {
       setState({
-        // Queries are temporarily disabled while Coding Plan lacks an API key or mid
-        // provider switch. Keeping the previous snapshot would keep showing the old account's
-        // plan and make keyless entries look queryable.
+        // Coding Plan 缺少 API Key 或切换供应商时会临时禁用查询。
+        // 保留上一轮 snapshot 会让 UI 继续显示旧账号的套餐状态，并诱发无 key 的入口被误判为可查。
         snapshot: null,
         loading: false,
         error: null,
@@ -412,10 +434,9 @@ export function useUsageEntitlementWithService(
 
     const freshnessKeyChanged = activeFreshnessKeyRef.current !== freshnessKey;
     if (freshnessKeyChanged) {
-      // After a Team Plan switches team/project, the stale team's active snapshot makes the
-      // freshness policy skip the initial refresh and the settings page keeps the previous
-      // team's usage. On freshness-key change, invalidate the old request and snapshot first,
-      // then start refresh from the new team's cached/shared snapshot.
+      // Team Plan 切换团队项目后，旧团队 active snapshot 会让 initial refresh
+      // 被 freshness 策略跳过，设置页继续显示上一个团队的用量。freshness key 变化时必须
+      // 先废掉旧请求和旧快照，再用新团队的缓存/共享快照启动刷新。
       requestVersionRef.current += 1;
       activeFreshnessKeyRef.current = freshnessKey;
       latestSnapshotRef.current = null;
@@ -428,9 +449,8 @@ export function useUsageEntitlementWithService(
       : null;
     const initialSnapshot = sharedSnapshot ?? cachedSnapshot;
     if (initialSnapshot) {
-      // The Coding Plan status need not wait for the quota response to turn green on settings
-      // open. Echo the short-TTL cache for the same provider fingerprint first, then let
-      // refresh correct the real entitlement in the background.
+      // Coding Plan 状态打开设置页时不必等待 quota 接口返回才变绿。
+      // 先用同 provider 指纹下的短 TTL 缓存回显，再由 refresh 后台校正真实权益。
       setState({
         snapshot: initialSnapshot,
         loading: false,
@@ -460,9 +480,9 @@ export function useUsageEntitlementWithService(
   ]);
 
   return {
-    snapshot: state.snapshot,
-    loading: state.loading,
-    error: state.error,
+    snapshot: enabled && activeFreshnessKeyRef.current === freshnessKey ? state.snapshot : null,
+    loading: enabled && state.loading,
+    error: enabled && activeFreshnessKeyRef.current === freshnessKey ? state.error : null,
     refresh,
   };
 }

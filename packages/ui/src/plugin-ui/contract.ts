@@ -45,6 +45,8 @@ export type PluginUiOpenTarget =
   | { surfaceId: string; serverName: string; toolCallId?: never };
 
 export type OpenPluginUiSideTabRequest = PluginUiOpenTarget & {
+  /** 手动新建的文档窗口身份；恢复标签页时保持不变。 */
+  instanceId?: string;
   parentSessionId: string;
   pluginId: string;
   resourceUri: string;
@@ -54,11 +56,21 @@ export type OpenPluginUiSideTabRequest = PluginUiOpenTarget & {
   remoteSessionId?: string | null;
 };
 
+/** 主导航先选定 surface，根草稿就绪后补入真实 session。 */
+export type DraftPluginUiOpenRequest = Omit<
+  OpenPluginUiSideTabRequest,
+  "parentSessionId" | "toolCallId" | "surfaceId" | "serverName"
+> & {
+  surfaceId: string;
+  serverName: string;
+};
+
 /**
  * Side-pane tab ids: tool cards plugin-ui:<ws>:<session>:<pluginId>:<toolCallId>, panes ...:surface:<surfaceId>
  * (distinct namespaces, prefixed against collisions); visible scoped by parentSessionId.
  */
 export interface PluginUiSidePaneTab {
+  instanceId?: string;
   id: string;
   type: "plugin-ui";
   ownerTaskId?: string | null;
@@ -98,9 +110,15 @@ export const PLUGIN_UI_SIDE_PANE_TITLE_BAR = {
 
 /** Request/tab scope: surfaceId first, else toolCallId; neither is an invalid request. */
 export function readPluginUiScopeRef(
-  input: Pick<OpenPluginUiSideTabRequest, "toolCallId" | "surfaceId">,
+  input: Pick<OpenPluginUiSideTabRequest, "toolCallId" | "surfaceId" | "instanceId">,
 ): PluginUiScopeRef | null {
-  if (input.surfaceId) return { kind: "surface", surfaceId: input.surfaceId };
+  if (input.surfaceId)
+    return {
+      kind: "surface",
+      surfaceId: input.instanceId
+        ? `${input.surfaceId}:instance:${input.instanceId}`
+        : input.surfaceId,
+    };
   if (input.toolCallId) return { kind: "toolCall", toolCallId: input.toolCallId };
   return null;
 }
@@ -189,6 +207,8 @@ export function buildPluginUiSidePaneTabId(request: OpenPluginUiSideTabRequest):
 }
 
 export interface PluginUiSidePaneViewProps {
+  /** 由宿主页面、侧栏展开状态与当前标签派生，不以保活 DOM 的几何相交替代。 */
+  visible: boolean;
   scopeRef: PluginUiScopeRef;
   host: {
     pageKey: string;
@@ -211,6 +231,10 @@ export interface PluginUiToolCallViewProps {
   surface?: string;
   preferredDisplayMode: McpAppsDisplayMode;
   sidePaneActive: boolean;
+  inlineAllowed: boolean;
+  pluginId: string;
+  pluginName: string;
+  pluginIcon?: string;
   host: PluginUiSidePaneViewProps["host"];
   prefersBorder: boolean;
   /** Superseded by a newer success of the same logical UI: plain record only, no sandbox or auto-pane. */
@@ -225,6 +249,7 @@ export interface PluginUiToolCallViewProps {
   retryLabel: string;
   openedLabel: string;
   openLabel: string;
+  openButtonLabel: string;
   onWidthChange(width: number): void;
   onOpenSidePane?: () => void;
 }
@@ -239,4 +264,11 @@ export interface PluginUiResourceNotificationTarget {
   notifyResourceListChanged(): void;
   /** App-Provided Tools instance mailbox: model-initiated page tool calls land here. */
   notifyAppToolCall(call: McpAppsAppToolCallRequest): void;
+}
+
+/** 文档查看器手动入口创建独立窗口；工具调用继续使用原有的显式 surface 路由。 */
+export function documentViewerInstance(resourceUri: string): { instanceId?: string } {
+  return /^ui:\/\/(documents|pdf|presentations|spreadsheets)\/panel\.html$/.test(resourceUri)
+    ? { instanceId: crypto.randomUUID() }
+    : {};
 }

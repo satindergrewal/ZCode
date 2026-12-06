@@ -48,6 +48,7 @@ import {
 import { isClosableSessionStore } from "./session-store.js";
 import { createSubagentObservation } from "./subagent-observation.js";
 import type { PrepareUserExecutionBoundary, ZCodeApp } from "./types.js";
+import type { CliDefaultSelection } from "./cli-default-selection.js";
 
 type SessionFacade = Pick<
   ZCodeApp,
@@ -57,7 +58,9 @@ type SessionFacade = Pick<
   | "close"
   | "callMcpToolForUi"
   | "getMcpAppConnectionSnapshot"
+  | "waitForMcpAppConnection"
   | "onMcpAppConnectionInvalidated"
+  | "reconnectMcpAppConnection"
   | "replaceMcpAppProvidedTools"
   | "connectMcpServer"
   | "disconnectMcpServer"
@@ -99,7 +102,8 @@ type SessionFacade = Pick<
   | "updateTargetStatus"
 >;
 
-const DEFAULT_SESSION_RESOURCE_CLOSE_TIMEOUT_MS = 6_000;
+/** 打开 MCP App 时重连断开连接的等待上限，与 MCP 默认请求超时一致。 */
+const MCP_APP_OPEN_RECONNECT_BUDGET_MS = 30_000;
 
 interface SessionResourceCloseInput {
   beginShutdown: () => void;
@@ -107,20 +111,24 @@ interface SessionResourceCloseInput {
   closeExecution?: () => Promise<void> | void;
   closeMcp?: () => Promise<void> | void;
   closeNodeReplBrowserBroker?: () => Promise<void> | void;
+  closeSkillCatalog?: () => void;
   closeSessionStore?: () => void;
   logger: Logger;
-  timeoutMs?: number;
 }
 
 interface CreateSessionFacadeDeps {
+  cliDefaultSelection?: CliDefaultSelection;
   /**
-   * Stops the dwf runs owned by this session:
-   * the run service's close(). Absent = this assembly has no dwf port (journal narrowing failed, test assemblies).
+   * 停下本会话拥有的 dwf run：
+   * run service 的 `close()`。缺席即本装配没有 dwf 端口（journal 窄化失败、测试装配）。
    */
   closeDynamicWorkflowRuns?: () => Promise<void>;
+  closeScriptWorkflowRuns?: () => Promise<void>;
   closeNodeReplBrowserBroker?: () => Promise<void> | undefined;
+  /** 释放本 app 获取的 skill 实时目录引用；Memory agent 等借用同一端口，不能由 runtime 关闭。 */
+  closeSkillCatalog?: () => void;
   configResult: ConfigResult;
-  configuredMcpServers: Record<string, McpServerConfig>;
+  getConfiguredMcpServers(): Record<string, McpServerConfig>;
   configuredDefaultModelSelection?: ModelSelection;
   executionPort: ExecutionPort;
   localSettingStore?: LocalSettingStorePort;
@@ -146,7 +154,7 @@ interface CreateSessionFacadeDeps {
 export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacade {
   let closePromise: Promise<void> | undefined;
   let currentLocale = resolveLocale(deps.configResult.config.ui.locale);
-  // App-Provided Tools: the model-side names currently registered in this session's ToolRegistry (unregister on wholesale replace).
+  // App-Provided Tools：本会话当前登记在 ToolRegistry 里的模型侧名字（整体替换时先注销）。
   let appProvidedToolNames: string[] = [];
   const currentRegistrySelection = ():
     | { owned: false }
@@ -156,7 +164,7 @@ export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacad
         selection?: ResolvedRegistrySelection;
       } => {
     const registry = deps.providerRegistry;
-    const selection = deps.runtime.getSessionModelSelection();
+    const selection = readUserModelSelection(deps);
     if (!selection) return { owned: false };
     const { providerId } = selection;
     if (!registry.getProvider(providerId)) return { owned: false };
@@ -174,8 +182,8 @@ export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacad
       target.activeRunStartedAtMs != null &&
       deps.sessionStore.recoverInterruptedTargetRun
     ) {
-      // The previous app/agent exit may have left active_run_started_at uncleaned.
-      // Never settle with the current time, or offline time counts into the goal runtime; the store closes it via last_seen.
+      // 上次 app/agent 退出可能留下未清空的 active_run_started_at。
+      // 这里不能用当前时间结算，否则离线时间会被算进 goal 运行时长；store 会用 last_seen 收口。
       return await deps.sessionStore.recoverInterruptedTargetRun({
         sessionID: deps.sessionId,
       });
@@ -196,9 +204,7 @@ export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacad
     const visibleObjective = action === "set" ? (input.objective ?? "").trim() : undefined;
     const visibleGoalQuery =
       action === "set" ? input.displayText?.trim() || visibleObjective : undefined;
-    // /goal bypasses the normal prompt-submit flow, but it persists the session first.
-    // It must pass the unified user-execution boundary before that first persistence, or runtime/bash_shell_selection
-    // goes missing (selection empty at the time) and cold restore falls back to the legacy shell.
+    // /goal 不走普通 prompt 提交流程，同样先走统一用户执行边界：读取 shell 设置并完成 resume 准备。
     await deps.prepareUserExecutionBoundary({
       traceContext: deps.traceContext,
     });
@@ -234,9 +240,9 @@ export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacad
           traceContext: deps.traceContext,
         });
       }
-      // TUI and protocol clients may still cache a stale goal after reconnect/restore.
-      // Even with an empty session store, project an explicit clear as target:null,
-      // so clients cannot keep the old panel just because of the "No goal to clear." text.
+      // TUI 和协议客户端可能在重连或恢复后仍缓存旧 goal。
+      // 即使 session store 已经是空，也要把显式 clear 投影成 target:null，
+      // 让客户端不能只因为“No goal to clear.”这条文本而继续保留旧面板。
       await deps.runtime.recordTargetChanged({
         action,
         previousTarget,
@@ -248,10 +254,10 @@ export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacad
     }
     if (target) {
       if (visibleObjective !== undefined) {
-        // /goal is both control command and user query. The legacy path persisted only the parsed objective
-        // and the live events lacked the input -- the first live list was empty and cold restore lost the
-        // /goal / /target / replace originals. The target keeps the canonical objective;
-        // the visible message separately keeps the protocol-level original display text.
+        // /goal 同时是控制命令和用户 query。旧路径只把解析后的 objective
+        // 落库，且 live 事件里没有这条输入；因此首轮实时列表为空，冷恢复后也丢失
+        // `/goal` / `/target` / `replace` 原文。target 继续存 canonical objective，
+        // 可见消息单独保留协议层传入的原始 display text。
         await deps.runtime.recordExternalUserPrompt(visibleGoalQuery ?? visibleObjective, {
           goalSummaryTargetID: target.targetID,
           intent: input.intent,
@@ -284,62 +290,63 @@ export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacad
 
   return {
     close: async () => {
-      closePromise ??= (async () => {
-        // The close entrance first blocks new scheduling and cancels in-flight Memory Extractions, then awaits the cancel chains.
+      // close 的结果必须代表真实完成；调用方等待超时不能让生命周期永久误判 faulted。
+      // 先登记 Promise 再执行 shutdown 回调，保证同步重入也只关闭一次。
+      closePromise ??= Promise.resolve().then(async () => {
+        // 关闭入口先阻止新调度并取消在飞 Memory Extraction，再等待取消链路收口。
+        const errors: unknown[] = [];
         deps.runtime.beginShutdown();
-        await deps.runtime.drainMemoryExtractions(60_000);
-        // The engine belongs to this App, so close must stop it actively.
-        // The placement is pinned by two constraints: after beginShutdown, settlement-carried terminal notices are dropped
-        // (background-notifications.ts enqueues nothing while shuttingDown), so the closing session's model
-        // is not woken; before closeSessionResources, subagents still have execution / MCP / session store
-        // to abort cleanly, and the engine still has the journal to write its own stopped(interrupted).
-        if (deps.closeDynamicWorkflowRuns !== undefined) {
-          try {
-            await deps.closeDynamicWorkflowRuns();
-          } catch (error: unknown) {
-            // A hung or throwing dwf close must never eat the resource close (same argument as the parallel-close note below):
-            // log warn and continue; the worst case is one orphan row, converged on the next construction.
-            deps.logger.warn?.(
-              "Closing dynamic workflow runs failed; continuing to close resources",
-              {
-                errorMessage: error instanceof Error ? error.message : String(error),
-                event: "dynamic_workflow.service.close_failed",
-                module: "bootstrap.app",
-              },
-            );
-          }
-        }
+        const owners: Array<[string, (() => Promise<void>) | undefined]> = [
+          ["runtime_work", () => deps.runtime.closeOwnedWork()],
+          ["dynamic_workflow", deps.closeDynamicWorkflowRuns],
+          ["script_workflow", deps.closeScriptWorkflowRuns],
+        ];
+        // 所属工作实际收口后才释放依赖资源；进程退出预算由外层进程 owner 负责。
+        const closed = await closeNamedResources(owners, deps.logger);
+        for (const result of closed) if (result.status === "rejected") errors.push(result.reason);
         const closableSessionStore =
           deps.ownsSessionStore && isClosableSessionStore(deps.sessionStore)
             ? deps.sessionStore
             : undefined;
-        await closeSessionResources({
-          beginShutdown: () => deps.runtime.beginShutdown(),
-          closeBrowserSession: () => deps.runtime.closeBrowserSession(),
-          closeExecution:
-            deps.ownsExecutionPort && deps.executionPort.close
-              ? () => deps.executionPort.close?.()
+        try {
+          await closeSessionResources({
+            beginShutdown: () => deps.runtime.beginShutdown(),
+            closeBrowserSession: () => deps.runtime.closeBrowserSession(),
+            closeExecution:
+              deps.ownsExecutionPort && deps.executionPort.close
+                ? () => deps.executionPort.close?.()
+                : undefined,
+            closeMcp: deps.ownsMcpPort && deps.mcpPort ? () => deps.mcpPort?.close() : undefined,
+            closeNodeReplBrowserBroker: deps.closeNodeReplBrowserBroker,
+            closeSkillCatalog: deps.closeSkillCatalog,
+            closeSessionStore: closableSessionStore
+              ? () => closableSessionStore.close()
               : undefined,
-          closeMcp: deps.ownsMcpPort && deps.mcpPort ? () => deps.mcpPort?.close() : undefined,
-          closeNodeReplBrowserBroker: deps.closeNodeReplBrowserBroker,
-          closeSessionStore: closableSessionStore ? () => closableSessionStore.close() : undefined,
-          logger: deps.logger,
-        });
-      })();
+            logger: deps.logger,
+          });
+        } catch (error) {
+          errors.push(error);
+        }
+        if (errors.length)
+          throw new AggregateError(
+            errors,
+            `Session shutdown failed: ${errors.map((error) => (error instanceof Error ? error.message : String(error))).join("; ")}`,
+          );
+      });
       return await closePromise;
     },
     getMode: () => deps.runtime.getMode(),
-    getModel: () => formatLegacyRuntimeModelValue(deps.runtime.getSessionModelSelection()),
+    getModel: () => formatLegacyRuntimeModelValue(readUserModelSelection(deps)),
     getLocale: () => currentLocale,
     getTheme: () => deps.configResult.config.ui.theme as UiThemePreference,
     getDefaultThoughtLevel: () => {
       const registryState = currentRegistrySelection();
       return registryState.owned
         ? resolveRegistryThoughtLevel(registryState.selection)
-        : deps.runtime.getSessionModelSelection()?.options?.reasoningLevel;
+        : readUserModelSelection(deps)?.options?.reasoningLevel;
     },
-    // The current tier reads session facts only; never disguise a default tier as a completed selection when missing.
-    getThoughtLevel: () => deps.runtime.getSessionModelSelection()?.options?.reasoningLevel,
+    // 当前档位只读会话事实；缺失时不能借默认档位伪装成已完成选择。
+    getThoughtLevel: () => readUserModelSelection(deps)?.options?.reasoningLevel,
     loadSessionTranscript: async () =>
       await loadSessionTranscriptFromStore({
         sessionId: deps.sessionId,
@@ -364,7 +371,7 @@ export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacad
       return listRegistryBackedModels(deps.providerRegistry);
     },
     getCurrentModelOption: () => {
-      const selection = deps.runtime.getSessionModelSelection();
+      const selection = readUserModelSelection(deps);
       return selection && getRegistryBackedModel(deps.providerRegistry, selection);
     },
     getModelOption: (selection) => getRegistryBackedModel(deps.providerRegistry, selection),
@@ -377,18 +384,20 @@ export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacad
     listMcpServers: async () =>
       listMcpServerStatuses(
         deps.mcpPort,
-        deps.configuredMcpServers,
+        deps.getConfiguredMcpServers(),
         deps.untrustedProjectMcpServers,
       ),
     connectMcpServer: async (name) => {
-      const config = deps.configuredMcpServers[name];
+      const config = deps.getConfiguredMcpServers()[name];
       if (!config) {
         throw new Error(`MCP server is not configured: ${name}`);
       }
       if (!deps.mcpPort) {
         throw new Error("MCP is disabled");
       }
+      // 设置页的"连接"是显式操作：同配置也要重新校验，失败的连接据此重连。
       return deps.mcpPort.connectServer(name, config, {
+        revalidate: true,
         trace: deps.traceContext,
         workingDirectory: deps.workingDirectory,
       });
@@ -461,6 +470,16 @@ export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacad
     onMcpAppConnectionInvalidated: (name, listener) =>
       deps.mcpPort?.onAppConnectionInvalidated?.(name, listener) ?? (() => {}),
     getMcpAppConnectionSnapshot: (name) => deps.mcpPort?.appConnectionSnapshot?.(name) ?? null,
+    waitForMcpAppConnection: async (name) =>
+      deps.mcpPort?.waitForAppConnection
+        ? deps.mcpPort.waitForAppConnection(name)
+        : (deps.mcpPort?.appConnectionSnapshot?.(name) ?? null),
+    reconnectMcpAppConnection: async (name) => {
+      await deps.mcpPort?.waitForServer?.(name, {
+        reconnect: true,
+        timeoutMs: MCP_APP_OPEN_RECONNECT_BUDGET_MS,
+      });
+    },
     callMcpToolForUi: async (serverName, toolName, args, options) => {
       if (!deps.mcpPort) {
         throw new Error("MCP is disabled");
@@ -491,7 +510,7 @@ export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacad
         entry,
         { signal: options?.signal, traceContext: deps.traceContext },
       );
-      // The connection may be swapped during approval: an approval belongs to the original connection; re-validate before executing.
+      // 审批期间连接可能被替换：批准只属于原连接，执行前必须再次验证。
       options?.signal?.throwIfAborted();
       const current = deps.mcpPort.appConnectionSnapshot?.(serverName);
       if (
@@ -516,7 +535,7 @@ export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacad
       for (const name of appProvidedToolNames) registry.unregister(name);
       const registered: string[] = [];
       for (const definition of definitions) {
-        // Never override built-in / MCP tools: `app__` should not collide; on collision the existing tool wins.
+        // 不覆盖内置 / MCP 工具：`app__` 前缀本不该冲突，冲突时以既有工具为准。
         if (registry.has(definition.modelName) || registered.includes(definition.modelName))
           continue;
         registry.register(createMcpAppProvidedToolEntry(definition, execute), {
@@ -525,13 +544,13 @@ export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacad
         registered.push(definition.modelName);
       }
       appProvidedToolNames = registered;
-      // Visible from the same turn's next model request: this only makes getTools rebuild its cache; unchanged sets send unchanged content.
+      // 同回合下一次模型请求即可见：只是让 getTools 重建缓存；工具集合没变时发给模型的内容也不变。
       deps.runtime.invalidateToolCache();
       return registered;
     },
     getMcpToolVisibility: async (serverName, toolName) => {
       if (!deps.mcpPort) return null;
-      // The truth is the adapter-normalized descriptor (the same tools/list); no second copy is stored.
+      // 真相是 adapter 归一化过的 descriptor（同一份 tools/list），不另存副本。
       const descriptor = (await deps.mcpPort.listTools()).find(
         (tool) => tool.serverName === serverName && tool.toolName === toolName,
       );
@@ -565,7 +584,7 @@ export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacad
         traceContext: options.traceContext ?? deps.traceContext,
       }),
     generateWorkspaceText: async (input, options) => {
-      // The auxiliary-text entrance normalizes model identity only; the concrete minimum tier is decided explicitly at Core's auxiliary call sites.
+      // 辅助文本入口只规范化模型身份；具体的最低档位由 Core 的辅助请求调用点显式决定。
       const selection =
         normalizeModelSelection(deps.providerRegistry.getView(), input.selection) ??
         input.selection;
@@ -578,7 +597,7 @@ export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacad
       );
     },
     testModelConnectivity: async (input, options) => {
-      // The connectivity-test Model must bind the minimum tier too, or the strict Factory fails on the missing tier first.
+      // 连接测试用的 Model 也要先绑定最低档位，否则严格 Factory 会先因缺档位失败。
       const selection = completeAuxiliaryRegistryModelSelection(
         deps.providerRegistry,
         input.selection,
@@ -594,7 +613,7 @@ export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacad
     setMode: async (mode: CollaborationMode) => {
       const previousMode = deps.runtime.getMode();
       const session = await deps.sessionStore.getSession(deps.sessionId);
-      // Group mode is task-scoped authorization; never write it into the workspace default or other groups/DMs would inherit it.
+      // 群模式属于任务授权；不能写入工作区默认模式，让其他群或私聊继承。
       if (session?.permission?.scope === "session") {
         await deps.sessionStore.updateSession({
           id: deps.sessionId,
@@ -635,8 +654,8 @@ export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacad
       };
     },
     setModel: async (modelId, options) => {
-      // Config commands already submitted a full Selection; stringifying drops tiers. Validate the whole, then
-      // update/save once -- an invalid tier must not leave a half-done model switch. The legacy string entrance keeps identity-only semantics.
+      // 配置命令已提交完整 Selection；转成字符串会丢档位。先整体校验再一次
+      // 更新/保存，非法档位不能留下已换模型的半次修改。旧字符串入口保留只改身份语义。
       const registrySelection =
         typeof modelId === "string"
           ? resolveRegistryOwnedSelection(
@@ -647,9 +666,9 @@ export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacad
             )
           : resolveRegistryOwnedModelSelection(deps.providerRegistry, modelId);
       if (!registrySelection) {
-        throw new Error(`Model missing from the Provider Registry: ${modelId}`);
+        throw new Error(`Provider Registry 中不存在 Model: ${modelId}`);
       }
-      const previousSelection = deps.runtime.getSessionModelSelection();
+      const previousSelection = readUserModelSelection(deps);
       const previousModel = formatLegacyRuntimeModelValue(previousSelection);
       const model = formatLegacyRuntimeModelValue(registrySelection.selection);
       const sessionSelection: ModelSelection = {
@@ -659,8 +678,14 @@ export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacad
           ? { options: { ...registrySelection.selection.options } }
           : {}),
       };
-      deps.runtime.setSessionModelSelection(sessionSelection);
-      // Transient switches emit no modelChange chat notice: paired apply/restore would flush two meaningless notices.
+      if (deps.cliDefaultSelection && !options?.transient) {
+        deps.cliDefaultSelection.set(sessionSelection);
+      } else {
+        deps.runtime.setSessionModelSelection(sessionSelection);
+      }
+      // 换模型后下一个请求的 context 组成随之变化（context-composition.md §3.4）。
+      deps.runtime.markContextCompositionChanged();
+      // transient 切换不产出 modelChange 聊天通知：应用/还原成对出现会刷出两条无意义通知。
       if (!options?.transient) {
         deps.runtime.recordPendingModelChange({
           fromModel: previousSelection,
@@ -687,7 +712,7 @@ export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacad
     setThoughtLevel: async (level) => {
       const registryState = currentRegistrySelection();
       if (registryState.owned) {
-        const currentSelection = deps.runtime.getSessionModelSelection();
+        const currentSelection = readUserModelSelection(deps);
         if (!currentSelection) throw new Error("Select a model before choosing reasoning effort");
         const registrySelection =
           registryState.selection ??
@@ -700,13 +725,15 @@ export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacad
           currentSelection.options?.reasoningLevel,
         );
         const thoughtLevel = requireRegistryThoughtLevel(registrySelection, level);
-        deps.runtime.setSessionModelSelection({
+        const nextSelection = {
           ...currentSelection,
           options: {
             ...currentSelection.options,
             reasoningLevel: thoughtLevel,
           },
-        });
+        };
+        if (deps.cliDefaultSelection) deps.cliDefaultSelection.set(nextSelection);
+        else deps.runtime.setSessionModelSelection(nextSelection);
         await persistSessionModelSelection(deps);
         deps.logger.info("Session reasoning effort updated", {
           ...traceContextToLogContext(deps.traceContext),
@@ -722,7 +749,7 @@ export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacad
           traceId: deps.traceContext.traceId,
         };
       }
-      throw new Error("The current Session Model is not in the Provider Registry");
+      throw new Error("当前 Session Model 不属于 Provider Registry");
     },
     setLocale: async (locale) => {
       const previousLocale = currentLocale;
@@ -750,85 +777,91 @@ export function createSessionFacade(deps: CreateSessionFacadeDeps): SessionFacad
   };
 }
 
-export async function closeSessionResources(input: SessionResourceCloseInput): Promise<void> {
+/** 慢关闭只提供诊断；不能用超时结果替代资源的真实完成。 */
+async function closeNamedResources(
+  resources: Array<[string, (() => Promise<void> | void) | undefined]>,
+  logger: Logger,
+): Promise<PromiseSettledResult<void>[]> {
+  const pending = new Set(resources.filter(([, close]) => close).map(([name]) => name));
+  const slow = setTimeout(() => {
+    if (pending.size)
+      logger.warn("Session resources are still closing", {
+        event: "session.resource_close.slow",
+        pendingResources: [...pending],
+        elapsedMs: 30_000,
+      });
+  }, 30_000);
+  slow.unref();
   try {
-    // Close runtime admission first; later execution cancels can only close state, never wake the model again.
+    return await Promise.allSettled(
+      resources.flatMap(([name, close]) =>
+        close
+          ? [
+              Promise.resolve()
+                .then(close)
+                .catch((cause: unknown) => {
+                  logger.warn("Session resource close failed", {
+                    event: "session.resource_close.failed",
+                    resource: name,
+                    error: cause instanceof Error ? cause.message : String(cause),
+                  });
+                  throw new Error(
+                    `${name}: ${cause instanceof Error ? cause.message : String(cause)}`,
+                    { cause },
+                  );
+                })
+                .finally(() => pending.delete(name)),
+            ]
+          : [],
+      ),
+    );
+  } finally {
+    clearTimeout(slow);
+  }
+}
+
+export async function closeSessionResources(input: SessionResourceCloseInput): Promise<void> {
+  const errors: unknown[] = [];
+  try {
+    // 第一拍先关闭 runtime admission；后续 execution cancel 只能收口状态，不能再唤醒模型。
     input.beginShutdown();
   } catch (error) {
+    errors.push(error);
     input.logger.warn("Failed to begin runtime shutdown", {
       error: error instanceof Error ? error.message : String(error),
       event: "session.shutdown_admission.failed",
     });
   }
 
-  const timeoutMs = Math.max(
-    1,
-    Math.trunc(input.timeoutMs ?? DEFAULT_SESSION_RESOURCE_CLOSE_TIMEOUT_MS),
-  );
   const resources: Array<[name: string, close: (() => Promise<void> | void) | undefined]> = [
     ["browser_session", input.closeBrowserSession],
     ["execution", input.closeExecution],
     ["mcp", input.closeMcp],
     ["node_repl_browser_broker", input.closeNodeReplBrowserBroker],
+    ["skill_catalog", input.closeSkillCatalog],
   ];
 
-  // The legacy close chain awaited serially; a never-settling Browser close starved Execution/MCP forever.
-  // Each owner runs in parallel with its own deadline; one failure must not skip the rest.
-  await Promise.all(
-    resources.flatMap(([name, close]) =>
-      close ? [closeSessionResourceWithinDeadline(name, close, timeoutMs, input.logger)] : [],
-    ),
-  );
-
-  try {
-    input.closeSessionStore?.();
-  } catch (error) {
-    input.logger.warn("Failed to close session store", {
-      error: error instanceof Error ? error.message : String(error),
-      event: "session.resource_close.failed",
-      resource: "session_store",
-    });
-  }
-}
-
-async function closeSessionResourceWithinDeadline(
-  name: string,
-  close: () => Promise<void> | void,
-  timeoutMs: number,
-  logger: Logger,
-): Promise<void> {
-  let timer: NodeJS.Timeout | undefined;
-  const closePromise = Promise.resolve().then(close);
-  const outcome = await Promise.race([
-    closePromise.then(
-      () => ({ type: "completed" as const }),
-      (error: unknown) => ({ type: "failed" as const, error }),
-    ),
-    new Promise<{ type: "timed_out" }>((resolve) => {
-      timer = setTimeout(() => resolve({ type: "timed_out" }), timeoutMs);
-    }),
-  ]);
-  if (timer) clearTimeout(timer);
-
-  if (outcome.type === "completed") return;
-  if (outcome.type === "timed_out") {
-    logger.warn("Session resource close timed out", {
-      event: "session.resource_close.timed_out",
-      resource: name,
-      timeoutMs,
-    });
-    return;
-  }
-  logger.warn("Session resource close failed", {
-    error: outcome.error instanceof Error ? outcome.error.message : String(outcome.error),
-    event: "session.resource_close.failed",
-    resource: name,
-  });
+  // 独立资源并行释放；外部超时不能让仍在收尾的借用者碰到已关闭的 store。
+  const completion = (async () => {
+    const results = await closeNamedResources(resources, input.logger);
+    for (const result of results) if (result.status === "rejected") errors.push(result.reason);
+    try {
+      input.closeSessionStore?.();
+    } catch (error) {
+      errors.push(error);
+    }
+    if (errors.length)
+      throw new AggregateError(
+        errors,
+        `Session resources could not be safely released: ${errors.map((error) => (error instanceof Error ? error.message : String(error))).join("; ")}`,
+      );
+  })();
+  return completion;
 }
 
 async function persistSessionModelSelection(deps: CreateSessionFacadeDeps): Promise<void> {
   if (!deps.sessionStore.saveSessionEntry) return;
-  const selection = deps.runtime.getSessionModelSelection();
+  const selection = readUserModelSelection(deps);
   if (!selection) return;
   const timestamp = Date.now();
   try {
@@ -838,9 +871,9 @@ async function persistSessionModelSelection(deps: CreateSessionFacadeDeps): Prom
       type: SESSION_ENTRY_MODEL_SELECTION,
       touchSession: false,
       time: { created: timestamp, updated: timestamp },
-      // Model and thinking tier are one session-local atomic choice; persist the same stable entry immediately,
-      // no waiting for the next message, and cold restore never reads the workspace/draft global latest.
-      // A config backfill is not user activity: it must not bump session.time_updated to "just now".
+      // 模型与思考档位是 session-local 原子选型；切换后立即落同一稳定 entry，
+      // 不必等下一条消息，也不会在冷恢复时读取 workspace/draft 的全局最新选择。
+      // 同时配置补写不代表用户新活动，不能触发 session.time_updated 变成“刚刚”。
       data: {
         modelId: selection.modelId,
         providerId: selection.providerId,
@@ -848,21 +881,37 @@ async function persistSessionModelSelection(deps: CreateSessionFacadeDeps): Prom
       },
     });
   } catch (error) {
-    // The selection is live in the current runtime; a persistence failure must not masquerade as a failed switch, but must leave a production log.
-    deps.logger.warn("Session model selection persistence failed", {
+    const logContext = {
       ...traceContextToLogContext(deps.traceContext),
       error: error instanceof Error ? error.message : String(error),
-      event: "session.model_selection.persist_failed",
       modelId: selection.modelId,
       module: "bootstrap",
       providerId: selection.providerId,
-      status: "failed",
       thoughtLevel: selection.options?.reasoningLevel,
+    };
+    // Bug 原因（ZCT-2109847556412547072）：App 在 deferred 会话首条消息前设置选型/档位时，
+    // session 行尚未创建，entry 写入必然报 FOREIGN KEY，却以 warn 进入生产日志，误导排查。
+    // 首次持久化（ensureSessionPersisted）会以当时的 Session Selection 补写同一 entry，
+    // 所以仅在会话仍未持久化时降为 debug。仍先尝试写入而不是预先跳过：若首次持久化正在进行，
+    // 预判跳过会漏写比其读取更晚的选择。
+    if (!deps.runtime.isSessionPersisted()) {
+      deps.logger.debug("Session model selection persistence deferred until session is persisted", {
+        ...logContext,
+        event: "session.model_selection.persist_deferred",
+        status: "waiting",
+      });
+      return;
+    }
+    // 选型已经在当前 runtime 生效；持久化失败不能反向伪装成切换失败，但必须留生产日志。
+    deps.logger.warn("Session model selection persistence failed", {
+      ...logContext,
+      event: "session.model_selection.persist_failed",
+      status: "failed",
     });
   }
 }
 
-/** For internal App facades still working in provider/model strings; not a ModelSelection serialization. */
+/** 仅供仍以 provider/model 字符串工作的内部 App facade；不是 ModelSelection 序列化。 */
 function formatLegacyRuntimeModelValue(selection: ModelSelection | undefined): string {
   return selection ? `${selection.providerId}/${selection.modelId}` : "";
 }
@@ -887,4 +936,10 @@ function goalStateChangeReminderText(
     default:
       return undefined;
   }
+}
+
+function readUserModelSelection(deps: CreateSessionFacadeDeps): ModelSelection | undefined {
+  return deps.cliDefaultSelection
+    ? deps.cliDefaultSelection.get()
+    : deps.runtime.getSessionModelSelection();
 }

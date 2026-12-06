@@ -3,6 +3,7 @@ import type { CustomPublishOptions, PackageFileInfo } from "builder-util-runtime
 import {
   DEFAULT_ZCODE_ENDPOINT_ORIGIN,
   normalizeZCodeEndpointOrigin,
+  toBearerAuthorization,
   type ElectronReleaseChannel,
 } from "@zcode/shared";
 import {
@@ -31,6 +32,7 @@ export interface ManifestUpdateProviderOptions extends CustomPublishOptions {
   releaseChannel?: ElectronReleaseChannel;
   resolveEndpointOrigin?: () => string | Promise<string>;
   resolveReleaseChannel?: () => ElectronReleaseChannel | Promise<ElectronReleaseChannel>;
+  resolveZcodeJwtToken?: () => Promise<string | null | undefined>;
 }
 
 function normalizeReleaseChannel(channel: string | null | undefined): ElectronReleaseChannel {
@@ -124,8 +126,8 @@ function resolveManifestUrl(pathname: string, baseUrl: URL): URL {
 }
 
 function getLinuxUpdateExtensions(updater: AppUpdater): readonly string[] | null {
-  // The Linux updater depends on the package type; never treat deb/rpm/pacman as one
-  // no-update artifact and delete it; reuse the existing updater so install-type reads cannot diverge.
+  // Linux 的实际更新器由安装包类型决定，不能把 deb/rpm/pacman 统一当作
+  // 不支持更新的产物删除；复用已有 updater 实例，避免再次读取安装类型产生分歧。
   if (updater instanceof AppImageUpdater) return [".appimage"];
   if (updater instanceof DebUpdater) return [".deb"];
   if (updater instanceof RpmUpdater) return [".rpm"];
@@ -142,8 +144,8 @@ function resolveManifestFiles(
     const pathname = resolveManifestUrl(file.url, baseUrl).pathname.toLowerCase();
     return !linuxExtensions || linuxExtensions.some((extension) => pathname.endsWith(extension));
   });
-  // Without the current format, upstream findFile falls back to other artifacts or undefined,
-  // then fails on cache paths/TypeError. Fail at the resolution boundary; never update across formats.
+  // 缺少当前格式时，上游 findFile 会回退其他包或返回 undefined，
+  // 随后报非法缓存路径/TypeError；在解析边界失败，禁止跨安装格式更新。
   if (updateFiles.length === 0) {
     throw new Error(`Manifest contains no update file for ${linuxExtensions?.join(" / ")}`);
   }
@@ -153,8 +155,8 @@ function resolveManifestFiles(
     }
 
     const url = resolveManifestUrl(fileInfo.url, baseUrl);
-    // PacmanUpdater matches cache names by .pacman; .pkg.tar.zst falls back to info.url,
-    // so hand the cache a bare filename, never a full URL baked into pending/temp-https:/....
+    // PacmanUpdater 仍用 .pacman 后缀识别缓存名，.pkg.tar.zst 会退回
+    // info.url；只给缓存提供文件名，避免完整 URL 被拼进 pending/temp-https:/...。
     const info = linuxExtensions?.includes(".pkg.tar.zst")
       ? { ...fileInfo, url: posix.basename(decodeURIComponent(url.pathname)) }
       : fileInfo;
@@ -182,6 +184,7 @@ export class ManifestUpdateProvider extends Provider<UpdateInfo> {
   private readonly options: ManifestUpdateProviderOptions;
   private readonly releasePlatform: string;
   private readonly linuxExtensions: readonly string[] | null;
+  private readonly logger: AppUpdater["logger"];
   private resolveBaseUrl = new URL(DEFAULT_ZCODE_ENDPOINT_ORIGIN);
 
   constructor(
@@ -191,6 +194,7 @@ export class ManifestUpdateProvider extends Provider<UpdateInfo> {
   ) {
     super(runtimeOptions);
     this.options = options;
+    this.logger = updater.logger;
     this.linuxExtensions = getLinuxUpdateExtensions(updater);
     this.releasePlatform = options.releasePlatform?.trim() || getElectronReleasePlatform();
     this.resolveBaseUrl = new URL(
@@ -214,11 +218,23 @@ export class ManifestUpdateProvider extends Provider<UpdateInfo> {
     });
     this.resolveBaseUrl = new URL("/", manifestUrl);
     const releaseChannelApiValue = mapReleaseChannelToApiValue(releaseChannel);
+    // 更新器独立于业务 API 客户端，原先漏传登录凭据；每次读取当前 Token，避免换号或退出后复用旧值。
+    // 只加到本次 manifest 请求，不设 updater 全局请求头，以免把登录凭据带到 CDN 下载。
+    let authorization: string | null = null;
+    try {
+      authorization = toBearerAuthorization(await this.options.resolveZcodeJwtToken?.());
+    } catch {
+      // 登录凭据是可选信息；读取失败不能阻断更新恢复通道，也不能把异常中的凭据写入日志。
+      this.logger?.warn(
+        "[auto-update] credential read failed; checking manifest without authorization",
+      );
+    }
 
     const raw = await this.httpRequest(manifestUrl, {
       accept: MANIFEST_ACCEPT_HEADER,
       "X-Platform": this.releasePlatform,
       "X-Release-Channel": releaseChannelApiValue,
+      ...(authorization ? { Authorization: authorization } : {}),
       ...(this.options.deviceMid?.trim() ? { "X-Device-Mid": this.options.deviceMid.trim() } : {}),
     });
     if (!raw) {
@@ -231,10 +247,10 @@ export class ManifestUpdateProvider extends Provider<UpdateInfo> {
     }
 
     return {
-      ...(parsed as UpdateInfo),
-      // After a preview/stable flip the old manifest response can land after the new one.
-      // update-available carries no channel, so main cannot tell stale results;
-      // attach the request channel to UpdateInfo so old channels never overwrite the dialog.
+      ...(parsed as unknown as UpdateInfo),
+      // Bugfix: preview/stable 切换时旧 manifest 请求可能晚于新请求返回。
+      // electron-updater 的 update-available 事件默认不带请求通道，main 进程无法识别过期结果；
+      // 这里把本次请求通道随 UpdateInfo 带回去，避免旧通道覆盖更新弹窗内容。
       zcodeReleaseChannel: releaseChannel,
     } as UpdateInfo;
   }

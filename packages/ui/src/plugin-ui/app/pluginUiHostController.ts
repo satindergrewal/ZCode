@@ -1,6 +1,10 @@
 import { createPluginUiSampling } from "./pluginUiSampling.js";
 import type { CallToolResult, Transport } from "@modelcontextprotocol/client";
-import type { McpUiHostContext } from "@modelcontextprotocol/ext-apps/app-bridge";
+import type {
+  McpUiAppCapabilities,
+  McpUiHostContext,
+} from "@modelcontextprotocol/ext-apps/app-bridge";
+import { constrainPluginUiDisplayModes } from "@/plugin-ui/domain/buildPluginUiHostContext.js";
 import { AppBridge } from "@modelcontextprotocol/ext-apps/app-bridge";
 import type { PluginSandboxHandle, PluginSandboxTransportPort } from "@zcode/shared/mcp-apps";
 import {
@@ -43,15 +47,16 @@ export function createPluginUiHostController(
   let transport: Transport | null = null;
   let unsubscribePorts: (() => void) | null = null;
   let hostContext: McpUiHostContext = deps.initialHostContext;
+  let appCapabilities: McpUiAppCapabilities | undefined;
   let disposed = false;
   let disposal: Promise<void> | null = null;
   let preparation: Promise<void> | null = null;
   let recycling = false;
   let closedDuringRecycle = false;
-  // initialized seen: send* direct; earlier notify* do not queue -- initialized reads the latest via getToolFeed.
+  // initialized 已到：可以直接 send*；之前的 notify* 不排队——initialized 时按 getToolFeed 读最新值。
   let attached = false;
   let cancelHandshakeTimer: (() => void) | null = null;
-  // In-flight page tool-call ids; dispose cancels each toward the agent.
+  // 进行中的页面工具调用 id，dispose 时逐个取消到 agent。
   const activeCalls = new Set<string>();
   let unregisterNotifications: (() => void) | null = null;
   const createCallId = deps.createCallId ?? (() => crypto.randomUUID());
@@ -82,7 +87,7 @@ export function createPluginUiHostController(
     setPhase("error", { error: message });
   };
 
-  // Ownership scope shared by all bridged requests: workspace + session + this plugin server.
+  /** 经桥的请求共用的归属范围：workspace + session + 本插件 server。 */
   const baseScope = () => ({
     workspacePath: deps.scope.workspacePath,
     ...(deps.scope.workspaceIdentity ? { workspaceIdentity: deps.scope.workspaceIdentity } : {}),
@@ -103,7 +108,10 @@ export function createPluginUiHostController(
         canSample: () => Boolean(deps.getHostCapabilities().sampling),
         createCallId,
         activeCalls,
-        onBusyChange: deps.onBusyChange,
+        onBusyChange: () => {
+          deps.onActivity?.();
+          deps.onBusyChange?.();
+        },
       })
     : undefined;
 
@@ -115,14 +123,17 @@ export function createPluginUiHostController(
     isDisposed: () => disposed,
   });
 
-  // App-Provided Tools: discover/register page tools post-handshake; mailbox deliveries claim and run on the page. Skipped entirely without the channel.
+  // App-Provided Tools：握手后发现页面工具并登记；信箱投递到达时认领并让页面执行。没有通道时整段跳过。
   const appTools = deps.appTools
     ? createPluginUiAppTools({
         bridge: deps.appTools,
         pluginScope,
         scopeId: buildPluginSandboxScopeId(deps.scope.scope),
         currentGeneration: () => handle?.instance.generation,
-        onBusyChange: deps.onBusyChange,
+        onBusyChange: () => {
+          deps.onActivity?.();
+          deps.onBusyChange?.();
+        },
         setTimer,
         log: deps.log,
       })
@@ -141,12 +152,14 @@ export function createPluginUiHostController(
     sampling?.reset();
     void transport?.close().catch(() => undefined);
     attached = false;
+    appCapabilities = undefined;
+    deps.onAppCapabilities?.(undefined);
     cancelHandshakeTimer?.();
-    // New port = reload/remount: drop old-generation subscriptions, unregister old tool claims; re-register notices per new generation.
+    // 新端口 = 页面重载或重挂载：旧代际的订阅退掉、旧实例的工具登记注销；通知入口按新代际重新登记。
     resources.unsubscribeAll();
     appTools?.resetForAttach();
     const widgetState = deps.getWidgetState();
-    // Initial widgetState rides hostContext extension keys at handshake (extra keys allowed); never pushed from the host again.
+    // widgetState 初值随握手经 hostContext 的扩展键下发（hostContext 允许附加键）；之后不再从宿主推送。
     const contextAtCreate: McpUiHostContext =
       widgetState === undefined
         ? hostContext
@@ -156,9 +169,8 @@ export function createPluginUiHostController(
       deps.getHostCapabilities(),
       contextAtCreate,
     );
-    const baseContext = hostContext;
     bridge = active;
-    // Two Apps in one page (own + alias) each send initialize/initialized: enter running on the first and feed only then.
+    // 同一页面里两个 App（页面自建 + 别名）会各发一次 initialize / initialized：只按第一次进入 running 并投喂。
     let initializedOnce = false;
     active.oninitialized = () => {
       if (disposed || bridge !== active || initializedOnce) return;
@@ -166,15 +178,22 @@ export function createPluginUiHostController(
       cancelHandshakeTimer?.();
       cancelHandshakeTimer = null;
       attached = true;
+      appCapabilities = active.getAppCapabilities() ?? {};
+      hostContext = constrainPluginUiDisplayModes(
+        hostContext,
+        appCapabilities,
+        deps.getPreferredDisplayMode
+          ? deps.getPreferredDisplayMode()
+          : deps.presentation.preferredDisplayMode,
+      );
+      active.setHostContext(hostContext);
+      deps.onAppCapabilities?.(appCapabilities);
       setPhase("running", { handle: handle ?? undefined });
-      deps.onAppCapabilities?.(active.getAppCapabilities());
       appTools?.onInitialized(
         active,
         active.getAppCapabilities(),
         () => !disposed && bridge === active,
       );
-      // Updates inside the handshake window cannot be dropped: refresh this instance's latest only, no second state owner.
-      if (hostContext !== baseContext) active.setHostContext(hostContext);
       sendFeed(active, deps.getToolFeed());
     };
     installPluginUiHostAppHandlers(active, {
@@ -192,6 +211,7 @@ export function createPluginUiHostController(
       createCallId,
       activeCalls,
       onBusyChange: deps.onBusyChange,
+      onActivity: deps.onActivity,
       onOpenExternal: deps.onOpenExternal,
     });
     sampling?.install(active, () => !disposed && bridge === active);
@@ -227,7 +247,7 @@ export function createPluginUiHostController(
         return closed;
       } finally {
         recycling = false;
-        // A failed reclaim must not swallow source-revoke notices that arrived while waiting.
+        // 回收 RPC 失败也不能吞掉等待期间已经收到的来源撤销通知。
         if (!closed && closedDuringRecycle && !disposed) deps.onInstanceClosed?.();
         closedDuringRecycle = false;
       }
@@ -249,7 +269,7 @@ export function createPluginUiHostController(
               ? { prefersBorder: deps.presentation.prefersBorder }
               : {}),
           });
-          // When Host/Main already registered the prepare, teardown cannot just ignore the reply: the sandbox would leak.
+          // prepare 已在 Host/Main 完成登记时，卸载不能只忽略回包，否则沙箱无人释放。
           if (disposed) {
             await deps.bridge.closeInstance({ ...baseScope(), instance: prepared.instance });
             await deps.platform.disposeSandbox(prepared.sandboxId, prepared.initId);
@@ -273,11 +293,11 @@ export function createPluginUiHostController(
           }
           handle = prepared;
           boundScope = { ...baseScope(), instance: prepared.instance };
-          // Subscribe to the port before mounting the webview: main delivers after guest dom-ready; late subscription misses it.
+          // 先订阅端口再挂 webview：main 在 guest dom-ready 后投递端口，挂载后订阅可能错过。
           unsubscribePorts?.();
           unsubscribePorts = deps.platform.onPorts((event) => {
             if (disposed || !handle || event.sandboxId !== handle.sandboxId) return;
-            // Ports of older initIds are always dropped (guest reload / remount anti-crosstalk).
+            // 旧 initId 的端口一律丢弃（guest reload / 重复挂载防串线）。
             if (event.initId < handle.initId) return;
             handle = { ...handle, initId: event.initId };
             attachPort(event.port);
@@ -317,7 +337,13 @@ export function createPluginUiHostController(
       })();
     },
     updateHostContext(patch) {
-      hostContext = { ...hostContext, ...patch };
+      hostContext = constrainPluginUiDisplayModes(
+        { ...hostContext, ...patch },
+        appCapabilities,
+        deps.getPreferredDisplayMode
+          ? deps.getPreferredDisplayMode()
+          : deps.presentation.preferredDisplayMode,
+      );
       if (bridge && attached) bridge.setHostContext(hostContext);
     },
     notifyToolInput(input) {
@@ -331,6 +357,25 @@ export function createPluginUiHostController(
     notifyToolCancelled() {
       if (disposed || !bridge || !attached) return;
       void bridge.sendToolCancelled({}).catch(() => undefined);
+    },
+    async callPanelTool(toolName: string, args?: Record<string, unknown>) {
+      if (disposed) throw new Error("MCP App instance was closed");
+      // pluginScope 未 prepared 时抛错，与页面 AppBridge 的调用同一语义。
+      const scope = pluginScope();
+      const callId = createCallId();
+      activeCalls.add(callId);
+      deps.onBusyChange?.();
+      try {
+        return await deps.bridge.callTool({
+          ...scope,
+          toolName,
+          ...(args ? { arguments: args } : {}),
+          callId,
+        });
+      } finally {
+        activeCalls.delete(callId);
+        deps.onBusyChange?.();
+      }
     },
     dispose() {
       if (disposal) return disposal;
@@ -346,7 +391,7 @@ export function createPluginUiHostController(
       const active = bridge,
         activeTransport = transport,
         wasAttached = attached;
-      // Unregister requests capture the original credential; never read the generation from a new handle after await.
+      // 注销请求捕获原凭证，不能在 await 后从新句柄读取代际。
       bridge = null;
       transport = null;
       attached = false;

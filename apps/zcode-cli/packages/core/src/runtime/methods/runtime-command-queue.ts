@@ -1,4 +1,11 @@
+import { createInputPreemptionAbortReason } from "@zcode/contracts";
+import {
+  backgroundBatchTelemetryAttributes,
+  telemetryInputOrigin,
+  TELEMETRY_INPUT_ORIGIN_ATTRIBUTE,
+} from "./input-intent-persistence.js";
 import { traceContextToLogContext } from "../deps.js";
+import { refreshOffPeakWork } from "../off-peak/runtime.js";
 import type { RuntimeCommand, TaskNotificationRuntimeCommand } from "../command-queue.js";
 import { uuidv7 } from "@zcode/shared";
 import type { AgentRuntimeInternal } from "../internal.js";
@@ -13,6 +20,7 @@ import { executeTargetContinuationCommand } from "./target.js";
 import { runActiveTargetContinuationLoop } from "./target-continuation-loop.js";
 import { runMissionContinuationLoop } from "./mission-continuation.js";
 import { isStaleBranchRuntimeCommand } from "./runtime-command-generation.js";
+import { noteWorkflowReminderCommandStarted } from "./dynamic-workflow-blocked-reminder.js";
 import type {
   AcquireForegroundPromotionLeaseResult,
   ActiveForegroundExecutionState,
@@ -22,6 +30,17 @@ import type {
 } from "../types.js";
 
 export function enqueueRuntimeCommand(this: AgentRuntimeInternal, command: RuntimeCommand): void {
+  const sourceTaskId =
+    command.mode === "task-notification"
+      ? command.taskId
+      : command.mode === "subagent-message"
+        ? command.agentId
+        : undefined;
+  // 任务卡取消封住该执行的迟到通知；聊天 Stop 不设置此标记，保持原有唤起行为。
+  if (sourceTaskId && this.runtimeTaskRegistry.get(sourceTaskId)?.offPeakCancelled) return;
+  const offPeakExecutionId =
+    sourceTaskId && this.runtimeTaskRegistry.get(sourceTaskId)?.offPeakExecutionId;
+  if (offPeakExecutionId) command = { ...command, offPeakExecutionId };
   this.runtimeCommandQueue.enqueue(command);
   if (command.mode === "task-notification") {
     this.logger?.info?.("Background task notification enqueued into runtime command queue", {
@@ -45,6 +64,7 @@ export async function drainRuntimeCommandQueue(this: AgentRuntimeInternal): Prom
     while ((commands = dequeueNextRunnableBatch.call(this)).length > 0) {
       const firstCommand = commands[0];
       if (!firstCommand) continue;
+      noteWorkflowReminderCommandStarted(this, firstCommand);
       if (firstCommand.mode === "task-notification") {
         const notificationCommands = commands.filter(
           (command): command is TaskNotificationRuntimeCommand =>
@@ -63,11 +83,16 @@ export async function drainRuntimeCommandQueue(this: AgentRuntimeInternal): Prom
     }
   } finally {
     this.runtimeCommandDrainActive = false;
+    refreshOffPeakWork(this);
   }
 
   if (this.runtimeCommandQueue.hasPending() && this.foregroundPromotionLease === undefined) {
     await this.drainRuntimeCommandQueue();
+    return;
   }
+  // 空闲沿：队列排空，且没有任何在跑 / 排着 / 预留的回合（持着晋升租约、或 prompt 已预留未入队时不算，
+  // 那一轮自己排空时会再走到这里）。「run 还欠着决定」的提醒钟从这里起算。
+  if (!hasActiveOrQueuedTurnWork.call(this)) this.workflowBlockedReminder?.sessionIdle();
 }
 
 function dequeueNextRunnableBatch(this: AgentRuntimeInternal): readonly RuntimeCommand[] {
@@ -161,10 +186,20 @@ async function runPostCommandActiveTargetLoop(
   // silently starved goal missions that were mid-run when a user prompt landed).
   // The loop is a safe no-op without an active target (first gate: candidate check).
   if (command.mode === "prompt") {
+    const originalTrace = command.options?.traceContext ?? command.traceContext;
+    const inputOrigin = telemetryInputOrigin(command.options?.intent, originalTrace.attributes);
     return await runActiveTargetContinuationLoop.call(this, {
       abortSignal,
       inputId: command.options?.inputId,
-      traceContext: command.options?.traceContext ?? command.traceContext,
+      traceContext: inputOrigin
+        ? {
+            ...originalTrace,
+            attributes: {
+              ...originalTrace.attributes,
+              [TELEMETRY_INPUT_ORIGIN_ATTRIBUTE]: inputOrigin,
+            },
+          }
+        : originalTrace,
       trigger: "user-prompt",
       verifyBeforeFirstContinue: true,
     });
@@ -281,6 +316,7 @@ async function runRuntimeCommand(
       });
       const messageId = await persistSubagentMessageCommand.call(this, command);
       await this.executeTurnCommand(command.text, undefined, {
+        offPeakExecutionId: command.offPeakExecutionId,
         abortSignal: foregroundExecution.controller.signal,
         inputSource: "subagent_message",
         inputVisibility: "model-only",
@@ -338,6 +374,13 @@ async function runTaskNotificationBatch(
   const firstCommand = eligibleCommands[0];
   if (!firstCommand) return;
 
+  // 合批轮和 goal 自动续跑属于同一因果链，不能在续跑时回退到首条通知的来源。
+  const batchTraceContext = {
+    ...firstCommand.traceContext,
+    attributes: backgroundBatchTelemetryAttributes(
+      eligibleCommands.map((command) => command.traceContext),
+    ),
+  };
   const foregroundExecution = beginForegroundExecution.call(this, firstCommand);
   const commandIds = eligibleCommands.map((command) => command.id);
   try {
@@ -355,13 +398,16 @@ async function runTaskNotificationBatch(
       module: "core.runtime",
     });
     await this.executeTurnCommand(persisted.text, undefined, {
+      offPeakExecutionId: firstCommand.offPeakExecutionId,
       // Wakes lack inputId; telemetry borrows the persisted msg_*, off the main-turn path.
       // Each batch: one UUID v7; persisted messages keep recordedInputMessageId.
       inputId: uuidv7(),
       abortSignal: foregroundExecution.controller.signal,
       // Batch display metadata keeps the representative; composition checks the whole batch, not the first Bash.
       backgroundSubagentResultConsumed: eligibleCommands.some(
-        (command) => command.originMeta?.backgroundSource === "subagent",
+        (command) =>
+          command.originMeta?.backgroundSource === "subagent" &&
+          command.originMeta.subagentStall === undefined,
       ),
       // Same rule, workflow flavor: run completion/question notices in-batch.
       workflowResultConsumed: eligibleCommands.some(
@@ -374,11 +420,11 @@ async function runTaskNotificationBatch(
       recordedInputMessageId: persisted.messageId,
       skipInputRecord: true,
       skipUserPromptSubmitHooks: true,
-      traceContext: firstCommand.traceContext,
+      traceContext: batchTraceContext,
     });
     await runPostCommandActiveTargetLoop.call(
       this,
-      firstCommand,
+      { ...firstCommand, traceContext: batchTraceContext },
       foregroundExecution.controller.signal,
     );
     await runMissionContinuationLoop.call(this, {
@@ -482,7 +528,15 @@ export function stopActiveForegroundExecution(
   // execution; a late post-timeout TurnComplete keeps the queue grant.
   active.preserveQueueAutoDrainOnCancel = options.preserveQueueAutoDrainOnCancel === true;
   active.suppressGoalPauseOnCancel = options.suppressGoalPauseOnCancel === true;
-  active.controller.abort(new Error(options.reason ?? "foreground execution stopped"));
+  const message = options.reason ?? "foreground execution stopped";
+  // The send-now stop reason carries a structured marker passed unchanged down
+  // turn -> executor -> Agent -> subagent runner; foreground subagents go background instead of
+  // being cancelled. Stop and other stops keep a plain reason.
+  active.controller.abort(
+    active.preserveQueueAutoDrainOnCancel
+      ? createInputPreemptionAbortReason(message)
+      : new Error(message),
+  );
   return {
     kind: "stopped",
     foregroundExecutionId: active.foregroundExecutionId,

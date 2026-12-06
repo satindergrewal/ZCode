@@ -1,49 +1,49 @@
-/* eslint-disable max-lines -- the mock gateway simulates availability, ticket, status, settle, and messages together; splitting would fork shared ticket state. */
-/* In-process off-peak mock gateway.
-   A local 127.0.0.1 HTTP server fully simulating quota snapshot/ticket/batch status/settle/messages,
-   so real clients and the idle-plan provider just point at this origin: production code paths
-   stay identical to integration runs; drop ZCODE_OFFPEAK_MOCK when done (tech-design 10, step 3).
+/* eslint-disable max-lines -- mock 网关集中模拟 availability、ticket、status、settle 与 messages，拆分会割裂共享票据状态。 */
+/* off-peak 进程内 mock 网关。
+   本地起 127.0.0.1 http 服务完整模拟 额度快照/取号/批量状态/结算/messages，
+   真实 HTTP client 与 idle plan provider 的 baseURL 只需指到本网关 origin——生产代码路径
+   与联调完全一致，联调时删掉 ZCODE_OFFPEAK_MOCK 开关即可（tech-design §10 工序 3）。
 
-   The messages endpoint proxies admitted requests verbatim to the endpoint from resolveUpstream()
-   (usually the user's Anthropic-compatible coding-plan endpoint): mock mode runs real models,
-   billed to the user's key, for dev/demo only (documented).
+   ⚠ messages 端点在准入后把请求原样代理到 resolveUpstream() 指定的真实模型端点
+   （通常是用户 coding plan 的 anthropic 兼容端点）——mock 模式下跑的是真模型、
+   计费走用户自己的 key，仅用于开发/演示，文档已注明。
 
-   State machine (server axis of D26's two-axis design):
-   take -> queued (FIFO position); status polls promote (poll = promote):
-   past readyDelayMs -> ready (deadline +readyTtlMs); no first message within ready
-   -> expired; first admitted message -> active (deadline +activeMs);
-   active expiry -> expired with messages 400/3102; settle -> settled (idempotent).
-   Before admission messages can inject N 429/3105 + Retry-After (fine-grained saturation, D24). */
+   状态机（对齐 D26 两轴的服务端轴）：
+   take → queued（FIFO position）；status 轮询触发晋级（轮询即 Promote）：
+   取号超过 readyDelayMs → ready（readyDeadline = +readyTtlMs）；ready 超时未发首个
+   message → expired；首个 message 准入 → active（activeDeadline = +activeMs）；
+   active 到期 → expired，messages 返回 400/3106；settle → settled（幂等）。
+   messages 准入前可注入 N 次 429/3105 + Retry-After（模拟资源满载细阀，D24）。 */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { ServiceLogger } from "../logger/serviceLogger.js";
 
 export interface OffPeakMockGatewayOptions {
-  //* queued-to-ready promotion delay; 15s default (demo wait). */
+  /** queued→ready 的晋级延迟；默认 15s（演示低峰等待）。 */
   readyDelayMs?: number;
-  //* Window to send the first message once ready; 5min default. */
+  /** ready 后须发首个 message 的窗口；默认 5min。 */
   readyTtlMs?: number;
-  //* Active hard cap; 3h default (shrink to demo 400/3102 auto-resume). */
+  /** active 硬顶；默认 3h（调小可演示 400/3106 到期收口）。 */
   activeMs?: number;
-  //* 429/3105 replies before each admission; 0 default. */
+  /** 每张票准入前先回多少次 429/3105；默认 0。 */
   queue429Count?: number;
-  //* First N takes answer 3103 (free quota gone) to prove retry-after-error; 0 default. */
+  /** 前 N 次取号直接回 3103（免费额度耗尽），用于验证错误提示后仍可重试；默认 0。 */
   quotaExhaustedCount?: number;
-  //* Seconds availability/untake stay unavailable; 0 default, E2E grays the server snapshot. */
+  /** availability 与真实取号保持不可用的时长；默认 0，E2E 用于验证服务端快照置灰。 */
   availabilityBlockedMs?: number;
-  //* Retry-After seconds for 429; 5 default. */
+  /** 429 的 Retry-After 秒数；默认 5。 */
   retryAfterS?: number;
-  //* next_poll_after seconds on status/take; 5 default. */
+  /** status/take 下发的 next_poll_after 秒数；默认 5。 */
   nextPollS?: number;
-  //* Deterministic E2E messages script; unset in production and plain mock demos. */
+  /** 仅供确定性 E2E 使用的 messages 脚本；生产与普通 mock 演示均不设置。 */
   scenario?: "foreground-subagents" | "capture" | "invalid-ticket";
 }
 
 export interface OffPeakMockGatewayDeps {
   logger: ServiceLogger;
   /**
-   * Post-admission messages target: full URL plus outbound headers (upstream auth included).
-   * null = no proxy; return a fixed Anthropic reply instead (E2E/offline: the agent loop finishes
-   * with no real model key).
+   * 准入后 messages 的转发目标：完整 messages URL + 出站头（含上游鉴权）。
+   * 返回 null = 不代理，直接回一段固定的 Anthropic 响应（E2E/离线演示：agent loop 立即完成，
+   * 不依赖真实模型 key）。
    */
   resolveUpstream: () => Promise<{
     url: string;
@@ -60,7 +60,7 @@ interface MockTicket {
   readyDeadline?: number;
   activeDeadline?: number;
   queue429Remaining: number;
-  //* FIFO counter for position math. */
+  /** FIFO 序号，用于 position 计算。 */
   seq: number;
 }
 
@@ -68,7 +68,7 @@ export function isOffPeakMockEnabled(env: NodeJS.ProcessEnv = process.env): bool
   return env["ZCODE_OFFPEAK_MOCK"] === "1";
 }
 
-/** Numeric overrides via env (live demos; tests pass options). */
+/** 环境变量覆盖数值选项（真机演示用；测试直接传 options）。 */
 function readEnvOptions(env: NodeJS.ProcessEnv): OffPeakMockGatewayOptions {
   const num = (key: string): number | undefined => {
     const raw = env[key];
@@ -130,12 +130,12 @@ interface OffPeakMockCapturedRequest {
 export interface OffPeakMockGatewayHandle {
   origin: string;
   port: number;
-  //* true = another host's gateway owns the port; this handle points at it (close no-ops). */
+  /** true = 端口已被另一个 host 的网关占用，本 handle 只是指向它（close 为 no-op）。 */
   external: boolean;
   close: () => Promise<void>;
 }
 
-/** Fixed port (ZCODE_OFFPEAK_MOCK_PORT override): every window/host shares one mock ticket state. */
+/** 固定端口（可用 ZCODE_OFFPEAK_MOCK_PORT 覆盖）：多窗口多 host 时共享同一份 mock 票据状态。 */
 const DEFAULT_MOCK_PORT = 45_197;
 
 export async function startOffPeakMockGateway(
@@ -157,13 +157,18 @@ export async function startOffPeakMockGateway(
   const tickets = new Map<string, MockTicket>();
   let quotaInjectionsRemaining = config.quotaExhaustedCount;
   const availabilityBlockedUntil = Date.now() + config.availabilityBlockedMs;
-  //* taskId to newest ticket (re-takes void older ones). */
+  /** taskId → 最新一张票（同 task_id 重新取号后旧票作废）。 */
   const latestByTask = new Map<string, string>();
   const capturedRequests: OffPeakMockCapturedRequest[] = [];
   let invalidTicketRequests = 0;
+  let expireNextWake = false;
+  let releaseBackground!: () => void;
+  const backgroundBarrier = new Promise<void>((resolve) => {
+    releaseBackground = resolve;
+  });
   let seqCounter = 0;
 
-  //* Advances time-driven states lazily (on poll/messages), no background timers. */
+  /** 懒惰推进时间驱动的状态（轮询/messages 时评估，无后台计时器）。 */
   function advance(ticket: MockTicket, now: number): void {
     if (ticket.state === "queued" && now - ticket.takenAt >= config.readyDelayMs) {
       ticket.state = "ready";
@@ -186,7 +191,7 @@ export async function startOffPeakMockGateway(
     }
   }
 
-  //* Queue position = live unpromoted tickets ahead. */
+  /** 排队位次 = 前面还有多少张未晋级的活票。 */
   function positionOf(ticket: MockTicket): number {
     let ahead = 0;
     for (const other of tickets.values()) {
@@ -241,7 +246,7 @@ export async function startOffPeakMockGateway(
       });
       return;
     }
-    // Re-take under the same task id voids the old ticket (the real server expires it anyway).
+    // 同 task_id 重新取号：旧票直接作废（真实服务端旧票已自然终态）。
     const previous = latestByTask.get(taskId);
     if (previous) {
       const old = tickets.get(previous);
@@ -258,7 +263,7 @@ export async function startOffPeakMockGateway(
       queue429Remaining: config.queue429Count,
       seq: seqCounter,
     };
-    // readyDelayMs=0 means ready-on-take (the idle-promotion shape).
+    // readyDelayMs=0 时取号即 ready（低峰空闲直接晋级的形态）。
     advance(ticket, now);
     tickets.set(ticket.ticketId, ticket);
     latestByTask.set(taskId, ticket.ticketId);
@@ -307,7 +312,7 @@ export async function startOffPeakMockGateway(
   function handleSettle(res: ServerResponse, ticketId: string): void {
     const ticket = tickets.get(ticketId);
     if (ticket) ticket.state = "settled";
-    // Idempotent: unknown tickets still 200.
+    // 幂等：未知票也 200。
     json(res, 200, {
       ticket_id: ticketId,
       state: "settled",
@@ -320,25 +325,25 @@ export async function startOffPeakMockGateway(
     const ticket = tickets.get(ticketId);
     const now = Date.now();
     if (ticket) advance(ticket, now);
-    if (!ticket || ticket.state === "expired" || ticket.state === "settled") {
-      json(res, 400, { code: 3102, msg: "wrong off-peak ticket" });
+    if (!ticket || ticket.state === "settled" || ticket.state === "queued") {
+      json(res, 400, { code: 3104, msg: "invalid off-peak ticket" });
+      return;
+    }
+    if (ticket.state === "expired") {
+      // 已激活与未激活的过期票必须按服务端新契约分码，不能让 mock 掩盖客户端遗漏 3106。
+      json(res, 400, {
+        code: ticket.activeDeadline === undefined ? 3102 : 3106,
+        msg:
+          ticket.activeDeadline === undefined
+            ? "off-peak ready window expired"
+            : "off-peak active window expired",
+      });
       return;
     }
     if (config.scenario === "invalid-ticket") {
-      // Force E2E through the real 3102 terminal path: clients must re-ticket under the same task id
-      // and never silently re-route the failed request to a normal chat provider.
+      // 故障注入运行超时；真实 Host/CLI 必须结束任务，不能补号或切换普通套餐。
       invalidTicketRequests += 1;
-      json(res, 400, { code: 3102, msg: "wrong off-peak ticket" });
-      return;
-    }
-    if (ticket.state === "queued") {
-      // Message while the coarse gate is shut: answer via the fine gate queue (defensive; clients shouldn't hit it).
-      json(
-        res,
-        429,
-        { code: 3105, msg: "not ready" },
-        { "retry-after": String(config.retryAfterS) },
-      );
+      json(res, 400, { code: 3106, msg: "off-peak active window expired" });
       return;
     }
     if (ticket.queue429Remaining > 0) {
@@ -352,14 +357,14 @@ export async function startOffPeakMockGateway(
       return;
     }
     if (ticket.state === "ready") {
-      // First message within the 5min ready window admits active and starts the 3h clock.
+      // ready 5min 内首个 message 即准入 active，进入 3h 窗口。
       ticket.state = "active";
       ticket.activeDeadline = now + config.activeMs;
       deps.logger.info(
         `mock gateway admitted ticket=${ticketId} activeDeadline=${ticket.activeDeadline}`,
       );
     }
-    // Admitted: proxy verbatim to the real upstream (SSE passed through).
+    // admitted：原样代理到真实上游（SSE 透传）。
     const requestBody = await (async () => {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(chunk as Buffer);
@@ -386,11 +391,23 @@ export async function startOffPeakMockGateway(
           ? { project: req.headers["bigmodel-project"] }
           : {}),
       });
+      if (expireNextWake && stage === "parent-wakeup") {
+        expireNextWake = false;
+        ticket.state = "expired";
+        invalidTicketRequests++;
+        capturedRequests[capturedRequests.length - 1]!.stage = "parent-wakeup-expired";
+        json(res, 400, { code: 3106, msg: "off-peak active window expired" });
+        return;
+      }
       const scripted =
         config.scenario === "foreground-subagents"
-          ? buildForegroundSubagentScenarioResponse(stage)
+          ? buildForegroundSubagentScenarioResponse(
+              stage,
+              (server.address() as { port: number }).port,
+            )
           : null;
       if (scripted) {
+        if (stage.startsWith("background-")) await backgroundBarrier;
         respondWithAnthropicMock(res, scripted, readRequestBoolean(requestJson, "stream"));
         return;
       }
@@ -403,7 +420,7 @@ export async function startOffPeakMockGateway(
       upstream = null;
     }
     if (!upstream) {
-      // Offline/E2E: one fixed non-streaming Anthropic reply, letting the agent loop stop cleanly.
+      // 离线/E2E：回一段固定的非流式 Anthropic 响应，agent loop 立即拿到 stop 收尾。
       json(res, 200, {
         id: "msg_offpeak_mock",
         type: "message",
@@ -429,7 +446,7 @@ export async function startOffPeakMockGateway(
       });
       const responseHeaders: Record<string, string> = {};
       upstreamResponse.headers.forEach((value, key) => {
-        // Never forward hop-by-hop headers.
+        // hop-by-hop 头不透传。
         if (
           ["transfer-encoding", "connection", "content-length", "content-encoding"].includes(key)
         ) {
@@ -460,6 +477,35 @@ export async function startOffPeakMockGateway(
     void (async () => {
       if (
         req.method === "GET" &&
+        url === "/__e2e/off-peak/background-bash" &&
+        config.scenario === "foreground-subagents"
+      ) {
+        capturedRequests.push({
+          stage: "bash-started",
+          requestJson: {},
+          ticketId: "",
+          hasApiKey: false,
+          hasAuthorization: false,
+          hasCodingPlanApiKey: false,
+        });
+        await backgroundBarrier;
+        res.writeHead(200, { "content-type": "text/plain" });
+        res.end("E2E_OFFPEAK_BACKGROUND_BASH_OK");
+        return;
+      }
+      if (
+        req.method === "POST" &&
+        url === "/__e2e/off-peak/release-background" &&
+        config.scenario === "foreground-subagents"
+      ) {
+        const input = (await readBody(req)) as { expireOnWake?: boolean };
+        expireNextWake = input.expireOnWake === true;
+        releaseBackground();
+        json(res, 200, { released: true });
+        return;
+      }
+      if (
+        req.method === "GET" &&
         url === "/__e2e/off-peak/requests" &&
         (config.scenario === "foreground-subagents" ||
           config.scenario === "capture" ||
@@ -467,6 +513,7 @@ export async function startOffPeakMockGateway(
       ) {
         json(res, 200, {
           invalidTicketRequests,
+          issuedTicketCount: tickets.size,
           requests: capturedRequests,
         });
         return;
@@ -502,7 +549,7 @@ export async function startOffPeakMockGateway(
       try {
         json(res, 500, { msg: "mock gateway internal error" });
       } catch {
-        // Response already sent; ignore.
+        // 响应已发出，忽略。
       }
     });
   });
@@ -519,8 +566,8 @@ export async function startOffPeakMockGateway(
     });
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "EADDRINUSE") {
-      // Multi-window: another host already runs the gateway; share its ticket state (tickets live in shared sqlite
-      // across hosts), so mock state must be single-instance or A's tickets vanish in B.
+      // 多窗口：另一个 host 已起网关，共用它的票据状态（票在共享 sqlite 里跨 host 流转，
+      // mock 状态必须单实例，否则 A 取的票在 B 的网关查不到）。
       const origin = `http://127.0.0.1:${requestedPort}`;
       deps.logger.info(`off-peak mock gateway reusing existing instance at ${origin}`);
       return {
@@ -552,8 +599,6 @@ export async function startOffPeakMockGateway(
 const FOREGROUND_SUBAGENT_SCENARIO = {
   parentMarker: "E2E_OFFPEAK_SUBAGENTS_PARENT",
   parentFinal: "E2E_OFFPEAK_SUBAGENTS_PARENT_OK",
-  backgroundError:
-    "Idle-time tasks do not support background agents. Run this agent in the foreground.",
   children: [
     {
       stage: "child-explore",
@@ -606,25 +651,23 @@ const FOREGROUND_SUBAGENT_SCENARIO = {
   ],
   backgrounds: [
     {
-      stage: "unexpected-background-explicit",
+      stage: "background-explicit",
       marker: "E2E_OFFPEAK_SUBAGENT_BACKGROUND_EXPLICIT",
       toolId: "toolu_e2e_offpeak_background_explicit",
       input: {
-        description: "Verify explicit background rejection",
-        prompt:
-          "E2E_OFFPEAK_SUBAGENT_BACKGROUND_EXPLICIT: this child must never reach the provider.",
+        description: "Verify explicit background inheritance",
+        prompt: "E2E_OFFPEAK_SUBAGENT_BACKGROUND_EXPLICIT: reply when released.",
         run_in_background: true,
         subagent_type: "general-purpose",
       },
     },
     {
-      stage: "unexpected-background-profile",
+      stage: "background-profile",
       marker: "E2E_OFFPEAK_SUBAGENT_BACKGROUND_PROFILE",
       toolId: "toolu_e2e_offpeak_background_profile",
       input: {
-        description: "Verify profile background rejection",
-        prompt:
-          "E2E_OFFPEAK_SUBAGENT_BACKGROUND_PROFILE: this child must never reach the provider.",
+        description: "Verify profile background inheritance",
+        prompt: "E2E_OFFPEAK_SUBAGENT_BACKGROUND_PROFILE: reply when released.",
         subagent_type: "E2E OffPeak Background Reviewer",
       },
     },
@@ -658,11 +701,14 @@ function readRequestBoolean(value: unknown, key: string): boolean {
 
 function classifyForegroundSubagentScenarioRequest(requestJson: unknown): string {
   const serialized = JSON.stringify(requestJson);
-  if (
-    FOREGROUND_SUBAGENT_SCENARIO.children.every((child) => serialized.includes(child.reply)) &&
-    serialized.includes(FOREGROUND_SUBAGENT_SCENARIO.backgroundError)
-  ) {
-    return "parent-continuation";
+  // 标题包含相同用户素材，必须先按 system 任务区分，否则会误触发整套 Agent 脚本。
+  if (serialized.includes("Generate a concise title for this coding session."))
+    return "session-title";
+  if (serialized.includes(FOREGROUND_SUBAGENT_SCENARIO.parentMarker)) {
+    if (serialized.includes(FOREGROUND_SUBAGENT_SCENARIO.parentFinal)) return "parent-wakeup";
+    if (serialized.includes(FOREGROUND_SUBAGENT_SCENARIO.children[0].toolId))
+      return "parent-continuation";
+    return "parent-initial";
   }
   for (const child of FOREGROUND_SUBAGENT_SCENARIO.children) {
     if (serialized.includes(child.marker)) return child.stage;
@@ -676,10 +722,28 @@ function classifyForegroundSubagentScenarioRequest(requestJson: unknown): string
   return "unknown";
 }
 
-function buildForegroundSubagentScenarioResponse(stage: string): AnthropicMockResponse | undefined {
+function buildForegroundSubagentScenarioResponse(
+  stage: string,
+  port: number,
+): AnthropicMockResponse | undefined {
+  if (stage === "session-title") {
+    return anthropicMockResponse({
+      content: [{ type: "text", text: '{"title":"E2E 闲时后台验证"}' }],
+      stopReason: "end_turn",
+    });
+  }
   if (stage === "parent-initial") {
     return anthropicMockResponse({
       content: [
+        {
+          type: "tool_use",
+          id: "toolu_e2e_offpeak_bash",
+          name: "Bash",
+          input: {
+            run_in_background: true,
+            command: `node -e 'fetch("http://127.0.0.1:${port}/__e2e/off-peak/background-bash").then(r=>r.text()).then(console.log)'`,
+          },
+        },
         ...FOREGROUND_SUBAGENT_SCENARIO.children.map((child) => ({
           type: "tool_use" as const,
           id: child.toolId,
@@ -710,11 +774,11 @@ function buildForegroundSubagentScenarioResponse(stage: string): AnthropicMockRe
   );
   if (background) {
     return anthropicMockResponse({
-      content: [{ type: "text", text: `${background.marker}_UNEXPECTED` }],
+      content: [{ type: "text", text: `${background.marker}_OK` }],
       stopReason: "end_turn",
     });
   }
-  if (stage === "parent-continuation") {
+  if (stage === "parent-continuation" || stage === "parent-wakeup") {
     return anthropicMockResponse({
       content: [{ type: "text", text: FOREGROUND_SUBAGENT_SCENARIO.parentFinal }],
       stopReason: "end_turn",

@@ -1,8 +1,8 @@
-/* eslint-disable max-lines -- editor detection centralizes cross-platform paths, icon resolution, and caching. */
+/* eslint-disable max-lines -- 编辑器检测需要集中维护跨平台路径、图标解析和缓存逻辑。 */
 /**
- * Editor detection and launch: find installed editors/terminals, load icons, open paths.
+ * 编辑器检测与打开 —— 检测系统中已安装的编辑器/终端，获取图标，打开路径
  *
- * macOS/Windows supported today; Linux later.
+ * 当前支持 macOS / Windows。Linux 后续再补。
  */
 
 import {
@@ -14,25 +14,32 @@ import {
   rmSync,
   statSync,
 } from "node:fs";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
+import { promisify } from "node:util";
 import { join, win32 as pathWin32 } from "node:path";
 import { app, nativeImage } from "electron";
 import type { EditorInfo } from "@zcode/shared";
 import { getZCodeDataRootDir } from "@zcode/services/node";
 import { logger } from "./logger.js";
+import {
+  getFileApplicationDefs,
+  matchesFileApplication,
+  resolveFileApplicationPath,
+} from "@desktop/main/fileApplications.js";
 
 const require = createRequire(import.meta.url);
+const execFileAsync = promisify(execFile);
 const WINDOWS_EXPLORER_PATH = pathWin32.join(process.env.WINDIR ?? "C:/Windows", "explorer.exe");
 
 export interface EditorDef {
   id: string;
   name: string;
-  /* macOS .app bundle path */
+  /** macOS .app bundle 路径 */
   appPath: string;
   appPathCandidates?: string[];
   windowsCommandAppNames?: string[];
-  /* CLI command name if any, used to open folders; null falls back to `open -a` */
+  /** CLI 命令名（如果有）。用于 open folder；null 则 fallback 到 `open -a` */
   command: string | null;
 }
 
@@ -61,16 +68,16 @@ interface ParsedIcnsPngCandidate {
 }
 
 const MAC_EDITOR_DEFS: EditorDef[] = [
-  // Code editors
+  // 代码编辑器
   {
     id: "vscode",
     name: "VS Code",
     appPath: "/Applications/Visual Studio Code.app",
     command: "code",
   },
-  // This list used to hold only stable VS Code, and getInstalledEditors() filters candidates via existsSync against exactly this table.
-  // With Visual Studio Code - Insiders.app installed, main never offered it and the UI could not show it.
-  // A dedicated entry detects Insiders and reuses the existing code-insiders CLI / open -a fallbacks.
+  // 这里之前只登记了稳定版 VS Code，`getInstalledEditors()` 又完全依赖这份静态白名单做 existsSync 过滤。
+  // 用户安装的是 `Visual Studio Code - Insiders.app` 时，主进程根本不会把它纳入候选列表，UI 自然也就显示不出来。
+  // 补上独立定义后，既能识别 Insiders，也能复用现有的 `code-insiders` CLI / `open -a` 降级打开链路。
   {
     id: "vscode-insiders",
     name: "VS Code Insiders",
@@ -88,7 +95,7 @@ const MAC_EDITOR_DEFS: EditorDef[] = [
   },
   { id: "codebuddy", name: "CodeBuddy", appPath: "/Applications/CodeBuddy.app", command: null },
   { id: "qoder", name: "Qoder", appPath: "/Applications/Qoder.app", command: null },
-  // JetBrains family
+  // JetBrains 系列
   {
     id: "idea",
     name: "IntelliJ IDEA",
@@ -109,7 +116,7 @@ const MAC_EDITOR_DEFS: EditorDef[] = [
   { id: "clion", name: "CLion", appPath: "/Applications/CLion.app", command: "clion" },
   { id: "rubymine", name: "RubyMine", appPath: "/Applications/RubyMine.app", command: "rubymine" },
   { id: "datagrip", name: "DataGrip", appPath: "/Applications/DataGrip.app", command: "datagrip" },
-  // Terminals (recent macOS ships Terminal under /System/Applications)
+  // 终端（macOS 新版系统 Terminal 在 /System/Applications 下）
   {
     id: "terminal",
     name: "Terminal",
@@ -119,14 +126,14 @@ const MAC_EDITOR_DEFS: EditorDef[] = [
   { id: "iterm2", name: "iTerm", appPath: "/Applications/iTerm.app", command: null },
   { id: "ghostty", name: "Ghostty", appPath: "/Applications/Ghostty.app", command: null },
   { id: "warp", name: "Warp", appPath: "/Applications/Warp.app", command: null },
-  // File managers
+  // 文件管理器
   {
     id: "finder",
     name: "Finder",
     appPath: "/System/Library/CoreServices/Finder.app",
     command: null,
   },
-  // QSpace / QSpace Pro are third-party macOS file managers without CLIs; open paths via open -a on the bundle.
+  // 功能扩展：QSpace / QSpace Pro 是 macOS 第三方文件管理器，默认没有 CLI，复用 open -a app bundle 打开路径。
   {
     id: "qspace",
     name: "QSpace",
@@ -257,15 +264,15 @@ function deriveWindowsAppPathsFromCommand(command: string, appNames: string[]): 
     }
   }
 
-  // Windows PATH usually holds shims like bin\code.cmd; the real exe is what carries the same icon as macOS.
+  // Windows PATH 常见的是 bin\code.cmd 这类 shim，真实 exe 才能提供和 mac 一致的应用图标。
   return uniquePaths(candidates).filter((candidate) => existsSync(candidate));
 }
 
 const WINDOWS_EDITOR_DEFS: EditorDef[] = [
-  // Workspace's Open in Editor used to list real IDEs only,
-  // leaving Windows users without a basic open-in-Explorer entry.
-  // File managers now sit in the editor list, aligning macOS Finder and Windows Explorer behavior.
-  { id: "explorer", name: "File Explorer", appPath: WINDOWS_EXPLORER_PATH, command: null },
+  // Workspace 顶部“Open in Editor”以前只把真正的 IDE 暴露给 UI，
+  // Windows 用户缺少最基础的“在资源管理器里打开”入口，只能回到其它菜单操作。
+  // 这里把系统文件管理器也作为 editor 列表的一员，让 macOS Finder / Windows 资源管理器体验对齐。
+  { id: "explorer", name: "资源管理器", appPath: WINDOWS_EXPLORER_PATH, command: null },
 ];
 
 const WINDOWS_ADDITIONAL_EDITOR_DEFS: EditorDef[] = [
@@ -326,17 +333,17 @@ const WINDOWS_ADDITIONAL_EDITOR_DEFS: EditorDef[] = [
 
 export function getEditorDefsForCurrentPlatform(): EditorDef[] {
   if (process.platform === "darwin") {
-    return MAC_EDITOR_DEFS;
+    return [...MAC_EDITOR_DEFS, ...getFileApplicationDefs()];
   }
 
   if (process.platform === "win32") {
-    return [...WINDOWS_EDITOR_DEFS, ...WINDOWS_ADDITIONAL_EDITOR_DEFS];
+    return [...WINDOWS_EDITOR_DEFS, ...WINDOWS_ADDITIONAL_EDITOR_DEFS, ...getFileApplicationDefs()];
   }
 
-  return [];
+  return getFileApplicationDefs();
 }
 
-/* Cache detection results to avoid repeated IO */
+/** 缓存检测结果，避免重复 IO */
 export function resolveEditorDefAppPath(def: EditorDef): string | null {
   const commandAppPaths =
     def.command && def.windowsCommandAppNames?.length
@@ -368,11 +375,11 @@ function getIcnsModule(): typeof import("@fiahfy/icns") | null {
   try {
     cachedIcnsModule = require("@fiahfy/icns") as typeof import("@fiahfy/icns");
   } catch (error) {
-    // This used to require("@fiahfy/icns") at module top level.
-    // A missing subdep in the package (pngjs, once) crashed main during module load,
-    // before any sips/file-icon fallback could run. Lazy loading degrades icon resolution only.
+    // 这里之前在模块顶层直接 require("@fiahfy/icns")。
+    // 一旦安装包漏掉它的子依赖（这次是 pngjs），主进程会在文件加载阶段直接崩溃，
+    // 连后面的 sips / file icon 降级路径都来不及执行。改成按需懒加载后，缺包时只降级图标解析。
     cachedIcnsModule = null;
-    logger.warn("[editors] failed to load @fiahfy/icns; falling back to sips", {
+    logger.warn("[editors] 加载 @fiahfy/icns 失败，图标解析将回退到 sips", {
       error: error instanceof Error ? error.message : String(error),
     });
   }
@@ -389,7 +396,7 @@ function readAppBundleInfoPlist(appPath: string): AppBundleInfoPlist | null {
     });
     return JSON.parse(raw) as AppBundleInfoPlist;
   } catch (error) {
-    logger.warn("[editors] failed to read Info.plist; falling back to file icon", {
+    logger.warn("[editors] 读取 Info.plist 失败，图标将回退到 file icon", {
       appPath,
       error: error instanceof Error ? error.message : String(error),
     });
@@ -407,8 +414,8 @@ function resolveAppIconPath(appPath: string): ResolvedAppIconPath {
     };
   }
 
-  // `defaults read` misses CFBundleIconFile for many third-party .app bundles,
-  // forcing the generic Electron file icon; parse Info.plist directly instead.
+  // `defaults read` 对不少第三方 .app 读不到 CFBundleIconFile，
+  // 会让所有编辑器误回退到 Electron 的通用文件图标；这里改为直接解析 Info.plist。
   const iconNames = [
     plist.CFBundleIconFile,
     ...(plist.CFBundleIconFiles ?? []),
@@ -434,9 +441,9 @@ function resolveAppIconPath(appPath: string): ResolvedAppIconPath {
 
     for (const candidateFileName of candidateFileNames) {
       const candidatePath = join(appPath, "Contents", "Resources", candidateFileName);
-      // Apps like Ghostty have both a same-named resource dir and a real .icns.
-      // existsSync alone hit the dir first and read it as an icon file,
-      // failing into a washed-out system icon. Candidates must be files.
+      // Ghostty 这类应用会同时存在同名资源目录和真正的 .icns 文件。
+      // 之前这里只判断 existsSync，先命中目录后就会把目录当成图标文件读，
+      // 最终解析失败并退回成发白的系统 file icon。这里要求候选路径必须是文件。
       if (existsSync(candidatePath) && statSync(candidatePath).isFile()) {
         return {
           candidateIconNames: iconNames,
@@ -487,7 +494,7 @@ function loadNativeImageFromIcnsViaPackage(
       .sort((left, right) => right.size - left.size);
 
     if (pngCandidates.length === 0) {
-      logger.info("[editors] @fiahfy/icns produced no PNG; falling back to sips", {
+      logger.info("[editors] @fiahfy/icns 未解析到 PNG icon，图标将回退到 sips", {
         editorId,
         appPath,
         icnsPath,
@@ -503,7 +510,7 @@ function loadNativeImageFromIcnsViaPackage(
       }
     }
 
-    logger.warn("[editors] @fiahfy/icns parsed a PNG but nativeImage is empty", {
+    logger.warn("[editors] @fiahfy/icns 已解析到 PNG icon，但 nativeImage 仍为空", {
       editorId,
       appPath,
       icnsPath,
@@ -511,7 +518,7 @@ function loadNativeImageFromIcnsViaPackage(
     });
     return null;
   } catch (error) {
-    logger.warn("[editors] @fiahfy/icns failed; falling back to sips", {
+    logger.warn("[editors] @fiahfy/icns 解析失败，图标将回退到 sips", {
       editorId,
       appPath,
       icnsPath,
@@ -539,7 +546,7 @@ function loadNativeImageFromIcnsViaSips(
     const pngBuffer = readFileSync(tempPngPath);
     const icon = nativeImage.createFromBuffer(pngBuffer);
     if (icon.isEmpty()) {
-      logger.warn("[editors] sips produced a PNG but nativeImage is empty", {
+      logger.warn("[editors] sips 已输出 PNG，但 nativeImage 仍为空", {
         editorId,
         appPath,
         icnsPath,
@@ -549,7 +556,7 @@ function loadNativeImageFromIcnsViaSips(
     }
     return icon;
   } catch (error) {
-    logger.warn("[editors] .icns to PNG failed; falling back to file icon", {
+    logger.warn("[editors] .icns 转 PNG 失败，图标将回退到 file icon", {
       editorId,
       appPath,
       icnsPath,
@@ -560,7 +567,7 @@ function loadNativeImageFromIcnsViaSips(
     try {
       rmSync(tempDirPath, { recursive: true, force: true });
     } catch {
-      // Temp cleanup failure must not break icon loading
+      // 临时目录清理失败不影响图标加载
     }
   }
 }
@@ -570,45 +577,69 @@ function loadNativeImageFromIcns(
   appPath: string,
   icnsPath: string,
 ): Electron.NativeImage | null {
-  // Electron's nativeImage is a poor direct .icns reader;
-  // parse PNGs via the npm package first to skip a subprocess per icon;
-  // fall back to macOS sips only for old formats or package misses.
+  // Electron 的 nativeImage 不适合直接读取 .icns，
+  // 这里优先用 npm 包解析出 PNG icon，减少每个图标都起系统子进程的成本；
+  // 只有遇到老格式或包解析不到的 case，才回退到 macOS 的 sips。
   return (
     loadNativeImageFromIcnsViaPackage(editorId, appPath, icnsPath) ??
     loadNativeImageFromIcnsViaSips(editorId, appPath, icnsPath)
   );
 }
 
+/** toBitmap 为 BGRA，每 4 字节最后一位是 alpha。 */
+function isFullyTransparent(icon: Electron.NativeImage): boolean {
+  const bitmap = icon.toBitmap();
+  for (let index = 3; index < bitmap.length; index += 4) if (bitmap[index] !== 0) return false;
+  return true;
+}
+
+const cachedDarwinAppIcons = new Map<string, Promise<string | null>>();
+
 /**
- * Read the candidate icon keys from the .app bundle's Info.plist,
- * convert the .icns to PNG, and build the real icon used in menus.
- * Falls back to Electron app.getFileIcon when no real icon resolves.
+ * 从 .app bundle 的 Info.plist 读取多个可能的 icon 字段，
+ * 然后把 .icns 转成 PNG，再生成可用于菜单的真实图标。
+ * 解析不到或只有透明占位时，用 NSWorkspace 读取（含 Assets.car），最后才用 app.getFileIcon。
  */
 export function getAppIconDataUrl(editorId: string, appPath: string): Promise<string | null> {
-  if (process.platform !== "darwin") {
-    return app
-      .getFileIcon(appPath, { size: "normal" })
-      .then((icon) => `data:image/png;base64,${icon.toPNG().toString("base64")}`)
-      .catch((error) => {
-        logger.warn("[editors] failed to load file icon", {
-          editorId,
-          appPath,
-          error: error instanceof Error ? error.message : String(error),
-        });
-        return null;
-      });
+  if (process.platform !== "darwin") return getFileIconDataUrl(editorId, appPath);
+  // 文件应用菜单每次查询都会为每个候选应用取图标，NSWorkspace 回退要起 osascript 子进程，
+  // 所以按 bundle 路径缓存 Promise：并发查询共享同一次解析，成功结果在应用生命周期内复用；
+  // 拿不到图标（null）或抛错时移除，下次查询重试。
+  let pending = cachedDarwinAppIcons.get(appPath);
+  if (!pending) {
+    pending = resolveDarwinAppIconDataUrl(editorId, appPath);
+    cachedDarwinAppIcons.set(appPath, pending);
+    const evict = () => {
+      if (cachedDarwinAppIcons.get(appPath) === pending) cachedDarwinAppIcons.delete(appPath);
+    };
+    void pending.then((iconDataUrl) => {
+      if (!iconDataUrl) evict();
+    }, evict);
   }
-  // Step 1: try the real app icon from the .icns
+  return pending;
+}
+
+function resolveDarwinAppIconDataUrl(editorId: string, appPath: string): Promise<string | null> {
+  // Step 1: 尝试从 .icns 文件加载真实 app 图标
   const resolvedIcon = resolveAppIconPath(appPath);
   if (resolvedIcon.path) {
     const icon = loadNativeImageFromIcns(editorId, appPath, resolvedIcon.path);
     if (icon && !icon.isEmpty()) {
-      // Resize for menu display (32x32)
+      // 缩放到合适大小（32x32 用于菜单显示）
       const resized = icon.resize({ width: 32, height: 32 });
-      return Promise.resolve(`data:image/png;base64,${resized.toPNG().toString("base64")}`);
+      // 图书等系统应用的 AppIcon.icns 只是全透明占位，真图标只在 Assets.car 里。
+      // 以前只判断 isEmpty，会把透明 PNG 当成功返回，菜单 <img> 加载成功、通用兜底也不显示，
+      // 结果是空白图标位。全透明时视为没有 .icns，交给下面的 NSWorkspace。
+      if (!isFullyTransparent(resized))
+        return Promise.resolve(`data:image/png;base64,${resized.toPNG().toString("base64")}`);
+      logger.info("[editors] .icns 图标全透明，图标将回退到 NSWorkspace", {
+        editorId,
+        appPath,
+        icnsPath: resolvedIcon.path,
+      });
     }
   } else {
-    logger.info("[editors] no real app icon; falling back to file icon", {
+    logger.info("[editors] 未解析到真实 app 图标，图标将回退到 NSWorkspace", {
       editorId,
       appPath,
       reason: resolvedIcon.reason,
@@ -616,12 +647,55 @@ export function getAppIconDataUrl(editorId: string, appPath: string): Promise<st
     });
   }
 
-  // Step 2: fall back to Electron app.getFileIcon
+  // Step 2: NSWorkspace 能读 Assets.car；Electron 的 app.getFileIcon 对这类 bundle
+  // 实测只返回系统通用占位图（图书），所以只在 NSWorkspace 失败时才用它。
+  return getWorkspaceIconDataUrl(editorId, appPath).then(
+    (iconDataUrl) => iconDataUrl ?? getFileIconDataUrl(editorId, appPath),
+  );
+}
+
+/** 在 32x32 位图上绘制 NSWorkspace 图标，输出 PNG base64。 */
+const MAC_WORKSPACE_ICON_SCRIPT = `
+ObjC.import('AppKit');
+function run(argv) {
+  var size = 32;
+  var icon = $.NSWorkspace.sharedWorkspace.iconForFile(argv[0]);
+  var rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(null, size, size, 8, 4, true, false, $.NSDeviceRGBColorSpace, 0, 0);
+  $.NSGraphicsContext.saveGraphicsState;
+  $.NSGraphicsContext.setCurrentContext($.NSGraphicsContext.graphicsContextWithBitmapImageRep(rep));
+  icon.drawInRectFromRectOperationFraction($.NSMakeRect(0, 0, size, size), $.NSZeroRect, $.NSCompositingOperationCopy, 1);
+  $.NSGraphicsContext.restoreGraphicsState;
+  var png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $());
+  return ObjC.unwrap(png.base64EncodedStringWithOptions(0));
+}`;
+
+async function getWorkspaceIconDataUrl(editorId: string, appPath: string): Promise<string | null> {
+  try {
+    const { stdout } = await execFileAsync(
+      "/usr/bin/osascript",
+      ["-l", "JavaScript", "-e", MAC_WORKSPACE_ICON_SCRIPT, appPath],
+      { encoding: "utf8", timeout: 5000, maxBuffer: 1024 * 1024 },
+    );
+    const icon = nativeImage.createFromBuffer(Buffer.from(stdout.trim(), "base64"));
+    if (!icon.isEmpty() && !isFullyTransparent(icon))
+      return `data:image/png;base64,${icon.toPNG().toString("base64")}`;
+    logger.warn("[editors] NSWorkspace 图标为空，图标将回退到 file icon", { editorId, appPath });
+  } catch (error) {
+    logger.warn("[editors] NSWorkspace 获取图标失败，图标将回退到 file icon", {
+      editorId,
+      appPath,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  return null;
+}
+
+function getFileIconDataUrl(editorId: string, appPath: string): Promise<string | null> {
   return app
     .getFileIcon(appPath, { size: "normal" })
     .then((icon) => `data:image/png;base64,${icon.toPNG().toString("base64")}`)
     .catch((error) => {
-      logger.warn("[editors] failed to load file icon", {
+      logger.warn("[editors] 获取 file icon 失败", {
         editorId,
         appPath,
         error: error instanceof Error ? error.message : String(error),
@@ -631,15 +705,16 @@ export function getAppIconDataUrl(editorId: string, appPath: string): Promise<st
 }
 
 /**
- * Detect installed editors/terminals; returns icon-carrying entries.
- * Results are cached for the app lifetime.
+ * 检测系统中已安装的编辑器/终端，返回带图标的列表。
+ * 结果会被缓存（应用生命周期内不变）。
  */
-export async function getInstalledEditors(): Promise<EditorInfo[]> {
+async function getBaseInstalledEditors(): Promise<EditorInfo[]> {
   if (cachedEditors) {
     return cachedEditors;
   }
 
   const installed = getEditorDefsForCurrentPlatform()
+    .filter((def) => !("fileExtensions" in def))
     .map((def) => {
       const appPath = resolveEditorDefAppPath(def);
       return appPath ? { def, appPath } : null;
@@ -658,4 +733,35 @@ export async function getInstalledEditors(): Promise<EditorInfo[]> {
 
   cachedEditors = results.filter((r): r is EditorInfo => r !== null);
   return cachedEditors;
+}
+
+const cachedFileApps = new Map<string, Promise<EditorInfo | null>>();
+
+/** 可选文件路径只扩展文件菜单，工作区编辑器列表保持原有语义。 */
+export async function getInstalledEditors(filePath?: string): Promise<EditorInfo[]> {
+  const base = await getBaseInstalledEditors();
+  const matching = getFileApplicationDefs().filter((def) => matchesFileApplication(def, filePath));
+  const applications = await Promise.all(
+    matching.map((def) => {
+      let pending = cachedFileApps.get(def.id);
+      if (!pending) {
+        pending = (async () => {
+          const appPath = await resolveFileApplicationPath(def);
+          if (!appPath) return null;
+          const iconDataUrl = await getAppIconDataUrl(def.id, appPath);
+          return iconDataUrl ? { id: def.id, name: def.name, iconDataUrl } : null;
+        })();
+        cachedFileApps.set(def.id, pending);
+        // 未安装或图标暂不可用不能永久缓存；并发查询仍共享同一次探测。
+        const evict = () => {
+          if (cachedFileApps.get(def.id) === pending) cachedFileApps.delete(def.id);
+        };
+        void pending.then((editor) => {
+          if (!editor) evict();
+        }, evict);
+      }
+      return pending;
+    }),
+  );
+  return [...base, ...applications.filter((entry): entry is EditorInfo => entry !== null)];
 }

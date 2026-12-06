@@ -353,6 +353,8 @@ export class EventReducer {
         source: payload.source ?? existing?.source,
         inputPresentation: payload.inputPresentation ?? existing?.inputPresentation,
         intent: payload.intent ?? existing?.intent,
+        // 编辑事件不是重新准入；未携带身份时保留原 automation attribution。
+        automationId: payload.automationId ?? existing?.automationId,
         toolDisallowlist: payload.toolDisallowlist ?? existing?.toolDisallowlist,
         // editQueueItem re-emits the queued event with the same id; an edit is not a new admission --
         // keep the original enqueued-at and array position, or cold rebuild would move it to the tail.

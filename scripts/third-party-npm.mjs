@@ -15,8 +15,7 @@ export async function readPackageNotices(directory) {
   async function visit(path) {
     for (const entry of await readdir(path, { withFileTypes: true })) {
       if (["node_modules", ".git", "test", "tests", "fixtures"].includes(entry.name)) continue;
-      // The Chromium aggregated license is distributed separately by the packaging flow via
-      // resources/licenses/electron; keep it out of npm notices.
+      // Chromium 聚合许可由打包流程经 resources/licenses/electron 单独分发，不进 npm 通知。
       if (entry.isFile() && entry.name === "LICENSES.chromium.html") continue;
       const full = join(path, entry.name);
       if (entry.isDirectory()) await visit(full);
@@ -143,56 +142,81 @@ export function productionPackages(projects, isInstallable = () => true) {
   return required;
 }
 
-export function assertProductionGraphs(lockedProjects, installedProjects, isInstallable) {
-  const locked = productionPackages(lockedProjects, isInstallable);
-  const installed = productionPackages(installedProjects, isInstallable);
-  const missing = [...locked].filter(([key]) => !installed.has(key));
-  const stale = [...installed.keys()].filter((key) => !locked.has(key));
-  if (missing.length || stale.length) {
+export function assertInstalledLockfileSnapshot(rootLockfile, installedLockfile) {
+  // Windows autocrlf 工作区的根 lockfile 可能是 CRLF，而 pnpm 安装快照始终写 LF；
+  // 换行风格不改变依赖图，归一化后比较（评审 CR-03：原始字符串比较会把
+  // 依赖图一致的 CRLF 工作区误判为安装快照过期，且重装无法消除差异）。
+  const normalize = (value) => value.replaceAll("\r\n", "\n");
+  if (normalize(rootLockfile) !== normalize(installedLockfile)) {
     throw new Error(
-      `Installed production graph differs from pnpm-lock.yaml. Run pnpm install --frozen-lockfile.\nMissing: ${missing.map(([key]) => key).join(", ")}\nStale: ${stale.join(", ")}`,
+      "Installed dependency snapshot differs from pnpm-lock.yaml. Run pnpm install --frozen-lockfile.",
     );
   }
-  return locked;
+}
+
+async function readWorkspaceProjects(root) {
+  const { stdout } = await exec("pnpm", ["-r", "list", "--depth", "-1", "--json"], {
+    cwd: root,
+    maxBuffer: 64 * 1024 * 1024,
+    ...resolveSpawnRuntimeOptions("pnpm"),
+  });
+  return JSON.parse(stdout);
+}
+
+export function createPnpmLockfileOnlyEnv(env = process.env) {
+  return { ...env, NPM_CONFIG_LOCKFILE_ONLY: "true" };
+}
+
+async function readLockedWorkspaceProductionGraph(root, workspaceProjects) {
+  const projects = [];
+  // pnpm 10.33.2 的递归 list 在 Windows 会一次打开整个 workspace，超过句柄上限。
+  // 固定根 lockfile 后按唯一 workspace 名称逐项过滤，保留完整 deduped 子树并限制峰值句柄数。
+  for (const project of workspaceProjects) {
+    const { stdout } = await exec(
+      "pnpm",
+      ["--filter", project.name, "list", "--prod", "--json", "--depth", "Infinity"],
+      {
+        cwd: root,
+        env: createPnpmLockfileOnlyEnv(),
+        maxBuffer: 64 * 1024 * 1024,
+        ...resolveSpawnRuntimeOptions("pnpm"),
+      },
+    );
+    const rows = JSON.parse(stdout);
+    if (rows.length !== 1) {
+      throw new Error(`Unexpected pnpm production graph rows for ${project.name}: ${rows.length}`);
+    }
+    projects.push(rows[0]);
+  }
+  return projects;
 }
 
 export async function readWorkspaceProductionGraph(root) {
   root = await realpath(root);
-  // Fix: pnpm ls reads the install snapshot by default; a stale graph must not be stitched into
-  // a valid notice together with the current lockfile hash.
-  const [locked, actual] = await Promise.all(
-    [true, false].map(async (lockfileOnly) => {
-      const { stdout } = await exec(
-        "pnpm",
-        [
-          "-r",
-          "ls",
-          "--prod",
-          "--json",
-          "--depth",
-          "Infinity",
-          ...(lockfileOnly ? ["--lockfile-only"] : []),
-        ],
-        {
-          cwd: root,
-          maxBuffer: 256 * 1024 * 1024,
-          ...resolveSpawnRuntimeOptions("pnpm"),
-        },
-      );
-      return JSON.parse(stdout);
-    }),
-  );
+  const rootLockfile = await readFile(join(root, "pnpm-lock.yaml"), "utf8");
+  let installedLockfile;
+  try {
+    installedLockfile = await readFile(join(root, "node_modules/.pnpm/lock.yaml"), "utf8");
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    throw new Error(
+      "Installed dependency snapshot is missing. Run pnpm install --frozen-lockfile.",
+      { cause: error },
+    );
+  }
+  assertInstalledLockfileSnapshot(rootLockfile, installedLockfile);
+  const workspaceProjects = await readWorkspaceProjects(root);
+  const lockedProjects = await readLockedWorkspaceProductionGraph(root, workspaceProjects);
   const isInstallable = createInstallablePackageFilter(
-    readLockfilePlatformConstraints(await readFile(join(root, "pnpm-lock.yaml"), "utf8")),
+    readLockfilePlatformConstraints(rootLockfile),
     await readInstallTargets(root),
   );
-  const required = assertProductionGraphs(locked, actual, isInstallable);
-  return { required, projects: actual };
+  const required = productionPackages(lockedProjects, isInstallable);
+  return { required, projects: workspaceProjects };
 }
 
 export async function scanInstalledPackages(root, projects) {
-  // With pnpm's hoisted layout, ls.path can still point at non-existent .pnpm paths; match by
-  // real installation directory and exact version instead.
+  // pnpm hoisted 布局的 ls.path 仍可能指向不存在的 .pnpm 路径；按真实安装目录和精确版本匹配。
   const installed = new Map();
   const visited = new Set();
   async function scanNodeModules(directory) {
@@ -242,8 +266,7 @@ export function missingProductionPackages(required, installed) {
 export async function collectNpmNotices(root, overrides) {
   root = await realpath(root);
   const { required, projects } = await readWorkspaceProductionGraph(root);
-  // Fix: the identity gate and notices generation must scan the same installed set, so nested
-  // versions cannot end up in notices while escaping the gate.
+  // 修复：标识门禁和声明生成必须扫描同一安装集合，避免嵌套版本只进声明、不进门禁。
   const installed = await scanInstalledPackages(root, projects);
   const packages = [];
   const missing = [];
@@ -261,8 +284,7 @@ export async function collectNpmNotices(root, overrides) {
       if (hashBytes(bytes) !== override.sha256) throw new Error(`Changed upstream notice: ${key}`);
       notices.push({ member: override.source, bytes });
     }
-    // A bare "MIT" tag in the README is not a complete license file; such packages still need
-    // version-pinned supplementary material.
+    // README 中仅有 MIT 等标签不能冒充完整许可文件；这种包仍需要版本固定的补充材料。
     if (
       !notices.some(({ member }) => !member.endsWith(" (license section)")) &&
       !override?.acceptedMissingNotice

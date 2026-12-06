@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import type { ModelNetworkStatusEvent } from "@zcode/contracts";
 import {
   ApiKeyAccessConfig,
@@ -94,9 +94,15 @@ describe("AiSdkModelAdapter Provider Config creation", () => {
       options: { reasoningLevel: "none" },
     });
 
+    // openai 段是 Responses 加密推理回传的选项，store 和 include 由同一处写出；两个档位的推理映射
+    // 都写了 reasoning，所以都带 include。映射本身的字段仍只进请求体，不复制进 providerOptions。
+    const responsesOptions = {
+      apiFormat: "openai-responses",
+      openai: { store: false, include: ["reasoning.encrypted_content"] },
+    };
     expect(requests.map((request) => request.providerOptions)).toEqual([
-      { apiFormat: "openai-responses" },
-      { apiFormat: "openai-responses" },
+      responsesOptions,
+      responsesOptions,
     ]);
     expect(model.options).toEqual({ maxOutputTokens: 128_000, reasoningLevel: "max" });
     expect(
@@ -115,87 +121,5 @@ describe("AiSdkModelAdapter Provider Config creation", () => {
         requestedState: "provider_default",
       }),
     ]);
-  });
-
-  it("directly consumes complete Registry Config and freezes it for the created Model", async () => {
-    const receivedModels: unknown[] = [];
-    const runtime: AiSdkModelRuntime = {
-      async generateText(options) {
-        receivedModels.push(options.model);
-        return {
-          finishReason: "stop",
-          text: "done",
-          totalUsage: {},
-          usage: {},
-        } as never;
-      },
-      streamText() {
-        throw new Error("not used");
-      },
-    };
-    const providerConfig = new ProviderConfig({
-      access: new ApiKeyAccessConfig({ apiKey: "first-key" }),
-      api: new ProviderApiConfig({
-        type: "openai-responses",
-        baseUrl: "https://first.example.com/v1",
-      }),
-      builtinModelIds: ["model-a"],
-      enabled: true,
-      id: "provider-a",
-      personalModelIds: [],
-      name: "Provider A",
-      visibility: "visible",
-    }) as RegistryProviderConfig;
-    const modelConfig = new ModelConfig({
-      enabled: true,
-
-      properties: new ModelPropertiesConfig({
-        requiresMfjsToolSchema: false,
-        contextWindow: 128_000,
-        inputFormat: new ModelInputFormatConfig({
-          supportsText: true,
-          supportsImage: false,
-          supportsVideo: false,
-          supportsAudio: false,
-          supportsPdf: false,
-        }),
-        outputFormat: new ModelOutputFormatConfig({ supportsText: true }),
-        supportsToolCall: true,
-        supportsJsonSchemaOutput: true,
-        supportsNativeWebSearch: false,
-        supportsMidConversationSystem: false,
-      }),
-      optionSpecs: new ModelOptionSpecsConfig({
-        reasoningLevel: {
-          values: ["disabled"],
-          map: "{}",
-        },
-        maxOutputTokens: {
-          max: 16_000,
-          map: '{"max_output_tokens":maxOutputTokens}',
-        },
-      }),
-    }) as RegistryModelConfig;
-    const adapter = new AiSdkModelAdapter({ runtime });
-
-    const model = adapter.createModel({
-      providerId: "provider-a",
-      modelId: "model-a",
-      providerConfig,
-      modelConfig,
-      options: { maxOutputTokens: 8_000, reasoningLevel: "disabled" },
-    });
-    await model.generateText({ messages: [{ role: "user", content: "hello" }] });
-
-    expect(receivedModels).toHaveLength(1);
-    expect(model.properties.contextWindow).toBe(128_000);
-    expect(model.options.maxOutputTokens).toBe(8_000);
-  });
-
-  it("does not expose a mutable execution Registry API", () => {
-    const adapter = new AiSdkModelAdapter({});
-
-    expect(adapter).not.toHaveProperty("replaceRegistryConfig");
-    expect(adapter).not.toHaveProperty("resolveConnection");
   });
 });

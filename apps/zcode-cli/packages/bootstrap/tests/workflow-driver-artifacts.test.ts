@@ -269,7 +269,7 @@ describe("workflow driver — 产物发布（artifact.file）", () => {
     });
   });
 
-  it("路径是工作区相对的，子目录与反斜杠都归一成正斜杠出处", async () => {
+  it("工作区相对路径的点段归一后保留子目录出处", async () => {
     await mkdir(join(workspace, "a", "b"), { recursive: true });
     await writeFile(join(workspace, "a", "b", "note.txt"), "hi", "utf8");
     const { store } = fakeArtifactStore();

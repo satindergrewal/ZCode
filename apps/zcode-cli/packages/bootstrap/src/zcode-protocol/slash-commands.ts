@@ -40,6 +40,7 @@ export async function listProtocolSlashCommands(
 
   return [
     ...builtins,
+    ...APP_PROTOCOL_APP_ONLY_BUILTIN_SLASH_COMMANDS,
     ...customCommands
       .filter((command) => !command.disableNonInteractive)
       .filter((command) => !isReservedZCodeSlashCommandName(command.name))
@@ -66,5 +67,5 @@ function listAppProtocolBuiltinSlashCommands(): ZCodeSlashCommand[] {
       },
     ];
   });
-  return [...sharedBuiltins, ...APP_PROTOCOL_APP_ONLY_BUILTIN_SLASH_COMMANDS];
+  return sharedBuiltins;
 }

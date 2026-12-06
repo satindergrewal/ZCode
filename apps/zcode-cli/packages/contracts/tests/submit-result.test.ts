@@ -36,7 +36,6 @@ describe("submit_result contracts", () => {
     expect(SubmitResultInputJsonSchema.type).toBe("object");
     // result is unconstrained JSON: its sub-schema carries no type constraints.
     const resultSchema = (SubmitResultInputJsonSchema.properties as Record<string, unknown>).result;
-    expect(resultSchema).toBeDefined();
     expect((resultSchema as Record<string, unknown>).type).toBeUndefined();
     expect(SubmitResultInputJsonSchema.additionalProperties).toBe(false);
   });

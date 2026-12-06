@@ -1,4 +1,4 @@
-/* oxlint-disable eslint(max-lines) -- Browser Plugin, Chrome data import, and data clearing share one platform state machine; splitting it would widen the pending/failure cleanup boundary. */
+/* oxlint-disable eslint(max-lines) -- Browser Plugin、Chrome 数据导入与清理共享同一平台状态机，拆分会扩大 pending/失败回收边界。 */
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { LoaderCircle } from "lucide-react";
 import type { ChromeBrowserDataImportResult } from "@zcode/shared";
@@ -17,14 +17,15 @@ import { Switch } from "@/components/ui/switch.js";
 import { toast } from "@/components/ui/toast.js";
 import { usePlatform } from "@/hooks/usePlatform.js";
 import { useServices } from "@/hooks/useServices.js";
-import { useZCodeSessionService } from "@/hooks/useZCodeSessionService.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { invalidateDeferredDraftSessionForSkillChange } from "@/lib/zcodeDraftSkillInvalidation.js";
 import { logger } from "@/logger.js";
 import { startUserAction } from "@/lib/userActionTelemetry.js";
 import { SettingsGroupCard, SettingsRow } from "@/settings/SettingsPageParts.js";
+import { FileTreeHtmlOpenSetting } from "@/settings/FileTreeHtmlOpenSetting.js";
 import { usePluginManagementStore } from "@/store/pluginManagementStore.js";
 import { useSkillStore } from "@/store/skillStore.js";
+import { clearBrowserRecentVisits } from "@/store/browserRecentVisitsStore.js";
 import { formatImportSummary } from "./browserImportSummary.js";
 
 const OFFICIAL_BROWSER_USE_PLUGIN_ID = "browser-use@zcode-plugins-official";
@@ -82,11 +83,6 @@ export function BrowserSettingsSection({
   const { intl } = useZCodeIntl();
   const platform = usePlatform();
   const { pluginManagementService, skillsService } = useServices();
-  const zcodeSessionService = useZCodeSessionService(
-    workspacePath ?? undefined,
-    undefined,
-    workspaceIdentity,
-  );
   const browserUsePlugin = usePluginManagementStore((state) =>
     state.plugins.find((plugin) => plugin.id === OFFICIAL_BROWSER_USE_PLUGIN_ID),
   );
@@ -120,7 +116,6 @@ export function BrowserSettingsSection({
 
   const refreshAfterPluginChange = useCallback(async () => {
     await invalidateDeferredDraftSessionForSkillChange({
-      zcodeSessionService,
       workspacePath,
       workspaceIdentity: normalizedWorkspaceIdentity ?? undefined,
       reason: "settings-browser-use-plugin-enabled",
@@ -139,7 +134,6 @@ export function BrowserSettingsSection({
     skillStoreWorkspacePath,
     skillsService,
     workspacePath,
-    zcodeSessionService,
   ]);
 
   const handleBrowserEnabledChange = useCallback(
@@ -193,7 +187,7 @@ export function BrowserSettingsSection({
       });
     } catch (error) {
       trace.fail({ failureStage: "browser_data_import" });
-      logger.error("[browser-settings] Failed to import Chrome data", {
+      logger.error("[browser-settings] 导入 Chrome 数据失败", {
         error: error instanceof Error ? error.message : String(error),
       });
       toast(intl.formatMessage({ id: "settings.browser.import.failed" }));
@@ -213,6 +207,7 @@ export function BrowserSettingsSection({
       });
       try {
         const result = await platform.clearEmbeddedBrowserData(mode);
+        if (result.success && mode === "all") clearBrowserRecentVisits();
         trace.complete({ resultSource: "platform_result" });
         toast(
           intl.formatMessage({
@@ -225,7 +220,7 @@ export function BrowserSettingsSection({
         );
       } catch (error) {
         trace.fail({ failureStage: "browser_data_clear" });
-        logger.error("[browser-settings] Failed to clear built-in browser data", {
+        logger.error("[browser-settings] 清理内置浏览器数据失败", {
           error: error instanceof Error ? error.message : String(error),
           mode,
         });
@@ -247,6 +242,7 @@ export function BrowserSettingsSection({
       <section className="space-y-3">
         <SettingsGroupCard>
           <SettingsRow
+            searchId="settings.browser.control.title"
             label={intl.formatMessage({ id: "settings.browser.control.title" })}
             description={intl.formatMessage({
               id: "settings.browser.control.description",
@@ -267,13 +263,12 @@ export function BrowserSettingsSection({
               ) : undefined
             }
           />
-          {/* Importing sign-in state is a companion action to enabling built-in
-              browser control; the same card expresses that ordering with the switch.
-              Destructive clear actions stay in the "Browser Data" group.
-              The Windows App-Bound import path is not enabled yet; hide the entry
-              but keep the underlying implementation and cleanup ability.*/}
+          {/* 导入登录状态是“开启内置浏览器控制”之后的配套动作，与开关同卡片表达先后关系；
+              清除类破坏性操作仍留在“浏览器数据”分组。
+              Windows App-Bound 导入链路暂未开放，先隐藏入口但保留底层实现和清理能力。*/}
           {!isWindowsDesktop ? (
             <SettingsRow
+              searchId="settings.browser.import.title"
               label={intl.formatMessage({ id: "settings.browser.import.title" })}
               description={intl.formatMessage({
                 id: "settings.browser.import.description",
@@ -300,7 +295,19 @@ export function BrowserSettingsSection({
         </SettingsGroupCard>
       </section>
 
-      {/* Certificate policy is only configurable on desktop with the built-in browser; main applies it to the Session at startup and it requires a restart. */}
+      {/* 文件树 HTML 打开方式只在桌面端有内置浏览器时有意义。 */}
+      {isDesktop ? (
+        <section className="space-y-3">
+          <div className="text-ui-base font-medium text-foreground-subtle">
+            {intl.formatMessage({ id: "settings.browser.open.section" })}
+          </div>
+          <SettingsGroupCard>
+            <FileTreeHtmlOpenSetting />
+          </SettingsGroupCard>
+        </section>
+      ) : null}
+
+      {/* 证书策略只在桌面端有内置浏览器时可配；改动由 main 在启动时装到 Session，需重启生效。 */}
       {isDesktop ? (
         <section className="space-y-3">
           <div className="text-ui-base font-medium text-foreground-subtle">
@@ -308,6 +315,7 @@ export function BrowserSettingsSection({
           </div>
           <SettingsGroupCard>
             <SettingsRow
+              searchId="settings.embeddedBrowserAllowInsecureCertificates"
               label={intl.formatMessage({
                 id: "settings.embeddedBrowserAllowInsecureCertificates",
               })}
@@ -341,6 +349,7 @@ export function BrowserSettingsSection({
         ) : null}
         <SettingsGroupCard>
           <SettingsRow
+            searchId="settings.browser.clearCache.title"
             label={intl.formatMessage({
               id: "settings.browser.clearCache.title",
             })}
@@ -361,6 +370,7 @@ export function BrowserSettingsSection({
             }
           />
           <SettingsRow
+            searchId="settings.browser.clearAll.title"
             label={intl.formatMessage({
               id: "settings.browser.clearAll.title",
             })}

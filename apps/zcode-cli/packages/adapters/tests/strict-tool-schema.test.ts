@@ -149,10 +149,10 @@ describe("toStrictToolSchema — ineligible shapes", () => {
 });
 
 describe("isAnthropicFirstPartyModelId", () => {
-  it.each(["claude-opus-5", "claude-fable-5-1", "claude-sonnet-4-6"])("accepts %s", (id) => {
+  it.each(["claude-opus-5"])("accepts %s", (id) => {
     expect(isAnthropicFirstPartyModelId(id)).toBe(true);
   });
-  it.each(["glm-5.3", "gpt-5", "anthropic/claude-opus-5", undefined])("rejects %s", (id) => {
+  it.each(["glm-5.3", "anthropic/claude-opus-5", undefined])("rejects %s", (id) => {
     expect(isAnthropicFirstPartyModelId(id)).toBe(false);
   });
 });

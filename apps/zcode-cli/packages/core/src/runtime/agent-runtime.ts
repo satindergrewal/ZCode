@@ -1,10 +1,17 @@
 import {
+  createBorrowedSubagentMcpAccess,
+  isBorrowedMcpPort,
+} from "../subagent/borrowed-mcp-port.js";
+import { createMcpSession, type McpSession } from "../mcp/runtime/session.js";
+import { configureOffPeakRuntime, controlOffPeakRuntime } from "./off-peak/runtime.js";
+import {
   createTurnAgentDefinitions,
   createAgentDefinitionsReader,
   type GetAgentDefinitions,
 } from "../subagent/definitions.js";
 import { DEFAULT_ZCODE_MODEL_CONTEXT_BUDGET_STRATEGY, resolveExecutionState } from "@zcode/shared";
 import type { BackgroundBashOutputResult } from "@zcode/shared";
+import type { ModelRequestSessionFeature } from "@zcode/contracts";
 import {
   createDenyPermissionBroker,
   createRootTraceContext,
@@ -44,7 +51,6 @@ import type {
   FileSystemPort,
   ImageProcessorPort,
   PdfDocumentPort,
-  McpConnectionSnapshot,
   SkillLoadOutcome,
   SkillPort,
   McpPort,
@@ -69,6 +75,7 @@ import type {
   ContextSourceSnapshot,
   ExecutionShellSelection,
   HookRunner,
+  PendingInputEditLock,
   TurnId,
 } from "./deps.js";
 import { installAgentRuntimeMethods } from "./methods/index.js";
@@ -89,6 +96,10 @@ import type {
   RuntimeBackgroundStopResult,
 } from "./methods/background.js";
 import { initializeRuntimeTooling } from "./helpers/runtime-tools.js";
+import {
+  createTotalTokensBudgetState,
+  type TotalTokensBudgetState,
+} from "./helpers/total-tokens-budget.js";
 import {
   resolveInitialDynamicWorkflowToolsActivated,
   type DynamicWorkflowActivationSource,
@@ -126,9 +137,17 @@ import type {
   WorkspaceFileRewindApplyResult,
   WorkspaceFileRewindPreview,
   WorkspaceForkResult,
+  EditPendingInputOptions,
+  EditPendingInputResult,
+  LockPendingInputEditResult,
+  McpStartupPolicy,
 } from "./types.js";
 import type { AgentRuntimeInternal } from "./internal.js";
 import { InMemoryRuntimeTaskRegistry, type RuntimeTaskRegistry } from "../runtime-task/registry.js";
+import type { WorkflowBlockedReminderClock } from "../runtime-task/workflow-blocked-reminder.js";
+import type { BackgroundSubagentStallClock } from "../subagent/background-stall.js";
+import { createWorkflowBlockedReminder } from "./methods/dynamic-workflow-blocked-reminder.js";
+import { createSubagentStallReminder } from "./methods/subagent-stall-reminder.js";
 import { createMemoryRecallState } from "../memory/recall/index.js";
 import type { MemoryRecallState } from "../memory/recall/index.js";
 import type { ChildClientPortsContext, ClientFacingPorts } from "./helpers/child-client-ports.js";
@@ -141,8 +160,21 @@ import type { WorkspaceHookRuntimeAdmissionPort } from "../hooks/workspace-hook-
 import { disposeNodeReplSession } from "../tool/handlers/node-repl.js";
 import { cloneModelSelection } from "./model-selection.js";
 
+/** session 启动时本 caller 等待 OAuth 授权的上限；授权事务本身继续存活。 */
+const MCP_SESSION_OAUTH_WAIT_MS = 15_000;
+/** child 创建时等待范围内仍在连接的 server 的上限。 */
+const MCP_CHILD_SERVER_WAIT_MS = 30_000;
+
 // oxlint-disable typescript-eslint/no-unsafe-declaration-merging
 export class AgentRuntime {
+  controlOffPeakExecution(
+    input: import("@zcode/shared").OffPeakControlParams,
+  ): Promise<import("@zcode/shared").OffPeakControlResult> {
+    return controlOffPeakRuntime(
+      this as unknown as import("./internal.js").AgentRuntimeInternal,
+      input,
+    );
+  }
   private sessionId: SessionId;
   private turnNumber: number;
   private config: AgentRuntimeConfig;
@@ -164,6 +196,7 @@ export class AgentRuntime {
   private modelFactory: AgentRuntimeDeps["modelFactory"];
   private modelIoDir?: string;
   private providerRuntimeHeadersPort?: AgentRuntimeDeps["providerRuntimeHeadersPort"];
+  private readReplyLanguage?: AgentRuntimeDeps["readReplyLanguage"];
   private browserControlPort?: AgentRuntimeDeps["browserControlPort"];
   /** Model-request admission port; travels into the call context with every model request. */
   private modelRequestAdmission?: AgentRuntimeDeps["modelRequestAdmission"];
@@ -171,9 +204,13 @@ export class AgentRuntime {
   private messageHistory: MessageHistory;
   private readFileState: ReadFileStateMap;
   private cachedTools: ModelToolContract[] | null = null;
+  private sessionControlKind: "cli" | "app" | undefined;
   /** launch.md "On demand: activation": onDemand sessions are born false; `activateDynamicWorkflowTools` flips them to true. */
   private dynamicWorkflowToolsActivated: boolean;
   private dynamicWorkflowActivationSource?: DynamicWorkflowActivationSource;
+  /** docs/design/v2/model/session-features-header.md：本会话用过的能力标签，出生为空。 */
+  private sessionFeatures = new Set<ModelRequestSessionFeature>();
+  private sessionFeaturesWrite: Promise<void> = Promise.resolve();
   private contextBuilder: ContextBuilder | null = null;
   private contextInitialized = false;
   private contextSourceSnapshot?: ContextSourceSnapshot;
@@ -188,13 +225,22 @@ export class AgentRuntime {
   private contextSourcePort?: ContextSourcePort;
   private skillPort?: SkillPort;
   private mcpPort?: McpPort;
-  private mcpStartupPromise?: Promise<McpConnectionSnapshot>;
+  private mcpSession?: McpSession;
+  private mcpStartupPolicy: McpStartupPolicy;
+  private mcpTrustAdmissionRead = false;
   private residencyBlockingWorkCount = 0;
-  private mcpInitialized = false;
-  private mcpToolsRegistered = false;
+  private readonly residencyBlockingWork = new Set<Promise<unknown>>();
+  private ownedWorkClose?: Promise<void>;
+  private readonly shutdownController = new AbortController();
+  private resourceClose?: Promise<void>;
+  private retirement?: Promise<void>;
+  private readonly workChanged = new Set<() => void>();
   private registeredMcpToolNames?: string[];
+  private readonly offeredMcpTools = new Map<string, string>();
+  private mcpServerWaitDeclared = false;
+  private readonly mcpPendingToolWaitByResponse = new Map<string, number>();
+  private readonly mcpPendingToolWaitExhausted = new Map<string, string>();
   private mcpToolsSignature?: string;
-  private mcpToolListRevision?: number;
   private subagentPort?: SubagentPort;
   private readonly getAgentDefinitions: GetAgentDefinitions;
   private readonly prepareAgentDefinitions: ReturnType<
@@ -203,6 +249,9 @@ export class AgentRuntime {
   private dynamicWorkflowRunPort?: DynamicWorkflowRunPort;
   private modelCatalogPort?: ModelCatalogPort;
   private runtimeTaskRegistry: RuntimeTaskRegistry;
+  // 「run 还欠着决定、主代理闲着」的提醒钟；由命令队列的忙 / 闲沿驱动，beginShutdown 停掉。
+  private workflowBlockedReminder: WorkflowBlockedReminderClock;
+  private subagentStallReminder?: BackgroundSubagentStallClock;
   private branchGeneration = 0;
   private artifactStore?: ToolArtifactStorePort;
   private executionPort?: ExecutionPort;
@@ -215,6 +264,8 @@ export class AgentRuntime {
   private sessionStore?: SessionStorePort;
   private sessionPersisted = false;
   private needsPlanModeExitReminder = false;
+  private pendingPreviousRuntimeAgentNotice?: string;
+  private transcriptAgentOutputFiles = new Map<string, string>();
   private latestConversationMessageId?: MessageId;
   private latestAssistantMessageId?: MessageId;
   private latestAssistantTurnId?: TurnId;
@@ -224,9 +275,9 @@ export class AgentRuntime {
     totalCacheReadTokens: 0,
     totalCacheWriteTokens: 0,
   };
+  private totalTokensBudget: TotalTokensBudgetState = createTotalTokensBudgetState();
   private currentTurnFileChanges: RuntimeTurnFileChangeMap = new Map();
   private lastAssistantCompletedAtMs?: number;
-  private lastEmittedLocalDate?: string;
   private autoCompactConsecutiveFailures = 0;
   private runtimeCommandQueue: RuntimeCommandQueue;
   private runtimeCommandDrainActive = false;
@@ -238,6 +289,8 @@ export class AgentRuntime {
   private pendingInputSequence = 0;
   /** sendQueuedNow reservation; lives only in this CLI process, preventing duplicate promotion across drains/ends. */
   private pendingInputReservations = new Map<string, string>();
+  /** Composer-edit freeze locks; live only inside the current CLI process and are exclusive with reservations. */
+  private pendingInputEditLocks = new Map<string, PendingInputEditLock>();
   // v4 setAutoDrain: when false, queued input is not auto-consumed
   // (no continuation on turn-stop, no drain between roundtrips) and held for explicit consumption.
   private queueAutoDrain = true;
@@ -248,6 +301,7 @@ export class AgentRuntime {
   private backgroundTaskNotificationsSealed = false;
   private backgroundTaskNotificationSealReason?: "subagent_terminal" | "subagent_cancelled";
   private pendingModelChangeTimeline?: PendingModelChangeTimeline;
+  private pendingWorktreeCreation?: import("@zcode/contracts").WorktreeCreationFact;
   private sessionStartHookRan = false;
   private sessionTitleGenerationAttempted = false;
   private agentTelemetry: RuntimeTelemetryFacade;
@@ -257,10 +311,10 @@ export class AgentRuntime {
     this.sessionId = sessionId;
     this.turnNumber = 0;
     // 3.12.2: accept legacy from old hosts/internal callers, but this version's Runtime, logs, and subagents use preflight only.
-    this.config = projectPersistentAgentMemoryTools({
+    this.config = {
       ...config,
       modelContextBudgetStrategy: DEFAULT_ZCODE_MODEL_CONTEXT_BUDGET_STRATEGY,
-    });
+    };
     Object.assign(this.config, resolveExecutionState(config));
     const definitions = createTurnAgentDefinitions(
       deps.getAgentDefinitions ??
@@ -269,7 +323,10 @@ export class AgentRuntime {
         }),
       deps.loadAgentDefinitions,
     );
-    this.getAgentDefinitions = definitions.get;
+    // Host 每轮加载的快照会替代启动配置；在统一读取出口补齐 Memory 工具，
+    // 避免子 Agent 有持久记忆提示却没有 Write/Edit，也不回写原始配置。
+    this.getAgentDefinitions = () =>
+      projectPersistentAgentMemoryTools(definitions.get(), this.config.memory);
     this.prepareAgentDefinitions = definitions.prepare;
     this.agentTelemetry = new RuntimeTelemetryFacade({
       agentName: config.agentName,
@@ -305,12 +362,18 @@ export class AgentRuntime {
     this.modelFactory = deps.modelFactory;
     this.modelIoDir = deps.modelIoDir;
     this.providerRuntimeHeadersPort = deps.providerRuntimeHeadersPort;
+    this.readReplyLanguage = deps.readReplyLanguage;
     this.browserControlPort = deps.browserControlPort;
     this.modelRequestAdmission = deps.modelRequestAdmission;
+    configureOffPeakRuntime(
+      this as unknown as import("./internal.js").AgentRuntimeInternal,
+      deps.onOffPeakLifecycleEvent,
+    );
     // A missing legacy selection must not block history recovery; do not mint a default model here.
     this.sessionModelSelection =
       config.modelSelection && cloneModelSelection(config.modelSelection);
-    this.messageHistory = new MessageHistoryImpl();
+    // 条目时间与静默提醒的判定读同一个时钟（meta-user-context.md「Silent-turn reminder」）。
+    this.messageHistory = new MessageHistoryImpl(() => this.now().getTime());
     this.readFileState = new Map();
     this.memoryRecallState = createMemoryRecallState();
     this.runtimeCommandQueue = createRuntimeCommandQueue();
@@ -318,8 +381,11 @@ export class AgentRuntime {
     this.contextSourcePort = deps.contextSourcePort;
     this.skillPort = deps.skillPort;
     this.mcpPort = deps.mcpPort;
+    this.mcpStartupPolicy = deps.mcpStartupPolicy ?? "blocking";
     this.runtimeTaskRegistry = deps.runtimeTaskRegistry ?? new InMemoryRuntimeTaskRegistry();
     this.runtimeTaskRegistry.setActiveBranchGeneration?.(this.branchGeneration);
+    this.workflowBlockedReminder = createWorkflowBlockedReminder(runtime);
+    this.subagentStallReminder = createSubagentStallReminder(runtime);
     this.artifactStore = deps.artifactStore;
     this.executionPort = deps.executionPort;
     this.fileSystemPort = deps.fileSystemPort;
@@ -343,7 +409,111 @@ export class AgentRuntime {
       runtime.initializeMessageHistoryFromContext(this.contextBuilder, this.rootTraceContext);
       this.contextInitialized = true;
     }
+    if (deps.mcpPort)
+      this.mcpSession = createMcpSession({
+        port: deps.mcpPort,
+        borrowed: isBorrowedMcpPort(deps.mcpPort),
+        configuration: config.mcp,
+        source: deps.mcpConfigurationSource,
+        catalog: runtime.isRemoteWorkspace() ? undefined : deps.mcpToolCatalogPort,
+        connectOptions: {
+          // 会话关闭只取消本会话的 MCP 等待与调用，共享连接仍由 pool 与其余 lease 持有。
+          signal: this.shutdownSignal,
+          oauthAuthorizationTimeoutMs: MCP_SESSION_OAUTH_WAIT_MS,
+          trace: this.rootTraceContext,
+          workingDirectory: this.workingDirectory,
+          workspaceIdentity: config.workspaceIdentity?.toString(),
+          ...(config.workspaceKey ? { workspaceKey: config.workspaceKey } : {}),
+        },
+        logger: this.logger,
+        trackStartup: (promise) => runtime.trackResidencyBlockingWork(promise),
+      });
     runtime.startMcpStartup(this.rootTraceContext);
+  }
+
+  get shutdownSignal(): AbortSignal {
+    return this.shutdownController.signal;
+  }
+
+  /** 观察原有后台所有者的完成事件；是否空闲仍只由 hasResidencyBlockingWork 判定。 */
+  onResidencyWorkChanged(notify: () => void): () => void {
+    this.workChanged.add(notify);
+    const removeTaskListener = this.runtimeTaskRegistry.subscribe?.(notify);
+    const removeEventListener = this.subscribeEvents({ onSessionEvent: notify });
+    return () => {
+      this.workChanged.delete(notify);
+      removeTaskListener?.();
+      removeEventListener();
+    };
+  }
+
+  /** child 不再接收执行，但既有后台工作可以自然结束；释放完成后 owner 才能移除引用。 */
+  retire(): Promise<void> {
+    this.beginShutdown();
+    this.retirement ??= (async () => {
+      await this.drainMemoryExtractions(null);
+      while (this.residencyBlockingWork.size > 0 || this.hasRunningBackgroundTasks()) {
+        // 先订阅再检查/等待，避免 ledger 或 task 恰好归零时丢掉唯一一次通知。
+        const changed = Promise.withResolvers<void>();
+        const notify = () => changed.resolve();
+        const unsubscribe = this.runtimeTaskRegistry.subscribe?.(notify);
+        this.workChanged.add(notify);
+        try {
+          if (this.residencyBlockingWork.size > 0 || this.hasRunningBackgroundTasks())
+            await changed.promise;
+        } finally {
+          unsubscribe?.();
+          this.workChanged.delete(notify);
+        }
+      }
+      await this.sessionFeaturesWrite;
+      await this.releaseRuntimeResources();
+    })();
+    return this.retirement;
+  }
+
+  /** 强制停止所属工作；与自然释放共用资源关闭 flight，失败只重试仍未释放的资源。 */
+  async close(): Promise<void> {
+    const work = await Promise.allSettled([this.closeOwnedWork()]);
+    const resources = await Promise.allSettled([this.releaseRuntimeResources()]);
+    const errors = [...work, ...resources].flatMap((result) =>
+      result.status === "rejected" ? [result.reason] : [],
+    );
+    if (errors.length) throw new AggregateError(errors, "Runtime cleanup failed");
+  }
+
+  private releaseRuntimeResources(): Promise<void> {
+    this.resourceClose ??= this.closeBrowserSession().catch((error) => {
+      this.resourceClose = undefined;
+      throw error;
+    });
+    return this.resourceClose;
+  }
+
+  closeOwnedWork(): Promise<void> {
+    this.beginShutdown();
+    this.stopActiveForegroundExecution({ reason: "session_closed" });
+    this.ownedWorkClose ??= (async () => {
+      const results = await Promise.allSettled([
+        this.subagentPort?.close?.(),
+        this.cancelRunningRuntimeBackgroundTasks({ reason: "session_closed" }),
+        this.drainMemoryExtractions(null),
+      ]);
+      // 既有 ledger 还包含 title、MCP startup、工具 part 和 turn 收尾；关闭不能只观察计数。
+      while (this.residencyBlockingWork.size > 0) {
+        await Promise.allSettled(this.residencyBlockingWork);
+      }
+      await this.sessionFeaturesWrite;
+      const errors = results.flatMap((result) =>
+        result.status === "rejected" ? [result.reason] : [],
+      );
+      if (errors.length) throw new AggregateError(errors, "Session owned work cleanup failed");
+    })().catch((error) => {
+      // 子 owner 保留失败句柄；重试必须重新进入它，而不是永久返回旧 rejection。
+      this.ownedWorkClose = undefined;
+      throw error;
+    });
+    return this.ownedWorkClose;
   }
 
   async closeBrowserSession(): Promise<void> {
@@ -355,38 +525,112 @@ export class AgentRuntime {
         traceContext: this.rootTraceContext,
       });
     } catch (error) {
-      // A browser-backend cleanup failure must not block the main shutdown of execution/MCP/session store.
+      // Owners close resources in parallel; propagate the failure here so the lifecycle never
+      // treats an unreleased browser as safely shut down.
       this.logger?.warn("Browser session cleanup failed", {
         error: error instanceof Error ? error.message : String(error),
         event: "browser.session_cleanup.failed",
       });
+      throw error;
     }
+  }
+
+  /**
+   * child 只借用创建时的范围；不能把继承的配置重新提交给父连接 owner。
+   * 只等待范围内仍在连接的 server：修复前每个 child 都等父会话全部 MCP 启动完成，
+   * 一个无关的慢 server 会拖住所有 subagent / workflow child。
+   * `waitFor` 可比借用范围大（子 agent 的 tools 引用的 server 也要等），借用范围仍只认 scoped。
+   */
+  async createChildMcpAccess(
+    scopedServerNames?: readonly string[],
+    deniedServerNames?: ReadonlySet<string>,
+    options: { waitFor?: readonly string[] } = {},
+  ) {
+    const port = this.mcpPort;
+    const waitFor = options.waitFor ?? scopedServerNames;
+    if (port && waitFor?.length) {
+      const snapshot = port.getToolSnapshot();
+      await Promise.all(
+        waitFor
+          .filter((name) => snapshot[name]?.status.status === "connecting")
+          .map((name) => port.waitForServer?.(name, { timeoutMs: MCP_CHILD_SERVER_WAIT_MS })),
+      );
+    }
+    const view = this.mcpSession?.read();
+    if (!this.mcpPort || !view || view.configuration.enabled === false)
+      return {
+        config: { enabled: false },
+        deps: { mcpPort: undefined },
+        snapshot: undefined,
+        parentSnapshot: undefined,
+      };
+    const parentSnapshot = {
+      statuses: Object.fromEntries(
+        Object.entries(view.servers).map(([name, row]) => [name, row.status]),
+      ),
+      tools: view.tools.filter((tool) => !tool.catalogOnly),
+    };
+    const borrowed = createBorrowedSubagentMcpAccess(
+      this.mcpPort,
+      parentSnapshot,
+      scopedServerNames,
+      deniedServerNames,
+    );
+    return {
+      config: {
+        ...view.configuration,
+        // 未提供配置表示借用外部端口；转成空 map 会误撤销其已有目录。
+        servers:
+          view.configuration.servers === undefined
+            ? undefined
+            : Object.fromEntries(
+                Object.entries(view.configuration.servers).filter(
+                  ([name]) => borrowed.snapshot.statuses[name]?.status === "connected",
+                ),
+              ),
+      },
+      // 借用端口自带标记，child runtime 据此跳过配置订阅与连接生命周期。
+      deps: { mcpPort: borrowed.port },
+      snapshot: borrowed.snapshot,
+      parentSnapshot,
+    };
   }
 
   beginShutdown(): void {
     // ExecutionPort.close() settles background Bash as cancelled; if the teardown terminal event were allowed to
     // wake the model, it would race the session store closing right after.
     this.shuttingDown = true;
+    this.shutdownController.abort(new Error("Session runtime closed"));
+    this.mcpSession?.close();
+    // Same reasoning: the session is closing, so reminder timers must not fire another turn.
+    this.workflowBlockedReminder.stop();
+    this.subagentStallReminder?.dispose();
     // The process outlives a single closed session,
     // so this runtime's Extraction must be terminated, not merely abandoned after a timeout.
     this.memoryExtractionScheduler?.shutdown();
+    this.memoryRecallPrefetch?.abortController.abort();
   }
 }
 
 export interface AgentRuntime {
   lastPermissionGrantId?: string;
+  retire(): Promise<void>;
+  close(): Promise<void>;
   beginShutdown(): void;
   closeBrowserSession(): Promise<void>;
-  updateConfig(
-    patch: Pick<AgentRuntimeConfig, "mode" | "planEnabled" | "language" | "outputStyle">,
-  ): void;
+  closeOwnedWork(): Promise<void>;
+  updateConfig(patch: Pick<AgentRuntimeConfig, "mode" | "planEnabled" | "outputStyle">): void;
   initializeSessionShellEnvironmentIfNeeded(
     selection: ExecutionShellSelection | (() => ExecutionShellSelection),
   ): boolean;
   getSessionShellSelection(): ExecutionShellSelection | undefined;
   getMode(): CollaborationMode;
   getPlanEnabled(): boolean;
-  grantPermissionFullAccess(interactionId: string, signal?: AbortSignal): Promise<string>;
+  grantPermissionMode(
+    interactionId: string,
+    mode: "guarded" | "yolo",
+    signal?: AbortSignal,
+  ): Promise<string>;
   setExecutionState(
     input: { mode?: string; planEnabled?: boolean },
     traceContext?: TraceContext,
@@ -423,6 +667,11 @@ export interface AgentRuntime {
     toModel: ModelSelection;
     toModelLabel: string;
   }): void;
+  /**
+   * 受管 worktree 新建会话：记录 "已创建 worktree"，首轮持久化会话后、TurnStarted 之前
+   * 写成 timeline part 并发出 WorktreeCreated（docs/git/worktree.md §6.6.4）。只记录一次。
+   */
+  recordPendingWorktreeCreation(fact: import("@zcode/contracts").WorktreeCreationFact): void;
   getActiveTurnInfo(): ActiveTurnInfo | undefined;
   admitPrompt(
     input: string,
@@ -483,12 +732,22 @@ export interface AgentRuntime {
     reservationId: string;
     traceContext?: TraceContext;
   }): Promise<boolean>;
-  /** v4 queue single-item edit: replace a queued input's text by pendingInputId, in place. */
-  editPendingInputById(options: {
+  /** v4 queue single-item edit: replace a queued input's text by pendingInputId, in place, releasing its edit lock. */
+  editPendingInputById(options: EditPendingInputOptions & { traceContext?: TraceContext }): Promise<
+    EditPendingInputResult
+  >;
+  /** Composer-edit freeze: applies only to queued items neither reserved nor locked by another editor. */
+  lockPendingInputEdit(options: {
     pendingInputId: string;
-    newText: string;
+    editLock: PendingInputEditLock;
+    traceContext?: TraceContext;
+  }): Promise<LockPendingInputEditResult>;
+  /** Releases the edit lock (initiator cancel, refresh self-healing, or manual release from any end); false when absent. */
+  releasePendingInputEdit(options: {
+    pendingInputId: string;
     traceContext?: TraceContext;
   }): Promise<boolean>;
+  getPendingInputEditLock(pendingInputId: string): PendingInputEditLock | undefined;
   /** v4 queue reorder: move pendingInputId before beforePendingInputId (null = tail). */
   reorderPendingInput(options: {
     pendingInputId: string;
@@ -531,6 +790,19 @@ export interface AgentRuntime {
   invalidateToolCache(): void;
   getToolExecutor(): ToolExecutor;
   subscribeEvents(sink: SessionEventSink): () => void;
+  /**
+   * context 组成（docs/design/v2/model/context-composition.md）：有效的请求组成且模型相同时返回它，
+   * 否则按所查模型预演下一个请求。预演不落库、不写历史；没有可用模型时为 null。
+   */
+  getContextComposition(
+    input?: import("./context-composition/query.js").ContextCompositionQuery,
+  ): Promise<import("./context-composition/state.js").ContextCompositionMeasurement | null>;
+  /** 组成变更时同步调用；合并与修订号由订阅方（bootstrap tracker）负责。 */
+  subscribeContextCompositionChanged(
+    listener: import("./context-composition/state.js").ContextCompositionChangeListener,
+  ): () => void;
+  /** 会话外部改了会影响组成的状态（换模型）：最近一次请求组成作废并通知。 */
+  markContextCompositionChanged(): void;
   /** Bootstrap-owned lifecycle producers append only validated session events through this durable path. */
   appendEvent(event: SessionEvent, traceContext: TraceContext): Promise<void>;
   /**
@@ -581,6 +853,14 @@ export interface AgentRuntime {
     source: DynamicWorkflowActivationSource;
     traceContext?: TraceContext;
   }): Promise<boolean>;
+  /**
+   * 记录本会话用过一项能力（docs/design/v2/model/session-features-header.md）。只增不减，
+   * 已有时 no-op 返回 false；此后的模型请求在 `x-zcode-session-features` 中带上它。
+   */
+  recordSessionFeature(input: {
+    feature: ModelRequestSessionFeature;
+    traceContext?: TraceContext;
+  }): boolean;
   trackResumedDynamicWorkflowRun(input: {
     runId: string;
     toolCallId?: string;
@@ -647,7 +927,7 @@ export interface AgentRuntime {
     options: RuntimeBackgroundStopOptions,
   ): Promise<RuntimeBackgroundStopResult>;
   cancelRunningRuntimeBackgroundTasks(input: {
-    reason: "subagent_cancelled";
+    reason: "subagent_cancelled" | "session_closed";
     traceContext?: TraceContext;
   }): Promise<void>;
   sealBackgroundTaskNotifications(input: {

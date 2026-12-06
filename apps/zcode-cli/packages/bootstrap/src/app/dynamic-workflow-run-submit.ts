@@ -61,6 +61,7 @@ import { createWorkflowRunControl } from "./workflow-run-control.js";
  // * bound computed from the live concurrency probe (resume keeps the caps recorded in journal, not this).
  */
 export interface DynamicWorkflowRunEntryContext {
+  assertOpen(): void;
   deps: DynamicWorkflowRunServiceDeps;
   runs: Map<string, RunRegistryEntry>;
   escalations: WorkflowEscalationRegistry;
@@ -371,6 +372,8 @@ function startNewRun(ctx: DynamicWorkflowRunEntryContext, input: StartNewRunInpu
     // The real settlement promise replaces this below; a placeholder keeps types happy (synchronously visible).
     settlement: Promise.resolve<RunSettlement>({ status: "stopped", reason: "user" }),
   };
+  // amend/resume 可能已经跨过 await；关闭后禁止在旧 owner 上登记新引擎。
+  ctx.assertOpen();
   runs.set(runId, entry);
 
   // Fire-and-forget: never await settlement inside submit; the contract is "start and hand back the runId".
@@ -533,6 +536,8 @@ export async function resumeDynamicWorkflowRun(
     ...(resumedPhaseNames === undefined ? {} : { phaseNames: resumedPhaseNames }),
     settlement: Promise.resolve<RunSettlement>({ status: "stopped", reason: "user" }),
   };
+  // amend/resume 可能已经跨过 await；关闭后禁止在旧 owner 上登记新引擎。
+  ctx.assertOpen();
   runs.set(runId, entry);
 
   entry.settlement = ctx.trackSettlement(

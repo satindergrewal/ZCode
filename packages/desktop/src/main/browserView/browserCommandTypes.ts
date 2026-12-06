@@ -16,6 +16,13 @@ export interface ControlledViewWebContents {
    * Wired by browserGuestManager to guest.executeJavaScript(script, true) (userGesture, as element-picker).
    */
   executeJavaScript(script: string): Promise<unknown>;
+  sendInputEvent(event: ControlledViewKeyInputEvent): void;
+}
+
+export interface ControlledViewKeyInputEvent {
+  type: "keyDown" | "keyUp" | "char";
+  keyCode: string;
+  modifiers?: Array<"alt" | "control" | "meta" | "shift">;
 }
 
 export interface ControlledViewCdp {

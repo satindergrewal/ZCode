@@ -1,4 +1,5 @@
-/* eslint-disable max-lines -- channel names and request/response maps must stay centralized; never scatter cross-process channel strings. */
+import type { WebRemoteControlAuthStateChange } from "./web-remote-control.js";
+/* eslint-disable max-lines -- 通信频道和请求响应映射必须集中定义，避免跨进程 channel 字符串散落。 */
 import type {
   ResourceUsageSnapshot,
   LoadCliMcpFromUserDirectoryRequest,
@@ -14,9 +15,12 @@ import type {
   WebRemoteControlReconnectWorkspaceResult,
   WebRemoteControlStartOperationResult,
   WebRemoteControlStatus,
-  WebRemoteControlTaskTarget,
   WebRemoteControlWorkspaceTarget,
 } from "./web-remote-control.js";
+import type {
+  WebRemoteControlRendererActionRequest,
+  WebRemoteControlRendererActionResult,
+} from "#src/web-remote-relay/index.js";
 import type { AppSettings, Locale } from "./protocol.js";
 import type { StorageCleanRequest, StorageCleanResult, StorageUsageSnapshot } from "./storage.js";
 import type {
@@ -32,14 +36,19 @@ import type {
 } from "./rendererActionTrace.js";
 import type { RendererHeapSample } from "./validation.js";
 import type {
+  ExtensionNotificationClick,
+  ExtensionNotificationPayload,
+  NotificationsShowResult,
+} from "#src/extension-host/notifications.js";
+import type {
   CancelPendingRemoteConnectionRequest,
   BindRemoteWorkspaceSessionContextRequest,
-  BotRemoteWorkspaceReconnectedEvent,
   BrowserViewScreenshotSurfacePreparePayload,
   BrowserViewScreenshotSurfaceReadyPayload,
   BrowserViewScreenshotSurfaceReleasePayload,
   BrowserViewCloseTabNotification,
   BrowserViewCloseTabRequest,
+  BrowserViewPromoteDraftTabsRequest,
   BrowserViewResidencyReportPayload,
   BrowserViewResidencyTransitionPayload,
   BrowserViewRestoredTabShell,
@@ -56,6 +65,8 @@ import type {
   EmbeddedBrowserSitePermissionResetRequest,
   EmbeddedBrowserSitePermissionsSnapshot,
   EditorInfo,
+  FileApplicationInfo,
+  FileApplicationTarget,
   CreateTempTextAttachmentRequest,
   CreateTempTextAttachmentResult,
   MaterializeWorkflowArtifactFileRequest,
@@ -63,9 +74,15 @@ import type {
   SaveFileRequest,
   SaveFileResult,
   PrintPageToPdfResult,
+  MicrophoneAccessResetResult,
+  MicrophoneAccessResult,
+  MicrophoneSettingsTarget,
+  CaptureBrowserGuestPageRequest,
+  CaptureBrowserGuestPageResult,
   OpenInEditorOptions,
   PostUpdateReleaseNotesPayload,
   RemoteSessionClosedEvent,
+  RemoteSessionReconnectedEvent,
   SSHConfigAliasOption,
   TaskNotificationPayload,
   WSLDistro,
@@ -84,426 +101,499 @@ import type {
 } from "./cuaAccessibilitySettings.js";
 
 // ============================================================================
-// RPC service channels -- transported via ChannelServer/ChannelClient
+// RPC 服务频道 —— 通过 ChannelServer/ChannelClient 传输
 // ============================================================================
 
-/** RPC service channel names. Match ServiceDescriptor.channelName. */
+/** RPC 服务频道名。与 ServiceDescriptor.channelName 对应。 */
 export const ServiceChannels = {
   File: "file",
   MediaPreview: "media-preview",
   System: "system",
   Terminal: "terminal",
-  /** Git service */
+  /** Git 服务 */
   Git: "git",
-  /** Git checkpoint service */
+  /** Git checkpoint 服务 */
   GitCheckpoint: "git-checkpoint",
   Setting: "setting",
-  /** Credential management (migrated from main IPC to host RPC) */
+  /** 凭据管理（从 main IPC 迁移到 host RPC） */
   Credential: "credential",
-  /** Computer Use Helper macOS permission service */
+  /** Computer Use Helper macOS 权限服务 */
   CuaPermission: "cua-permission",
   /** producer-owned PiP session presentation client */
   CuaPipSession: "cua-pip-session",
-  /** Cross-window broadcast */
+  /** 跨窗口广播 */
   Broadcast: "broadcast",
-  /** ZCode task wrapper service */
+  /** ZCode task wrapper 服务 */
   ZCodeTask: "zcode-task",
-  /** Window Host aggregating workspace/task projections and list write routing */
+  /** 窗口 Host 聚合 workspace/task 投影与列表写路由 */
   WindowController: "window-controller",
-  /** ZCode Protocol agent service */
+  /** ZCode Protocol agent 服务 */
   ZCodeAgent: "zcode-agent",
-  /** ZCode session application service */
+  /** ZCode session 应用服务 */
   ZCodeSession: "zcode-session",
-  /** Conversation share publish/preview and continuation API orchestration */
+  Project: "project",
+  /** 受管 worktree 任务管理（列表、删除、起点、fork 到新 worktree），仅本地桌面 Host。 */
+  ManagedWorktrees: "managed-worktrees",
+  TaskGroups: "task-groups",
+  RemoteProjects: "remote-projects",
+  /** 手机远端 attachment 的窗口目录；原 project 继续属于工作区。 */
+  WindowProject: "window-project",
+  WindowRemoteProjects: "window-remote-projects",
+  WindowProjectChanges: "window-project-changes",
+  /** 会话分享发布、预览与 continuation API 编排 */
   ConversationShare: "conversation-share",
-  /** File system watcher service */
+  /** 文件系统监视服务 */
   FileWatcher: "file-watcher",
-  /** OAuth auth service */
+  /** OAuth 认证服务 */
   OAuth: "oauth",
-  /** Settings read/write facade for the new provider config */
+  /** 新 Provider Config 的设置读写 Facade */
   ProviderSettings: "provider-settings",
-  /** Model selection facade over the new provider registry */
+  /** 新 Provider Registry 的模型选择 Facade */
   ModelSelection: "model-selection",
-  /** Provider provisioning target inside a remote environment */
+  /** 远端 Environment 内部 Provider Provisioning target */
   ProviderProvisioningTarget: "provider-provisioning-target",
-  /** Local usage stats service */
+  /** Source Server 端 workspace 身份解析服务 */
+  SourceServerWorkspace: "source-server-workspace",
+  /** 桌面 Host 的 Source Server 目录与连接管理服务 */
+  SourceServerManagement: "source-server-management",
+  /** 桌面 Host 的数据同步设备状态（按 sourceServerId 记录上次同步结果，仅本机注册） */
+  DeviceSyncState: "device-sync-state",
+  /** 桌面 Host 的数据同步页模型提供商：读取 / 重试 Main 协调器的 Provisioning lane（仅本机注册） */
+  ProviderProvisioningStatus: "provider-provisioning-status",
+  /** 桌面 Host 的扩展门面（docs/plugins/extension-host.md）：贡献表、扩展进程状态、命令、重新加载（仅本机注册） */
+  Extensions: "extensions",
+  /** 桌面 Host 的扩展视图门面（docs/plugins/extension-host.md §8）：视图实例、页面请求与通知、views.open（仅本机注册） */
+  ExtensionViews: "extension-views",
+  /** 桌面 Host 的扩展授权门面（docs/plugins/extension-host.md §17.7）：授予、撤销、授权状态、启用确认、最近操作（仅本机注册） */
+  ExtensionGrants: "extension-grants",
+  /** 本地 usage 统计服务 */
   UsageStats: "usage-stats",
-  /** Coding Plan subscription purchase service */
+  /** Coding Plan 订阅购买服务 */
   CodingPlanSubscription: "coding-plan-subscription",
   ClientConfig: "client-config",
-  /** ZCode client scene config service */
+  /** ZCode 客户端场景配置服务 */
   ClientScenes: "client-scenes",
   CloudContent: "cloud-content",
   MarketingTouch: "marketing-touch",
-  /** Skills management service */
+  /** 桌面 Host 的语音输入：连接 zcode-server ASR（docs/chat/composer-voice-input.md，仅本机 base 连接） */
+  VoiceInput: "voice-input",
+  /** Skills 管理服务 */
   Skills: "skills",
-  /** SSH remote skills sync service */
+  /** SSH 远程 skills 同步服务 */
   SkillSync: "skill-sync",
-  /** SSH remote MCP sync service */
+  /** SSH 远程 MCP 同步服务 */
   McpSync: "mcp-sync",
-  /** SSH remote plugin sync service */
+  /** SSH 远程 plugin 同步服务 */
   PluginSync: "plugin-sync",
-  /** Plugin management service */
+  /** 数据同步：子智能体、命令、钩子共用的用户配置同步通道（按 category 区分，不进手机白名单） */
+  UserConfigSync: "user-config-sync",
+  /** 插件管理服务 */
   Plugins: "plugins",
-  /** Settings plugin management service (consolidated UI platform surface; no direct zcodeAgentService access) */
+  /** 设置页插件管理服务（UI 平台能力面收敛，不再直触 zcodeAgentService） */
   PluginManagement: "plugin-management",
-  /** Plugin UI sandbox bridge: host serves ui:// resources, registers with main, and proxies UI-initiated tool calls */
+  /** 插件 UI 沙箱桥：host 读取 ui:// 资源并向 main 登记、代理 UI 发起的工具调用 */
   PluginUiBridge: "plugin-ui-bridge",
   PluginUiSampling: "plugin-ui-sampling",
   PluginUiAppTools: "plugin-ui-app-tools",
-  /** Subagents management service */
+  /** Subagents 管理服务 */
   Subagents: "subagents",
-  /** Commands management service */
+  /** Commands 管理服务 */
   Commands: "commands",
-  /** Hooks management service */
+  /** Hooks 管理服务 */
   Hooks: "hooks",
-  /** Memory management service */
+  /** Memory 管理服务 */
   Memory: "memory",
-  /** OutputStyle management service */
+  /** OutputStyle 管理服务 */
   OutputStyle: "output-style",
-  /** First-run settings sync service */
+  /** 首次启动设置同步服务 */
   SettingsSync: "settings-sync",
-  /** Bots remote chat control service */
+  /** Bots 远程聊天控制服务 */
   Bots: "bots",
-  /** User feedback ticket service */
+  /** 用户反馈工单服务 */
   Feedback: "feedback",
-  /** Composer attachment staging between host-local and remote runtimes */
+  /** Composer 附件在 host-local 与 remote runtime 之间的预传服务 */
   PromptAttachmentTransfer: "prompt-attachment-transfer",
-  /** Off-peak task service (independent of the automation surface) */
+  /** 闲时任务管理服务（与 automation 服务面独立） */
   OffPeakTask: "off-peak-task",
-  /** Highspeed boost-card extraction and sharing service */
+  /** Highspeed 加速卡抽取与分享服务 */
   HighspeedCard: "highspeed-card",
-  /** Onboarding completion record service (local persistence, uploaded later) */
+  /** Onboarding 完成记录服务（本地持久化，后续上传服务器） */
   OnboardingRecord: "onboarding-record",
 } as const;
 
 export type ServiceChannelName = (typeof ServiceChannels)[keyof typeof ServiceChannels];
 
 // ============================================================================
-// Platform channels -- operations handled only by the desktop main process (Electron IPC)
+// 平台频道 —— 仅 Desktop main 进程能处理的操作（Electron IPC）
 // ============================================================================
 
-/** Electron IPC channel names. preload <-> main only. */
+/** Electron IPC 频道名。仅在 preload ↔ main 之间使用。 */
 export const PlatformChannels = {
-  /** renderer -> main: release a plugin UI sandbox (close ports, remove protocol handler, clear partition) */
+  ExecutePreinstalledToolsCommand: "zcode:preinstalled-tools:command",
+  GetPreinstalledToolsState: "zcode:preinstalled-tools:get-state",
+  PreinstalledToolsState: "zcode:preinstalled-tools:state",
+  /** renderer → main：释放插件 UI 沙箱（关闭 ports、撤 protocol handler、清 partition） */
   PluginSandboxDispose: "zcode:plugin-sandbox-dispose",
   PluginSandboxCopyImage: "zcode:plugin-sandbox-copy-image",
-  /** renderer -> main: consume a plugin UI sandbox guest's user-gesture token once */
+  PluginSandboxExecutionActive: "zcode:plugin-sandbox-execution-active",
+  /** renderer → main：一次性消费插件 UI 沙箱 guest 的用户手势 token */
   PluginSandboxConsumeUserGesture: "zcode:plugin-sandbox-consume-user-gesture",
-  /** renderer -> main: query own webContents id as the sandbox registration owner */
+  /** renderer → main：查询自身 webContents id，作为沙箱登记的 owner */
   PluginSandboxOwnerWebContentsId: "zcode:plugin-sandbox-owner-web-contents-id",
-  /** Open the native directory picker */
+  /** 打开系统目录选择框 */
   SelectDirectory: "zcode:select-directory",
-  /** Open the native file picker */
+  /** 打开系统多目录选择框 */
+  SelectDirectories: "zcode:select-directories",
+  /** 打开系统文件选择框 */
   SelectFile: "zcode:select-file",
-  /** Open the native multi-file picker */
+  /** 打开系统多文件选择框 */
   SelectFiles: "zcode:select-files",
-  /** Renderer -> main: write a temporary text attachment under host ~/.zcode */
+  /** Renderer → Main：写入宿主 ~/.zcode 临时文本附件 */
   CreateTempTextAttachment: "zcode:create-temp-text-attachment",
-  /** Renderer -> main: materialize a dwf artifact version to a local copy (open as file) */
+  /** Renderer → Main：把 dwf 产物某一版的字节落成本机副本（「作为文件打开」） */
   MaterializeWorkflowArtifactFile: "zcode:materialize-workflow-artifact-file",
-  /** Renderer -> main: save a file via the native save-as dialog */
+  /** Renderer → Main：通过原生另存为对话框保存文件 */
   SaveFile: "zcode:save-file",
-  /** Renderer -> main: export the page's print layout to PDF via the Chromium print pipeline */
+  /** Renderer → Main：用 Chromium 打印引擎把当前页面 print 媒体版面导出为 PDF */
   PrintToPdf: "zcode:print-to-pdf",
-  /** main -> renderer: forward remote-connection progress logs */
+  /** Renderer → Main：检查并按需请求系统麦克风权限 */
+  MicrophoneAccess: "zcode:microphone-access",
+  /** Renderer → Main：macOS 重置本 App 的麦克风授权记录并重新请求 */
+  ResetMicrophoneAccess: "zcode:reset-microphone-access",
+  /** Renderer → Main：打开系统麦克风权限 / 声音输入设置页 */
+  OpenMicrophoneSettings: "zcode:open-microphone-settings",
+  /** Renderer → Main：在 main 截取内置浏览器 guest 当前视口为 PNG（renderer 侧 capturePage 会崩溃） */
+  CaptureBrowserGuestPage: "zcode:capture-browser-guest-page",
+  /** Main → Renderer：转发远程连接过程日志 */
   RemoteConnectionLog: "zcode:remote-connection-log",
-  /** main -> renderer: remote workspace session closed */
+  /** Main → Renderer：远程 workspace session 已关闭 */
   RemoteSessionClosed: "zcode:remote-session-closed",
-  /** main -> renderer: bot-triggered remote workspace reconnect succeeded */
-  BotRemoteWorkspaceReconnected: "zcode:bot-remote-workspace-reconnected",
-  /** If the directory is already open in another window, activate that window */
+  /** Main → Renderer：Source 自动重连后的 logical session 已换代并完成 port ready */
+  RemoteSessionReconnected: "zcode:remote-session-reconnected",
+  /** 检查目录是否已在其他窗口打开，如果是则激活该窗口 */
   ActivateOrSetWorkspace: "zcode:activate-or-set-workspace",
-  /** Establish an SSH remote connection */
+  /** 建立 SSH 远程连接 */
   ConnectRemote: "zcode:connect-remote",
-  /** Cancel the in-flight remote connection for this window */
+  /** Desktop Renderer → Main：为在线 Source 创建配置专用 attachment */
+  RequestSourceSettingsAttachment: "zcode:request-source-settings-attachment",
+  /** 取消当前窗口正在进行中的远程连接 */
   CancelPendingRemoteConnection: "zcode:cancel-pending-remote-connection",
-  /** Renderer -> main: bind the canonical workspace context of a remote logical session */
+  /** Renderer → Main：绑定远程 logical session 的 canonical workspace context */
   BindRemoteWorkspaceSessionContext: "zcode:bind-remote-workspace-session-context",
-  /** Enable web remote control for the current workspace */
+  /** 为当前 workspace 开启 Web 远程控制 */
   StartWebRemoteControl: "zcode:start-web-remote-control",
-  ResetWebRemoteControlPairing: "zcode:reset-web-remote-control-pairing",
-  /** Disable web remote control for this window */
+  /** 关闭当前窗口的 Web 远程控制 */
   StopWebRemoteControl: "zcode:stop-web-remote-control",
-  /** Query the web remote control state of this window */
+  /** 查询当前窗口的 Web 远程控制状态 */
   GetWebRemoteControlStatus: "zcode:get-web-remote-control-status",
-  /** main -> renderer: web remote control state changed for this window */
+  /** Renderer → Main：OAuth 会话变化通知，不携带凭据 */
+  WebRemoteControlAuthStateChanged: "zcode:web-remote-control-auth-state-changed",
+  /** Main → Renderer：当前窗口 Web 远程控制状态变化 */
   WebRemoteControlStatusChanged: "zcode:web-remote-control-status-changed",
-  /** Release a remote session held by this window */
+  /** 释放当前窗口里的远程 session */
   DisposeRemoteSession: "zcode:dispose-remote-session",
-  /** Renderer -> main: check whether the local Docker daemon is available */
+  /** Renderer → Main：检查本机 Docker daemon 是否可用 */
   IsDockerAvailable: "zcode:is-docker-available",
-  /** Renderer -> main: list available local WSL distros */
+  /** Renderer → Main：列出本机可用的 WSL 发行版 */
   ListWSLDistros: "zcode:list-wsl-distros",
-  /** Renderer -> main: list connectable Docker containers */
+  /** Renderer → Main：列出当前可连接的 Docker 容器 */
   ListDockerContainers: "zcode:list-docker-containers",
-  /** Renderer -> main: list SSH config aliases usable for quick-fill forms */
+  /** Renderer → Main：列出 SSH config 里可用于快速填表的 alias */
   ListSSHConfigAliases: "zcode:list-ssh-config-aliases",
-  /** Renderer -> main: load the CLI MCP config from the user directory */
+  /** Renderer → Main：从用户目录加载 CLI MCP 配置 */
   LoadMcpFromUserDirectory: "zcode:load-mcp-from-user-directory",
-  /** Renderer -> main: save the CLI MCP config to the user directory */
+  /** Renderer → Main：保存 CLI MCP 配置到用户目录 */
   SaveMcpToUserDirectory: "zcode:save-mcp-to-user-directory",
-  /** Renderer -> main: query close-to-tray capability (Linux disable state; spec: docs/desktop/linux-close-to-tray.md) */
+  /** Renderer → Main：查询"关闭驻留托盘"能力（Linux 置灰判断；spec：docs/desktop/linux-close-to-tray.md） */
   GetCloseToTrayCapability: "zcode:get-close-to-tray-capability",
-  /** Renderer logs forwarded to main for unified storage */
+  /** Renderer 日志转发到 main 进程统一存储 */
   Log: "zcode:log",
-  /** Renderer -> main: sync workspace paths of all tabs in this window */
+  /** Renderer → Main：同步当前窗口所有 tab 的 workspace 路径 */
   SyncWindowTabs: "zcode:sync-window-tabs",
-  /** Renderer -> main: sync workspaces switchable via web remote control in this window */
+  /** Renderer → Main：同步当前窗口可供 Web 远程控制切换的 workspace */
   SyncWebRemoteControlWorkspaces: "zcode:sync-web-remote-control-workspaces",
-  /** Renderer -> main: sync task snapshots shown via web remote control in this window */
-  SyncWebRemoteControlTasks: "zcode:sync-web-remote-control-tasks",
-  /** main -> renderer: phone requests reconnect to a remote workspace in this window */
+  /** Main → Renderer：手机端请求重连当前窗口里的远程 workspace */
   WebRemoteControlReconnectWorkspace: "zcode:web-remote-control-reconnect-workspace",
-  /** Renderer -> main: sync this window's unread task count */
+  /** Main → Renderer：手机请求置顶/归档任务或新建本地项目，Renderer 按侧栏同一路径执行 */
+  WebRemoteControlRendererAction: "zcode:web-remote-control-renderer-action",
+  /** Renderer → Main：同步当前窗口的未读 task 数 */
   SyncWindowUnreadCount: "zcode:sync-window-unread-count",
-  /** Renderer -> main: active task of this window; updates main's transient focus map only. */
+  /** Renderer → Main：当前窗口 active task，只更新 Main 的临时焦点映射。 */
   SyncActiveTaskSession: "zcode:sync-active-task-session",
-  /** Renderer -> main: sync app settings main must know immediately */
+  /** Renderer → Main：同步 main 进程需即时感知的应用设置 */
   SyncAppSettings: "zcode:sync-app-settings",
-  /** Renderer -> main: shortcut recording toggle; true = main temporarily detaches configurable menu accelerators */
+  /** Renderer → Main：快捷键设置页录制态开关；true = main 暂时摘除可配置菜单 accelerator */
   SetShortcutRecordingActive: "zcode:set-shortcut-recording-active",
-  /** main -> renderer: focus the tab for the given workspace path */
+  /** Main → Renderer：聚焦到指定 workspace 路径的 tab */
   FocusTab: "zcode:focus-tab",
-  /** main -> renderer: menu requested a new tab */
+  /** Main → Renderer：菜单触发新建 tab */
   NewTab: "zcode:new-tab",
-  /** main -> renderer: menu/shortcut requested closing the current context */
+  /** Main → Renderer：菜单或快捷键请求关闭当前上下文 */
   CloseActiveContextRequest: "zcode:close-active-context-request",
-  /** main -> renderer: embedded webview requested a new browser tab */
+  /** Main → Renderer：内置 webview 请求打开新的浏览器 tab */
   OpenBrowserUrl: "zcode:open-browser-url",
-  /** main -> renderer: embedded-browser permission/screen-share-source/device picker request */
+  /** Main → Renderer：内置浏览器网页权限/屏幕共享源/设备选择弹窗请求 */
   EmbeddedBrowserPermissionPrompt: "zcode:embedded-browser-permission-prompt",
-  /** Renderer -> main: user decision for an embedded-browser permission prompt */
+  /** Renderer → Main：用户对内置浏览器权限弹窗的决策回传 */
   EmbeddedBrowserPermissionResolve: "zcode:embedded-browser-permission-resolve",
-  /** main -> renderer: agent's first browser command created the managed view; open a browser-use tab automatically */
+  /** Main → Renderer：agent 首次 browser 命令建好受控 view，通知 renderer 自动开 browser-use tab */
   BrowserViewReady: "zcode:browser-view-ready",
-  /** main -> renderer: agent is driving a browser-use tab; show a transient status icon */
+  /** Main → Renderer：agent 正在操作某个 browser-use tab，renderer 临时显示状态图标 */
   BrowserViewOperation: "zcode:browser-view-operation",
-  /** main -> renderer: browser visibility capability shows/hides the IAB side panel */
+  /** Main → Renderer：browser visibility capability 显示/隐藏 IAB 右侧面板 */
   BrowserViewVisibility: "zcode:browser-view-visibility",
-  /** main -> renderer: agent set/reset the target tab viewport */
+  /** Main → Renderer：Agent 设置/重置目标 tab viewport */
   BrowserViewViewportChanged: "zcode:browser-view-viewport-changed",
-  /** main -> renderer: ask the owner renderer to prepare an offscreen guest compositing surface before capture. */
+  /** Main → Renderer：截图前请求 owner renderer 准备后台 guest 合成表面。 */
   BrowserViewScreenshotSurfacePrepare: "zcode:browser-view-screenshot-surface-prepare",
-  /** Renderer -> main: target viewport stable across two consecutive animation frames. */
+  /** Renderer → Main：目标 guest 连续两个 animation frame 的 viewport 已稳定。 */
   BrowserViewScreenshotSurfaceReady: "zcode:browser-view-screenshot-surface-ready",
-  /** main -> renderer: capture finished or prep failed; release the temporary offscreen compositing layer. */
+  /** Main → Renderer：截图结束或准备失败，释放临时后台合成层。 */
   BrowserViewScreenshotSurfaceRelease: "zcode:browser-view-screenshot-surface-release",
-  /** main -> renderer: agent close detached the managed guest; unload the matching tab */
+  /** Main → Renderer：agent close 命令 detach 受控 guest 后，通知 renderer 卸载对应 tab */
   BrowserViewCloseTab: "zcode:browser-view-close-tab",
-  /** main -> renderer: budget eviction unloaded the guest; the logical tab shell remains. */
+  /** Main → Renderer：预算淘汰时卸载 guest，但保留 logical tab shell。 */
   BrowserViewSuspend: "zcode:browser-view-suspend",
-  /** main -> renderer: remount the guest for a suspended shell. */
+  /** Main → Renderer：为 suspended shell 重新挂载 guest。 */
   BrowserViewRestore: "zcode:browser-view-restore",
-  /** main -> renderer: menu requested a new task */
+  /** Main → Renderer：菜单触发新建任务 */
   NewTask: "zcode:new-task",
-  /** main -> renderer: menu requested opening a workspace */
+  /** Main → Renderer：菜单触发打开工作区 */
   OpenWorkspace: "zcode:open-workspace",
-  /** main -> renderer: deep link opens the given local workspace directory */
+  /** Main → Renderer：deep link 直接打开指定本地工作区目录 */
   OpenWorkspacePath: "zcode:open-workspace-path",
-  /** main -> renderer: open the built-in feedback dialog */
+  /** Main → Renderer：打开内置反馈对话框 */
   OpenFeedbackDialog: "zcode:open-feedback-dialog",
-  /** main -> renderer: open my-tickets panel */
+  /** Main → Renderer：打开我的工单面板 */
   OpenTicketsPanel: "zcode:open-tickets-panel",
-  /** main -> renderer: window fullscreen state changed */
+  /** Main → Renderer：窗口全屏状态变化 */
   WindowFullscreenChanged: "zcode:window-fullscreen-changed",
-  /** Renderer -> main: read window maximized state and native rounded-corner capability */
+  /** Renderer → Main：读取窗口最大化状态与系统原生圆角能力 */
   GetDesktopWindowChromeState: "zcode:get-desktop-window-chrome-state",
-  /** main -> renderer: maximized state or native rounded-corner capability changed */
+  /** Main → Renderer：窗口最大化状态与系统原生圆角能力变化 */
   DesktopWindowChromeStateChanged: "zcode:desktop-window-chrome-state-changed",
-  /** main -> renderer: native window-control inset changed */
+  /** Main → Renderer：原生窗口控制区安全边距变化 */
   WindowControlsOverlayChanged: "zcode:window-controls-overlay-changed",
-  /** Preload -> main: preload read this window's control inset synchronously */
+  /** Preload → Main：preload 已同步读到当前窗口控制区安全边距 */
   WindowControlsOverlayReady: "zcode:window-controls-overlay-ready",
-  /** Resource-manager snapshot (CPU/memory, grouped by core service, built-in plugin, community plugin) */
+  /** 获取资源管理器快照（CPU / 内存，按基础服务、内置插件、社区插件归类） */
   GetResourceUsageSnapshot: "zcode:get-resource-usage-snapshot",
   SetResourceUsageSamplingActive: "zcode:set-resource-usage-sampling-active",
   GetNetworkCaptureSnapshot: "zcode:get-network-capture-snapshot",
   ClearNetworkCapture: "zcode:clear-network-capture",
-  /** Open a resource-manager window (triggered from another window) */
+  /** 打开资源管理器窗口（其他窗口触发） */
   OpenResourceManager: "zcode:open-resource-manager",
-  /** Resource manager Storage tab: start scanning local .zcode usage (main owns StorageService; worker thread walks) */
+  /** 资源管理器「存储」tab：开始扫描本机 .zcode 占用（main 持有 StorageService，Worker 线程遍历） */
   StorageStartScan: "zcode:storage-start-scan",
-  /** Resource manager Storage tab: cancel scan */
+  /** 资源管理器「存储」tab：取消扫描 */
   StorageCancelScan: "zcode:storage-cancel-scan",
-  /** Resource manager Storage tab: read the latest snapshot */
+  /** 资源管理器「存储」tab：读取最近一次快照 */
   StorageGetSnapshot: "zcode:storage-get-snapshot",
-  /** Resource manager Storage tab: clean by category */
+  /** 资源管理器「存储」tab：按类别清理 */
   StorageClean: "zcode:storage-clean",
-  /** Resource manager Storage tab: reveal a data-root path in the system file manager */
+  /** 资源管理器「存储」tab：在系统文件管理器中定位数据根内的路径 */
   StorageRevealPath: "zcode:storage-reveal-path",
-  /** main -> resource-manager renderer: scan progress snapshot push */
+  /** Main → 资源管理器 renderer：扫描进度快照推送 */
   StorageScanProgress: "zcode:storage-scan-progress",
-  /** Renderer -> main: open an external URL (OAuth browser hand-off) */
+  /** Renderer → Main：打开外部 URL（用于 OAuth 跳转浏览器） */
   OpenExternal: "zcode:open-external",
-  /** Renderer -> main: whether a community entry exists for the current locale */
+  /** Renderer → Main：查询当前语言下是否存在可用的用户社群入口 */
   CanOpenCommunity: "zcode:can-open-community",
-  /** Renderer -> main: reveal a path in the system file manager */
+  /** Renderer → Main：在系统文件管理器中打开路径 */
   OpenInFileManager: "zcode:open-in-file-manager",
-  /** Renderer -> main: open a local file with the default app */
+  /** Renderer → Main：使用系统默认应用打开本地文件 */
   OpenExternalFile: "zcode:open-external-file",
-  /** Renderer -> main: open ZCode Computer Use permission onboarding */
+  /** Renderer → Main：打开 ZCode Computer Use 权限引导 */
   OpenCuaPermissionOnboarding: "zcode:open-cua-permission-onboarding",
-  /** Renderer -> main: cancel a permission-onboarding participant started by this renderer */
+  /** Renderer → Main：取消当前 renderer 发起的一次权限引导 participant */
   CancelCuaPermissionOnboarding: "zcode:cancel-cua-permission-onboarding",
   /**
-   * Renderer -> main: warm and cache the verified Helper path + bundle fingerprint.
-   * Must be called when the drag overlay mounts -- no async I/O allowed on the dragstart path.
+   * Renderer → Main：预热并缓存已验证的 Helper 路径 + bundle 指纹。
+   * 必须在拖拽浮窗挂载时调用 —— dragstart 链路里不允许任何异步 I/O。
    */
   PrepareCuaHelperPermissionDrag: "zcode:prepare-cua-helper-permission-drag",
-  /** Renderer -> main: synchronously drag the verified Helper.app into the macOS permission list */
+  /** Renderer → Main：把已验证的 Helper.app 同步拖出到 macOS 权限列表 */
   StartCuaHelperPermissionDrag: "zcode:start-cua-helper-permission-drag",
   /**
-   * Renderer -> main: drag gesture ended.
-   * Once the drag lands, grant is complete and the overlay must yield (the user needs the settings
-   * page and the OS restart prompt). Wait for dragend instead of collapsing on dragstart:
-   * startDrag just hands the session to the OS, non-blocking; vanishing early can abort the drag.
+   * Renderer → Main：拖拽手势结束。
+   * 拖完授权即完成，浮窗该让位（用户此时要看设置页和系统的重启提示）。必须等 dragend 而不是
+   * 在 dragstart 里就收窗：startDrag 只是把 drag session 交给 OS，非阻塞，drag source
+   * 立刻消失可能打断正在进行的拖拽。
    */
   NotifyCuaHelperPermissionDragEnded: "zcode:notify-cua-helper-permission-drag-ended",
-  /** Renderer -> main: report OAuth state for deep-link routing */
+  /** Renderer → Main：上报 OAuth state 用于 deep link 路由 */
   OAuthRegisterState: "zcode:oauth-register-state",
-  /** main -> renderer: forward deep link URL */
+  /** Main → Renderer：转发 deep link URL */
   OAuthCallback: "zcode:oauth-callback",
-  /** main -> renderer: forward payment deep link URL */
+  /** Main → Renderer：转发支付 deep link URL */
   PaymentCallback: "zcode:payment-callback",
-  /** main -> renderer: external share page requests share-code import. */
+  /** Main → Renderer：外部分享页请求导入 share code。 */
   ShareImport: "zcode:share-import",
-  /** Renderer -> main: OAuth callback handled; deferred startup may proceed */
+  /** Renderer → Main：OAuth 回调已处理完成，可继续后置启动流程 */
   OAuthCallbackHandled: "zcode:oauth-callback-handled",
-  /** Renderer -> main: renderer ready to receive cached deep links */
+  /** Renderer → Main：renderer 已就绪，可接收缓存的 deep link */
   RendererReady: "zcode:renderer-ready",
-  /** Renderer -> main: sync this renderer's telemetry context */
+  /** Renderer → Main：同步当前 renderer 的 telemetry 上下文 */
   SyncTelemetryContext: "zcode:sync-telemetry-context",
-  /** Renderer -> main: report a business event via the unified telemetry layer */
+  /** Renderer → Main：通过统一 telemetry 层上报业务事件 */
   ReportTelemetryEvent: "zcode:report-telemetry-event",
-  /** Renderer -> main: report an ARMS custom event */
+  /** Renderer → Main：上报 ARMS 自定义事件 */
   ReportArmsCustomEvent: "zcode:report-arms-custom-event",
-  /** Renderer -> main: read the renderer interaction-trace rollout config. */
+  /** Renderer → Main：读取 Renderer 用户操作 Trace 灰度配置。 */
   GetRendererActionTraceConfig: "zcode:get-renderer-action-trace-config",
-  /** main -> renderer: renderer interaction-trace rollout config changed. */
+  /** Main → Renderer：Renderer 用户操作 Trace 灰度配置变化。 */
   RendererActionTraceConfigChanged: "zcode:renderer-action-trace-config-changed",
-  /** Renderer -> main: send a finished ui_action batch. */
+  /** Renderer → Main：发送已结束的 ui_action batch。 */
   ReportRendererActionTraceBatch: "zcode:report-renderer-action-trace-batch",
-  /** Renderer -> main: main-window heap reading every 60s; one-way send, no ack. */
+  /** Renderer → Main：主窗口 renderer 每 60 秒的 heap 读数，单向 send，不需要回执。 */
   ReportRendererHeapSample: "zcode:report-renderer-heap-sample",
   ReportLocalTtftBatch: "zcode:report-local-ttft-batch",
-  /** E2E preload -> main: read the in-memory ring of final sendCustom args. */
+  /** E2E preload → Main：读取 sendCustom 最终参数的内存 ring。 */
   ReadFinalArmsCustomEventsE2E: "zcode:e2e:read-final-arms-custom-events",
-  /** E2E preload -> main: clear the in-memory ring of final sendCustom args. */
+  /** E2E preload → Main：清空 sendCustom 最终参数的内存 ring。 */
   ClearFinalArmsCustomEventsE2E: "zcode:e2e:clear-final-arms-custom-events",
-  /** E2E preload -> main: configure real-network suppression scoped to the given event name. */
+  /** E2E preload → Main：配置只针对目标 event name 的真实网络抑制。 */
   ConfigureFinalArmsCustomEventsE2E: "zcode:e2e:configure-final-arms-custom-events",
-  /** Renderer -> main: fire the native task completed/failed notification */
+  /** Renderer → Main：触发任务完成/失败的系统通知 */
   ShowTaskNotification: "zcode:show-task-notification",
-  /** main -> preload: tell renderer to play the task notification sound */
+  /** Main → Preload：通知 renderer 播放任务通知提示音 */
   TaskNotificationSound: "zcode:task-notification-sound",
-  /** main -> preload: user clicked the system notification; taskId routes renderer to that task */
+  /** Main → Preload：用户点击了系统通知，携带 taskId 让 renderer 跳转到对应任务 */
   TaskNotificationClick: "zcode:task-notification-click",
-  /** Renderer -> main: export logs (zip ~/.zcode/v2 plus external agent logs, reveal in Finder) */
+  /** Renderer → Main：弹扩展的系统通知并返回结果（§18.1 H8） */
+  ShowExtensionNotification: "zcode:show-extension-notification",
+  /** Main → Preload：用户点了扩展通知，携带插件 id 与要打开的视图 */
+  ExtensionNotificationClick: "zcode:extension-notification-click",
+  /** Renderer → Main：导出日志（打包 ~/.zcode/v2 及外部 agent 日志为 zip 并在 Finder 中显示） */
   ExportLogs: "zcode:export-logs",
-  /** Renderer -> main: capture this window as a feedback attachment */
+  /** Renderer → Main：截取当前窗口作为反馈附件 */
   CaptureWindowScreenshot: "zcode:capture-window-screenshot",
   /**
-   * Renderer -> main: after `<webview>` guest dom-ready, report the webContentsId;
-   * main attaches the guest via BrowserGuestManager (fire-and-forget). CDP-on-guest pivot.
+   * Renderer → Main：`<webview>` guest dom-ready 后上报 webContentsId，
+   * main 用 BrowserGuestManager attach 该 guest（fire-and-forget）。CDP-on-guest pivot。
    */
   BrowserViewAttachGuest: "zcode:browser-view-attach-guest",
-  /** Renderer -> main: detach CDP from the old guest before rebuilding the `<webview>`. */
+  /** 可信宿主发起导航；main 将本地 HTML 转成有目录边界的预览地址。 */
+  BrowserViewLoadUrl: "zcode:browser-view-load-url",
+  /** Renderer → Main：重建 `<webview>` 前主动断开旧 guest 的 CDP。 */
+  BrowserViewDownloadStarted: "zcode:browser-view-download-started",
   BrowserViewDetachGuest: "zcode:browser-view-detach-guest",
-  /** Renderer -> main: user closed a Browser tab explicitly. */
+  /** Renderer → Main：用户显式关闭 Browser tab。 */
   BrowserViewCloseTabFromRenderer: "zcode:browser-view-close-tab-from-renderer",
-  /** Renderer -> main: report Browser tab residency/display facts. */
+  /** Renderer → Main：上报 Browser tab residency/display facts。 */
   BrowserViewReportResidency: "zcode:browser-view-report-residency",
-  /** Renderer -> main: guest of the given generation unloaded. */
+  /** Renderer → Main：草稿首发后把草稿 human tab 的 owner 升级为新会话。 */
+  BrowserViewPromoteDraftTabs: "zcode:browser-view-promote-draft-tabs",
+  /** Renderer → Main：指定 generation 的 guest 已卸载。 */
   BrowserViewSuspendReady: "zcode:browser-view-suspend-ready",
-  /** Renderer -> main: user hit a suspended tab; request restore. */
+  /** Renderer → Main：用户访问 suspended tab，请求恢复。 */
   BrowserViewEnsureResident: "zcode:browser-view-ensure-resident",
-  /** Renderer -> main: read persisted logical shells for workspace/task. */
+  /** Renderer → Main：读取 workspace/task 的持久化 logical shells。 */
   BrowserViewRestoreTabs: "zcode:browser-view-restore-tabs",
-  /** Renderer -> main: write back the target guest viewport after free-size drag/toggle */
+  /** Renderer → Main：自由尺寸拖拽/开关回写目标 guest viewport */
   BrowserViewUpdateViewport: "zcode:browser-view-update-viewport",
-  /** Embedded Browser preload -> main: synchronously request a trusted native dialog before the page dialog opens. */
+  /** Embedded Browser preload → Main：在网页原生 Dialog 创建前同步请求可信系统框。 */
   EmbeddedBrowserJavaScriptDialog: "zcode:embedded-browser-javascript-dialog",
-  /** Renderer -> main: one-shot import of auto-detected local Chrome profile data into the embedded-browser partition. */
+  /** Renderer → Main：把自动发现的本机 Chrome Profile 数据一次性导入内置浏览器分区。 */
   ImportChromeBrowserData: "zcode:import-chrome-browser-data",
-  /** Renderer -> main: clear embedded-browser cache or all site data. */
+  /** Renderer → Main：清理内置浏览器缓存或全部站点数据。 */
   ClearEmbeddedBrowserData: "zcode:clear-embedded-browser-data",
-  /** Renderer -> main: read embedded-browser per-site permissions (settings, Site Permissions) */
+  /** Renderer → Main：读取内置浏览器站点权限记录（设置页「网站权限」） */
   GetEmbeddedBrowserSitePermissions: "zcode:get-embedded-browser-site-permissions",
-  /** Renderer -> main: upsert/delete one site permission (state="ask" deletes) */
+  /** Renderer → Main：修改/删除单条站点权限（state="ask" 表示删除） */
   SetEmbeddedBrowserSitePermission: "zcode:set-embedded-browser-site-permission",
-  /** Renderer -> main: clear all site permission records */
+  /** Renderer → Main：清空全部站点权限记录 */
   ClearEmbeddedBrowserSitePermissions: "zcode:clear-embedded-browser-site-permissions",
-  /** Renderer -> main: reset all permissions for one site (Site Permissions settings, Reset) */
+  /** Renderer → Main：重置单个站点的全部权限记录（站点权限设置标签页「重置」） */
   ResetEmbeddedBrowserSitePermission: "zcode:reset-embedded-browser-site-permission",
-  /** main -> renderer: new version fully downloaded; ready to restart and install */
+  /** Main → Renderer：通知有新版本已下载完毕，可以重启安装 */
   UpdateReady: "zcode:update-ready",
-  /** main -> renderer: result after a manual check-for-updates click (for the toast) */
+  /** Main → Renderer：用户手动点击"检查更新"后的结果反馈（toast 用） */
   UpdateCheckResult: "zcode:update-check-result",
-  /** main -> renderer: auto-update ongoing state changed (menu UI) */
+  /** Main → Renderer：自动更新持续状态变化（菜单 UI 用） */
   UpdateStateChanged: "zcode:update-state-changed",
-  /** Renderer -> main: pull current auto-update state (compensates missed events on menu open) */
+  /** Renderer → Main：主动获取当前自动更新状态（菜单打开时补偿事件丢失） */
   GetUpdateState: "zcode:get-update-state",
-  /** Renderer -> main: start downloading the discovered update */
+  /** Renderer → Main：开始下载当前已发现的自动更新 */
   DownloadUpdate: "zcode:download-update",
-  /** Renderer -> main: cancel the in-flight update download */
+  /** Renderer → Main：取消当前正在下载的自动更新 */
   CancelUpdateDownload: "zcode:cancel-update-download",
-  /** Renderer -> main: open the dedicated auto-update window */
+  /** Renderer → Main：打开独立自动更新窗口 */
   OpenUpdateStatusWindow: "zcode:open-update-status-window",
-  /** Renderer -> main: read auto-update preferences */
+  /** Renderer → Main：读取自动更新偏好 */
   GetAutoUpdatePreferences: "zcode:get-auto-update-preferences",
-  /** Renderer -> main: write the auto-download-and-install preference */
+  /** Renderer → Main：写入“自动下载并安装更新”偏好 */
   SetAutoDownloadAndInstallUpdates: "zcode:set-auto-download-and-install-updates",
-  /** Renderer -> main: count running desktop sessions */
+  /** Renderer → Main：查询桌面端正在运行的会话数量 */
   GetDesktopSessionActivity: "zcode:get-desktop-session-activity",
-  /** Renderer -> main: read this window's zoom level */
+  /** Renderer → Main：读取当前窗口页面缩放档位 */
   GetDesktopZoomLevel: "zcode:get-desktop-zoom-level",
-  /** main -> renderer: this window's zoom level changed */
+  /** Main → Renderer：当前窗口页面缩放档位变化 */
   DesktopZoomLevelChanged: "zcode:desktop-zoom-level-changed",
-  /** Renderer -> main: read the dev stdio tap proxy toggle state */
+  /** Renderer → Main：读取开发态 stdio tap proxy 开关状态 */
   GetZCodeStdioTapDevState: "zcode:get-zcode-stdio-tap-dev-state",
-  /** main -> renderer: local setting.json updated by the main process */
+  /** Main → Renderer：本地 setting.json 已由 main 进程更新 */
   SettingsChanged: "zcode:settings-changed",
-  /** main -> renderer: app language switched */
+  /** Main → Renderer：应用语言已切换 */
   ApplicationLocaleChanged: "zcode:application-locale-changed",
-  /** Renderer -> main: read the host system locale */
+  /** Renderer → Main：读取宿主系统语言 */
   GetSystemLocale: "zcode:get-system-locale",
-  /** main -> renderer: release notes for the installed update */
+  /** Main → Renderer：更新安装后的版本说明 */
   PostUpdateReleaseNotes: "zcode:post-update-release-notes",
-  /** Renderer -> main: acknowledge release notes as read */
+  /** Renderer → Main：确认版本说明已读 */
   AcknowledgePostUpdateReleaseNotes: "zcode:ack-post-update-release-notes",
-  /** Renderer -> main: skip the currently discovered update version */
+  /** Renderer → Main：跳过当前已发现的自动更新版本 */
   SkipUpdateVersion: "zcode:skip-update-version",
-  /** Renderer -> main: user confirmed restart-to-install */
+  /** Renderer → Main：用户确认重启安装更新 */
   QuitAndInstallUpdate: "zcode:quit-and-install-update",
-  /** Renderer -> main: list installed editors/terminals (with icons) */
+  /** Renderer → Main：获取系统中已安装的编辑器/终端列表（含图标） */
   GetInstalledEditors: "zcode:get-installed-editors",
-  /** Renderer -> main: get a system app icon by bundle id */
+  GetFileApplications: "zcode:get-file-applications",
+  OpenFileWithApplication: "zcode:open-file-with-application",
+  /** Renderer → Main：按 bundle id 获取系统应用图标 */
   GetApplicationIcon: "zcode:get-application-icon",
-  /** Renderer -> main: open a path in the given editor */
+  /** Renderer → Main：用指定编辑器打开路径 */
   OpenInEditor: "zcode:open-in-editor",
-  /** Renderer -> main: run a desktop window-level command */
+  /** Renderer → Main：执行桌面窗口级命令 */
   ExecuteDesktopCommand: "zcode:execute-desktop-command",
-  /** Renderer -> main: sync app-menu locale for native menu rebuild */
+  /** Renderer → Main：同步应用菜单语言，用于重建原生菜单 */
   SetApplicationLocale: "zcode:set-application-locale",
-  /** Renderer -> main: sync titlebar light/dark for native window control styling */
+  /** Renderer → Main：保存 Agent 回复语言（空串清除）；Main 写盘后推送给各窗口 Host */
+  SetReplyLanguage: "zcode:set-reply-language",
+  /** Renderer → Main：同步标题栏亮暗色，用于原生窗口控制按钮配色 */
   SetTitleBarTheme: "zcode:set-title-bar-theme",
-  /** Renderer -> main: migrate legacy Common MCP config */
+  /** Renderer → Main：迁移旧版 Common MCP 配置 */
   MigrateLegacyCommonMcp: "zcode:migrate-legacy-common-mcp",
-  /** Renderer -> main: get the stable device identifier (deviceMid) */
+  /** Renderer → Main：获取当前设备的稳定标识符（deviceMid） */
   GetDeviceId: "zcode:get-device-id",
 } as const;
 
 export type PlatformChannelName = (typeof PlatformChannels)[keyof typeof PlatformChannels];
 
 // ============================================================================
-// Embedded WebView channels -- fixed guest preload <-> embedder renderer
+// 内置 WebView 频道 —— 固定 guest preload ↔ embedder renderer
 // ============================================================================
 
-/** `sendToHost` / `ipc-message` channels of the Electron `<webview>`; bypasses the main process. */
+/** Electron `<webview>` 的 `sendToHost` / `ipc-message` 频道，不经过 main process。 */
 export const EmbeddedBrowserWebviewChannels = {
-  /** When the guest exhausts scrolling in a direction, hand the 2D delta to the free-size canvas. */
+  /** Guest 无法继续消费某方向的滚动时，把二维 delta 转交自由尺寸画布。 */
   WheelBoundary: "zcode:embedded-browser-wheel-boundary",
+  /**
+   * 设计运行时的页面事件（docs/browser-use/2026-11-03-browser-design-mode-spec.md）：页面主世界
+   * `window.postMessage` 带命名空间的信封，preload 校验后把 `events` 数组转给宿主。
+   */
+  DesignEvents: "zcode:embedded-browser-design-events",
+  /**
+   * 页面上按下 Cmd/Ctrl + Z（Shift 为重做），且按键当下的目标不是可编辑元素：preload 隔离世界只认 isTrusted 的按键，
+   * 页面脚本发不出这条，设计工具据此撤销 / 重做源码写回。
+   */
+  DesignUndoShortcut: "zcode:embedded-browser-design-undo-shortcut",
+} as const;
+
+/** 设计运行时 postMessage 信封：`{ [messageKey]: 1, events: unknown[] }`；events 序列化后超过上限（UTF-8 字节）的消息 preload 直接丢弃。 */
+export const EMBEDDED_BROWSER_DESIGN_BRIDGE = {
+  messageKey: "__zcodeDesign",
+  maxMessageBytes: 256 * 1024,
 } as const;
 
 export interface EmbeddedBrowserWheelBoundaryPayload {
@@ -512,99 +602,112 @@ export interface EmbeddedBrowserWheelBoundaryPayload {
 }
 
 // ============================================================================
-// Coding Plan WebView channels -- website preload <-> app renderer
+// Coding Plan WebView 频道 —— 官网页 preload ↔ App renderer
 // ============================================================================
 
 /**
- * `sendToHost` / `ipc-message` channels of the Electron `<webview>` (partition=persist:zcode-coding-plan).
- * Invoked from the website via the preload-injected window.zcodeBridge; bypasses the main process.
+ * Electron `<webview>`（partition=persist:zcode-coding-plan）的 `sendToHost` / `ipc-message` 频道。
+ * 官网页通过 preload 注入的 window.zcodeBridge 调用，不经过 main process。
  */
 export const CodingPlanWebviewChannels = {
-  /** After a successful website purchase, tell the app to refresh entitlements and close the webview. */
+  /** 官网页购买成功后通知 App 刷新 entitlements 并关闭 webview。 */
   PurchaseComplete: "zcode:coding-plan-purchase-complete",
 } as const;
 
 /**
- * main -> guest-preload channel for the plugin UI sandbox guest (partition=plugin-sandbox:<id>).
- * preload only forwards the MessagePort pair to the trusted shell via window.postMessage; no contextBridge API exposed.
+ * 插件 UI 沙箱 guest（partition=plugin-sandbox:<id>）的 main → guest preload 频道。
+ * preload 只把 MessagePort 组经 window.postMessage 转交给受信 shell，不暴露任何 contextBridge API。
  */
 export const PluginSandboxChannels = {
-  /** main -> guest: { sandboxId, initId, names } + port1[]; shell derives the host ports from it */
+  /** main → guest：{ sandboxId, initId, names } + port1[]，shell 据此建立宿主端口 */
   Init: "zcode:plugin-sandbox-init",
 } as const;
 
-/** Purchase-completion payload; provider mirrors the website CodingPlanProvider / auth-ready detail.provider. */
+/** 购买完成回传 payload。provider 与官网 CodingPlanProvider / auth-ready 事件 detail.provider 同构。 */
 export interface CodingPlanPurchaseCompletePayload {
   provider: "zai" | "bigmodel";
-  /** Client timestamp for app-side dedup/logging; not part of equality. */
+  /** 客户端时间戳，用于 App 侧去重/日志，不参与判等。 */
   timestamp: number;
 }
 
 /**
- * Value of the website's window.__zcodeLang__; matches the app IntlProvider locale.
- * On app locale change the app rewrites it via executeJavaScript and dispatches lang-change.
+ * 官网页 window.__zcodeLang__ 的取值，与 App IntlProvider 的 Locale 一致。
+ * App locale 变化时通过 executeJavaScript 重写此变量并派发 lang-change 事件。
  */
 export type CodingPlanWebviewLocale = "zh-CN" | "en-US";
 
 /**
- * Detail of the website lang-change event. The app dispatches a
- * `zcode-coding-plan-lang-change` CustomEvent in the main world via executeJavaScript;
- * the website side (zcodeBridge.onLangChange or plain addEventListener) subscribes and swaps copy.
+ * 官网页 lang-change 事件 detail。App 用 executeJavaScript 在 main world 派发
+ * `zcode-coding-plan-lang-change` CustomEvent，website 侧（zcodeBridge.onLangChange 或
+ * 直接 window.addEventListener）订阅后切换 copy。
  */
 export interface CodingPlanWebviewLangChangeDetail {
   locale: CodingPlanWebviewLocale;
 }
 
 // ============================================================================
-// Internal transport channels -- framework-level messaging
+// 内部传输频道 —— 框架级别的通信
 // ============================================================================
-/** Internal transport channels for framework-level messaging such as MessagePort forwarding. */
+/** 内部传输频道。用于 MessagePort 转发等框架级通信。 */
 export const InternalChannels = {
   DatabaseStartupState: "zcode:database-startup-state",
   DatabaseStartupControl: "zcode:database-startup-control",
-  /** main -> renderer: forward a MessagePort (via webContents.postMessage) */
+  /** main → renderer 转发 MessagePort（通过 webContents.postMessage） */
   ServicePort: "zcode:service-port",
-  /** main -> renderer: forward the window Host's scoped MessagePort */
+  /** main → renderer 转发窗口 Host 的 scoped MessagePort */
   ScopedServicePort: "zcode:scoped-service-port",
-  /** renderer -> main: scoped MessagePort registered; attachment switches are now safe */
+  /** renderer → main：scoped MessagePort 已注册，可安全切换 attachment */
   ScopedServicePortReady: "zcode:scoped-service-port-ready",
-  /** preload -> renderer: main confirmed the notification; renderer may play the sound */
+  /** main → renderer：ready ACK 到达时 route 已不存在，窗口释放这次 attachment 的登记 */
+  ScopedServicePortReleased: "zcode:scoped-service-port-released",
+  /** main → renderer：在线 Source 的配置专用 MessagePort */
+  SourceSettingsServicePort: "zcode:source-settings-service-port",
+  /** preload → renderer：主进程已确认系统通知展示，renderer 可播放提示音 */
   TaskNotificationSound: "zcode:task-notification-sound",
-  /** main -> host renderer: plugin UI sandbox MessagePort pair (port2[]), payload { sandboxId, initId, names } */
+  /** main → 宿主 renderer：插件 UI 沙箱的 MessagePort 组（port2[]），payload { sandboxId, initId, names } */
   PluginSandboxPorts: "zcode:plugin-sandbox-ports",
 } as const;
 
-/** @deprecated `/ws` ignores this header; kept for legacy-client compatibility. */
+/** @deprecated `/ws` 已忽略该头；保留常量仅供旧客户端兼容。 */
 export const ZCODE_RPC_CLIENT_MODE_HEADER = "x-zcode-rpc-client-mode";
-/** Requested via a protected HTTP endpoint first, then consumed once during the `/ws/host` handshake. */
+/** desktop 先经受保护 HTTP endpoint 申请，再在 `/ws/host` 握手时一次性消费。 */
 export const ZCODE_RPC_HOST_CAPABILITY_HEADER = "x-zcode-rpc-host-capability";
 
 // ============================================================================
-// Inter-process message types -- postMessage between main and the host process
+// 进程间消息类型 —— main ↔ host process 之间的 postMessage
 // ============================================================================
 
-/** main -> host process initialization message types */
+/** main → host process 的初始化消息类型 */
 export const HostMessageTypes = {
+  /** Main → Host：仅经已绑定私有通道返回加解密结果，不含系统主密钥。 */
+  CredentialCipherResult: "credential-cipher-result",
+  /** Main → Host：数据存储路径切换时的系统密钥登记结果，只含受控错误码。 */
+  CredentialKeyShareResult: "credential-key-share-result",
+  /** main → Host：准备手机项目目录，只复用已在线物理 Source。 */
+  PrepareProjectWorkspace: "prepare-project-workspace",
   DatabaseStartupControl: "database-startup-control",
-  /** Initialize local services */
+  /** 初始化本地服务 */
   InitLocal: "init-local",
-  /** main -> window Host: establish a remote logical session in this window */
+  /** main → window Host：在当前窗口建立一个远程 logical session */
   ConnectRemoteWorkspace: "connect-remote-workspace",
-  /** main -> window Host: cancel a pending remote connection */
+  /** main → window Host：取消尚未完成的远程连接 */
   CancelRemoteWorkspaceConnect: "cancel-remote-workspace-connect",
-  /** main -> window Host: bind the canonical workspace identity of a logical session */
+  /** main → window Host：为 logical session 绑定 canonical workspace 身份 */
   BindRemoteWorkspaceContext: "bind-remote-workspace-context",
-  /** main -> window Host: release a remote logical session */
+  /** main → window Host：取消已超时的 workspace bind */
+  CancelRemoteWorkspaceBind: "cancel-remote-workspace-bind",
+  /** main → window Host：释放一个远程 logical session */
   DisposeRemoteWorkspaceSession: "dispose-remote-workspace-session",
-  /** main -> host: reuse existing services and expose them on a new RPC MessagePort */
+  /** main → host：复用现有服务，对新的 RPC MessagePort 暴露服务 */
+  SetTerminalOwner: "set-terminal-owner",
   AttachServicePort: "attach-service-port",
-  /** main -> host: release exactly one RPC MessagePort attachment */
+  /** main → host：精确释放一个 RPC MessagePort attachment */
   DetachServicePort: "detach-service-port",
-  /** Window closed; release resources */
+  /** 窗口关闭，清理资源 */
   Dispose: "dispose",
-  /** Broadcast relay */
+  /** 广播消息中转 */
   Broadcast: "broadcast",
-  /** main -> host: cross-window atomic claim result */
+  /** main → host：跨窗口原子 claim 结果 */
   BroadcastClaimResult: "broadcast-claim-result",
   /** main → host：task realtime invalidation delivery */
   TaskRealtimeDeliver: "task-realtime-deliver",
@@ -614,146 +717,165 @@ export const HostMessageTypes = {
   TaskOwnerCommandDeliver: "task-owner-command-deliver",
   /** main → host：deliver owner command result to requester */
   TaskOwnerCommandResult: "task-owner-command-result",
-  /** main -> host: bot remote-workspace reconnect result */
-  BotRemoteWorkspaceReconnectResult: "bot-remote-workspace-reconnect-result",
-  /** main -> host: bot remote-workspace connection-state query result */
-  BotRemoteWorkspaceConnectionStatusResult: "bot-remote-workspace-connection-status-result",
-  /** main -> host: bot remote-workspace runtime RPC port */
-  BotRemoteWorkspaceRuntimePort: "bot-remote-workspace-runtime-port",
-  /** main -> host: deliver a session message to a target session owned by this host */
+  /** main → host：把 session message 投递到该 host 管理的目标 session */
   SessionMessageDeliver: "session-message-deliver",
-  /** main -> host: write a session-message delivery result back to the source session */
+  /** main → host：把 session message 投递结果回写到源 session */
   SessionMessageDeliveryResult: "session-message-delivery-result",
-  /** main -> host: feedback log-archive creation result */
+  /** main → host：反馈日志归档创建结果 */
   FeedbackLogArchiveResult: "feedback-log-archive-result",
-  /** main -> host: scheduled-task due dispatch; in-session cron reuses targetTaskId, legacy unbound tasks create a session */
+  /** main → host：定时任务到点派发；会话内 cron 复用 targetTaskId，历史未绑定任务才建 session */
   CronRun: "cron-run",
-  /** main -> host: off-peak dispatch; first run createTask makes a session, reruns resume with conversationId/sessionId */
+  /** main → host：闲时任务派发；首跑 createTask 新建 session，续跑带 conversationId/sessionId resume */
   OffPeakRun: "off-peak-run",
-  /** main -> host: browser-use command result (returned after CDP run; correlated by requestId) */
+  /** main → host：browser-use 命令执行结果（CDP 执行完回传，按 requestId 关联） */
   BrowserExecuteResult: "browser-execute-result",
-  /** main -> host: local-video canonical-path grant result */
+  /** main → host：本地视频 canonical path 授权结果 */
   LocalMediaPreviewPathAuthorizeResult: "local-media-preview-path-authorize-result",
-  /** main -> host: plugin UI sandbox registration result (PluginSandboxRegisterResultPayload) */
+  /** main → host：插件 UI 沙箱登记结果（PluginSandboxRegisterResultPayload） */
   PluginSandboxRegisterResult: "plugin-sandbox-register-result",
-  /** main -> host: producer focus fact derived from the global foreground ZCode window. */
+  /** Main → Host：全局前台 ZCode 窗口派生的 producer focus fact。 */
   CuaPipFocusChanged: "cua-pip-focus-changed",
-  /** main -> host: force the Host to re-read the local source and sync the given remote environment. */
+  /** main → host：要求 Host 现读本地 Source，并同步指定 Remote Environment。 */
   ProviderProvisioningExecute: "provider-provisioning-execute",
-  /** main -> host: resource manager asks the Host to sample CPU/memory of descendant processes (agent/MCP/terminal) */
+  /** main → host：数据同步页读取 / 重试 Provisioning lane 的结果。 */
+  ProviderProvisioningLaneResult: "provider-provisioning-lane-result",
+  /** main → host：资源管理器请求 Host 采样其后代进程（Agent / MCP / 终端）的 CPU 与内存 */
   ResourceUsageSnapshotRequest: "resource-usage-snapshot-request",
   ResourceUsageSnapshotCancel: "resource-usage-snapshot-cancel",
   NetworkCapture: "network-capture",
+  /** main → host：Main 的实时界面语言变化（Host 用于 ZCode endpoint 的 X-Client-Language） */
+  ApplicationLocaleChanged: "application-locale-changed",
+  /** main → host：Agent 回复语言变化（Host 内存持有，应答 CLI 的 session/readReplyLanguage） */
+  ReplyLanguageChanged: "reply-language-changed",
 } as const;
 
-/** host process -> main process feedback message types */
+/** host process → main process 的反馈消息类型 */
 export const HostResponseTypes = {
+  /** Host → Main：对本 Host 绑定的凭据目录执行加解密。 */
+  CredentialCipherRequest: "credential-cipher-request",
+  /**
+   * Host → Main：数据存储路径切换后，请求 Main 把当前绑定目录的系统密钥登记到目标数据根。
+   * 只传目标数据根，Main 自行推导凭据路径；不读出密钥，也不开放对目标目录的加解密。
+   */
+  CredentialKeyShareRequest: "credential-key-share-request",
+  /** Host → main：已准入的目录与 scope，main 不解释项目业务。 */
+  ProjectWorkspacePrepared: "project-workspace-prepared",
   DatabaseStartupState: "database-startup-state",
-  /** window Host -> main: report remote-connection progress logs by requestId */
+  /** window Host → main：按 requestId 上报远程连接过程日志 */
   RemoteWorkspaceConnectionLog: "remote-workspace-connection-log",
-  /** window Host -> main: remote logical session established */
+  /** window Host → main：远程 logical session 已建立 */
   RemoteWorkspaceConnected: "remote-workspace-connected",
-  /** window Host -> main: remote logical session failed to establish */
+  /** window Host → main：workspace canonical 准备完成，可安全建立新 attachment */
+  RemoteWorkspaceContextBound: "remote-workspace-context-bound",
+  /** window Host → main：workspace canonical 准备失败 */
+  RemoteWorkspaceContextBindFailed: "remote-workspace-context-bind-failed",
+  /** window Host → main：Source transport 重连后 logical session 已换代 */
+  RemoteWorkspaceReconnected: "remote-workspace-reconnected",
+  /** window Host → main：远程 logical session 建立失败 */
   RemoteWorkspaceConnectFailed: "remote-workspace-connect-failed",
-  /** window Host -> main: a connected remote logical session closed */
+  /** window Host → main：已连接的远程 logical session 关闭 */
   RemoteWorkspaceClosed: "remote-workspace-closed",
-  /** Host process log report */
+  /** host 进程日志上报 */
   Log: "log",
-  /** A new agent child process spawned inside the host */
+  /** host 内拉起新的 agent 子进程 */
   AgentProcessSpawned: "agent-process-spawned",
-  /** An agent runtime passed the model-execution gate for the first time inside the host */
+  /** host 内 agent runtime 首次通过模型执行门禁 */
   AgentProcessReady: "agent-process-ready",
-  /** An agent child process inside the host exited */
+  /** host 内的 agent 子进程退出 */
   AgentProcessExited: "agent-process-exited",
-  /** An agent child process inside the host failed to start */
+  /** host 内的 agent 子进程启动失败 */
   AgentProcessError: "agent-process-error",
   AgentProcessException: "agent-process-exception",
-  /** host -> main: self-sampled CPU/RSS inside the CLI process */
+  /** host → main：CLI 进程内自采样的 CPU / RSS */
   AgentResourceSample: "agent-resource-sample",
-  /** host -> main: host self-sample of CPU/RSS/heap every 60s (heap source for the host role in resource telemetry) */
+  /** host → main：Host 进程自身每 60 秒自采的 CPU / RSS / heap（资源遥测 host 角色的 heap 来源） */
   HostResourceSample: "host-resource-sample",
-  /** host -> main: MCP process lifecycle and memory telemetry inside the CLI */
+  /** host → main：CLI 内 MCP 进程生命周期与内存遥测 */
   McpTelemetry: "mcp-telemetry",
   McpResourceSamples: "mcp-resource-samples",
   ToolExecResource: "tool-exec-resource",
-  /** Automation host reports a newly created session after the first accepted input. */
+  /** 自动化 Host 首次输入 accepted 后报告新建 Session。 */
   SessionCreateTelemetry: "session-create-telemetry",
-  /** host -> main: resource-manager sampling result (correlated by requestId) */
+  RemoteConversationTelemetry: "remote-conversation-telemetry",
+  PluginTelemetry: "plugin-telemetry",
+  /** host → main：资源管理器采样结果（按 requestId 关联） */
   ResourceUsageSnapshotResult: "resource-usage-snapshot-result",
   NetworkCaptureBatch: "network-capture-batch",
-  /** Count of agent sessions currently executing a prompt inside the host changed */
+  /** host 内当前正在执行 prompt 的 agent session 数量变化 */
   AgentRunningTaskCountChanged: "agent-running-task-count-changed",
-  /** Count of not-yet-terminal tasks for a workspace inside the host changed */
+  /** host 内阻止退出的事项变化（例如正在创建的 worktree） */
+  QuitBlockersChanged: "quit-blockers-changed",
+  /** host 内指定 workspace 当前仍未 terminal 的 task 数量变化 */
   WorkspaceRunningTaskCountChanged: "workspace-running-task-count-changed",
-  /** host -> main: operation-hint state of a Windows desktop-local CUA turn */
+  /** host → main：Windows desktop-local CUA turn 的操作提示状态 */
   CuaOperationState: "cua-operation-state",
-  /** host -> main: workspace generation is now safe to attach */
+  /** host → main：workspace generation 已可安全 attach */
   RemoteWorkspaceAcquired: "remote-workspace-acquired",
-  /** Broadcast message */
+  /** 广播消息 */
   Broadcast: "broadcast",
-  /** host -> main: request a cross-window atomic claim */
+  /** host → main：申请跨窗口原子 claim */
   BroadcastClaimRequest: "broadcast-claim-request",
-  /** host -> main: commit a transient claim reservation into a permanent claim */
+  /** host → main：把临时 claim reservation 提交为永久 claim */
   BroadcastClaimCommit: "broadcast-claim-commit",
-  /** host -> main: release an uncommitted claim reservation by token */
+  /** host → main：按 token 释放尚未提交的 claim reservation */
   BroadcastClaimRelease: "broadcast-claim-release",
-  /** host -> main: publish a task realtime invalidation */
+  /** host → main：发布 task realtime invalidation */
   TaskRealtimePublish: "task-realtime-publish",
-  /** host -> main: publish a task stream mirror op */
+  /** host → main：发布 task stream mirror op */
   TaskStreamOpPublish: "task-stream-op-publish",
-  /** host -> main: acquire a task run lease */
+  /** host → main：申请 task run lease */
   TaskRunLeaseAcquire: "task-run-lease-acquire",
-  /** host -> main: release a task run lease */
+  /** host → main：释放 task run lease */
   TaskRunLeaseRelease: "task-run-lease-release",
-  /** host -> main: observer asks the owner to run a task command */
+  /** host → main：observer 请求 owner 执行 task command */
   TaskOwnerCommandRequest: "task-owner-command-request",
-  /** host -> main: owner returns a task command result */
+  /** host → main：owner 返回 task command result */
   TaskOwnerCommandResult: "task-owner-command-result",
-  /** host -> main: bot requests a remote workspace session */
-  BotRemoteWorkspaceReconnectRequest: "bot-remote-workspace-reconnect-request",
-  /** host -> main: bot asks whether this window already has a remote workspace session */
-  BotRemoteWorkspaceConnectionStatusRequest: "bot-remote-workspace-connection-status-request",
-  /** host -> main: bot requests the remote workspace runtime RPC port */
-  BotRemoteWorkspaceRuntimePortRequest: "bot-remote-workspace-runtime-port-request",
-  /** host -> main: agent asks to send a message to another session */
+  /** host → main：Agent 请求向另一个 session 发送消息 */
   SessionMessageSendRequested: "session-message-send-requested",
-  /** host -> main: declare that a ZCode Agent session is currently owned by this host */
+  /** host → main：声明一个 ZCode Agent session 当前归属该 host */
   SessionRouteAnnounce: "session-route-announce",
-  /** host -> main: the target host finished local session-message delivery */
+  /** host → main：目标 host 完成本地 session message 投递 */
   SessionMessageDeliverResult: "session-message-deliver-result",
-  /** host -> main: ask main to reuse the export-logs path to create a feedback log archive */
+  /** host → main：请求 main 复用导出日志逻辑创建反馈日志归档 */
   FeedbackLogArchiveRequest: "feedback-log-archive-request",
-  /** host -> main: scheduled dispatch result (success fills taskId/sessionId; failure carries transient/permanent) */
+  /** host → main：定时任务派发结果（成功回填 taskId/sessionId，失败带 transient/permanent） */
   CronRunResult: "cron-run-result",
-  /** host -> main: off-peak dispatch result (success fills conversationId/sessionId; failure carries transient/permanent) */
+  /** host → main：闲时任务派发结果（成功回填 conversationId/sessionId，失败带 transient/permanent） */
   OffPeakRunResult: "off-peak-run-result",
-  /** host -> main: manual run persisted; wake the scheduler now to claim and dispatch */
+  /** host → main：manual run 已落库，请立即唤醒 scheduler 认领派发 */
   CronSchedulerWakeRequest: "cron-scheduler-wake-request",
-  /** host -> main: an off-peak task became schedulable; wake the scheduler now (independent of cron messages) */
+  /** host → main：闲时任务翻 schedulable，请立即唤醒 scheduler 认领派发（与 cron 消息独立） */
   OffPeakSchedulerWakeRequest: "off-peak-scheduler-wake-request",
-  /** host -> main: run a browser-use command (main executes via WebContentsView+CDP; correlated by requestId) */
+  /** host → main：执行一条 browser-use 命令（main 用 WebContentsView+CDP 执行，按 requestId 关联） */
   BrowserExecuteRequest: "browser-execute-request",
-  /** host -> main: request a grant for a local video path already validated by the agent */
+  /** host → main：请求授权 Agent 已精确校验的本地视频路径 */
   LocalMediaPreviewPathAuthorizeRequest: "local-media-preview-path-authorize-request",
-  /** host -> main: register validated plugin UI HTML/CSP in exchange for a sandbox handle (PluginSandboxRegisterRequestPayload) */
+  /** host → main：登记已校验的插件 UI HTML 与 CSP，换取 sandbox 句柄（PluginSandboxRegisterRequestPayload） */
   PluginSandboxRegisterRequest: "plugin-sandbox-register-request",
-  /** host -> main: RPC network telemetry batch (per channel.command success rate/latency) */
+  /** host → main：RPC 网络遥测批次（channel.command 成功率/耗时） */
   NetworkTelemetryBatch: "network-telemetry-batch",
-  /** host -> main: local provisioning source persisted successfully. */
+  /** host → main：本地 Provisioning Source 成功持久化。 */
   ProviderProvisioningSourceChanged: "provider-provisioning-source-changed",
-  /** host -> main: one remote-environment sync finished. */
+  /** host → main：一次 Remote Environment 同步执行完毕。 */
   ProviderProvisioningExecutionResult: "provider-provisioning-execution-result",
+  /** host → main：数据同步页按设备读取或重试 Provisioning lane。 */
+  ProviderProvisioningLaneRequest: "provider-provisioning-lane-request",
 } as const;
 
 // ============================================================================
-// Platform channel type maps -- request/response type safety
+// 平台频道类型映射 —— request/response 类型安全
 // ============================================================================
 
-/** Request/response type maps for platform channels */
+/** 平台频道的请求/响应类型映射 */
 export interface PlatformChannelMap {
   [PlatformChannels.SelectDirectory]: {
     request: void;
     response: string | null;
+  };
+  [PlatformChannels.SelectDirectories]: {
+    request: void;
+    response: string[];
   };
   [PlatformChannels.SelectFile]: {
     request: void;
@@ -779,6 +901,22 @@ export interface PlatformChannelMap {
     request: void;
     response: PrintPageToPdfResult;
   };
+  [PlatformChannels.MicrophoneAccess]: {
+    request: void;
+    response: MicrophoneAccessResult;
+  };
+  [PlatformChannels.ResetMicrophoneAccess]: {
+    request: void;
+    response: MicrophoneAccessResetResult;
+  };
+  [PlatformChannels.OpenMicrophoneSettings]: {
+    request: MicrophoneSettingsTarget;
+    response: boolean;
+  };
+  [PlatformChannels.CaptureBrowserGuestPage]: {
+    request: CaptureBrowserGuestPageRequest;
+    response: CaptureBrowserGuestPageResult;
+  };
   [PlatformChannels.RemoteConnectionLog]: {
     request: {
       label: string;
@@ -795,8 +933,8 @@ export interface PlatformChannelMap {
     request: RemoteSessionClosedEvent;
     response: void;
   };
-  [PlatformChannels.BotRemoteWorkspaceReconnected]: {
-    request: BotRemoteWorkspaceReconnectedEvent;
+  [PlatformChannels.RemoteSessionReconnected]: {
+    request: RemoteSessionReconnectedEvent;
     response: void;
   };
   [PlatformChannels.ActivateOrSetWorkspace]: {
@@ -809,7 +947,17 @@ export interface PlatformChannelMap {
   };
   [PlatformChannels.ConnectRemote]: {
     request: ConnectRemoteRequest;
-    response: { success: boolean; error?: string; sessionId?: string };
+    response: {
+      success: boolean;
+      error?: string;
+      reasonCode?: string;
+      retryable?: boolean;
+      sessionId?: string;
+    };
+  };
+  [PlatformChannels.RequestSourceSettingsAttachment]: {
+    request: { sourceServerId: string };
+    response: { attachmentId: string };
   };
   [PlatformChannels.CancelPendingRemoteConnection]: {
     request: CancelPendingRemoteConnectionRequest;
@@ -817,18 +965,18 @@ export interface PlatformChannelMap {
   };
   [PlatformChannels.BindRemoteWorkspaceSessionContext]: {
     request: BindRemoteWorkspaceSessionContextRequest;
-    response: void;
+    response: import("./platform.js").BindRemoteWorkspaceSessionContextIpcResult;
   };
   [PlatformChannels.StartWebRemoteControl]: {
     request: WebRemoteControlContext;
     response: WebRemoteControlStartOperationResult;
   };
-  [PlatformChannels.ResetWebRemoteControlPairing]: {
-    request: WebRemoteControlContext;
-    response: WebRemoteControlStartOperationResult;
-  };
   [PlatformChannels.StopWebRemoteControl]: {
     request: void;
+    response: void;
+  };
+  [PlatformChannels.WebRemoteControlAuthStateChanged]: {
+    request: WebRemoteControlAuthStateChange;
     response: void;
   };
   [PlatformChannels.GetWebRemoteControlStatus]: {
@@ -879,13 +1027,13 @@ export interface PlatformChannelMap {
     request: WebRemoteControlWorkspaceTarget[];
     response: void;
   };
-  [PlatformChannels.SyncWebRemoteControlTasks]: {
-    request: WebRemoteControlTaskTarget[];
-    response: void;
-  };
   [PlatformChannels.WebRemoteControlReconnectWorkspace]: {
     request: WebRemoteControlReconnectWorkspaceRequest;
     response: WebRemoteControlReconnectWorkspaceResult;
+  };
+  [PlatformChannels.WebRemoteControlRendererAction]: {
+    request: WebRemoteControlRendererActionRequest;
+    response: WebRemoteControlRendererActionResult;
   };
   [PlatformChannels.SyncWindowUnreadCount]: {
     request: number;
@@ -954,6 +1102,10 @@ export interface PlatformChannelMap {
   [PlatformChannels.ResetEmbeddedBrowserSitePermission]: {
     request: EmbeddedBrowserSitePermissionResetRequest;
     response: EmbeddedBrowserSitePermissionsSnapshot;
+  };
+  [PlatformChannels.BrowserViewDownloadStarted]: {
+    request: { webContentsId: number; urls: string[] };
+    response: void;
   };
   [PlatformChannels.BrowserViewReady]: {
     request: {
@@ -1026,7 +1178,7 @@ export interface PlatformChannelMap {
     request: undefined;
     response: PrepareCuaHelperPermissionDragResult;
   };
-  // One-way send, not invoke: dragstart must fire synchronously and cannot wait an invoke round-trip.
+  // 单向 send（不是 invoke）：dragstart 必须同步发起，等不了 invoke 的往返。
   [PlatformChannels.StartCuaHelperPermissionDrag]: {
     request: undefined;
     response: void;
@@ -1087,7 +1239,7 @@ export interface PlatformChannelMap {
     request: RendererActionTraceBatchV1;
     response: void;
   };
-  // One-way send, not invoke: a side-channel telemetry sample every 60s; the renderer never waits on main.
+  // 单向 send（不是 invoke）：60 秒一条的旁路遥测样本，renderer 不等 main 回执。
   [PlatformChannels.ReportRendererHeapSample]: {
     request: RendererHeapSample;
     response: void;
@@ -1114,6 +1266,14 @@ export interface PlatformChannelMap {
   };
   [PlatformChannels.TaskNotificationClick]: {
     request: string;
+    response: void;
+  };
+  [PlatformChannels.ShowExtensionNotification]: {
+    request: ExtensionNotificationPayload;
+    response: NotificationsShowResult;
+  };
+  [PlatformChannels.ExtensionNotificationClick]: {
+    request: ExtensionNotificationClick;
     response: void;
   };
   [PlatformChannels.WindowFullscreenChanged]: {
@@ -1149,7 +1309,7 @@ export interface PlatformChannelMap {
       size: number;
     } | null;
   };
-  // CDP-on-guest pivot: the renderer `<webview>` reports the guest webContentsId and main attaches.
+  // CDP-on-guest pivot：renderer `<webview>` 上报 guest webContentsId → main attach。
   [PlatformChannels.BrowserViewAttachGuest]: {
     request: {
       key: string;
@@ -1173,6 +1333,10 @@ export interface PlatformChannelMap {
   [PlatformChannels.BrowserViewReportResidency]: {
     request: BrowserViewResidencyReportPayload;
     response: void;
+  };
+  [PlatformChannels.BrowserViewPromoteDraftTabs]: {
+    request: BrowserViewPromoteDraftTabsRequest;
+    response: string[];
   };
   [PlatformChannels.BrowserViewSuspendReady]: {
     request: { tabId: string; generation: number };
@@ -1281,8 +1445,16 @@ export interface PlatformChannelMap {
     response: void;
   };
   [PlatformChannels.GetInstalledEditors]: {
-    request: void;
+    request: string | undefined;
     response: EditorInfo[];
+  };
+  [PlatformChannels.GetFileApplications]: {
+    request: FileApplicationTarget;
+    response: FileApplicationInfo[];
+  };
+  [PlatformChannels.OpenFileWithApplication]: {
+    request: { applicationId: string; target: FileApplicationTarget };
+    response: { success: boolean; error?: string };
   };
   [PlatformChannels.GetApplicationIcon]: {
     request: string | import("./platform.js").ApplicationIconRequest;
@@ -1298,12 +1470,16 @@ export interface PlatformChannelMap {
   };
   [PlatformChannels.ExecuteDesktopCommand]: {
     request: DesktopCommandId;
-    // The return value passes through the main-process handler return (GetCuaOsSupport returns CuaOsSupport),
-    // aligned with Promise<unknown> of IPlatformService.executeDesktopCommand on the renderer side.
+    // 返回值直通 main 进程 handler 的 return（GetCuaOsSupport 返回 CuaOsSupport），
+    // 与 renderer 侧 IPlatformService.executeDesktopCommand 的 Promise<unknown> 对齐。
     response: unknown;
   };
   [PlatformChannels.SetApplicationLocale]: {
     request: Locale;
+    response: void;
+  };
+  [PlatformChannels.SetReplyLanguage]: {
+    request: string;
     response: void;
   };
   [PlatformChannels.SetTitleBarTheme]: {

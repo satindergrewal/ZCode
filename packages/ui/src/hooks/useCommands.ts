@@ -11,17 +11,24 @@ import type {
 } from "@zcode/shared";
 
 interface UseCommandsOptions {
-  // The service used to be implied by useServices() while workspacePath came from the
-  // caller per Scope target, so B's path could be sent to A's remote host. Now mandatory:
-  // the caller resolves it per target and injects it.
+  // service 曾隐式取自 useServices()，而 workspacePath 由调用方按 Scope target 传入，
+  // 于是 B 的路径会被发往 A 的 remote host。改为必传，由调用方按 target 解析后注入。
   commandsService: ICommandsService;
   workspacePath?: string;
   workspaceIdentity?: string;
+  /** 远端「用户」的 authority；同 home 的两台设备只靠它区分。 */
+  cacheAuthorityKey?: string;
   enabled?: boolean;
 }
 
 export function useCommands(options: UseCommandsOptions) {
-  const { commandsService, workspacePath, workspaceIdentity, enabled = true } = options;
+  const {
+    commandsService,
+    workspacePath,
+    workspaceIdentity,
+    cacheAuthorityKey,
+    enabled = true,
+  } = options;
 
   const commands = useCommandsStore((state) => state.commands);
   const userCommands = useCommandsStore((state) => state.userCommands);
@@ -32,13 +39,15 @@ export function useCommands(options: UseCommandsOptions) {
   const operatingCommandId = useCommandsStore((state) => state.operatingCommandId);
   const loadedWorkspacePath = useCommandsStore((state) => state.loadedWorkspacePath);
   const loadedWorkspaceIdentity = useCommandsStore((state) => state.loadedWorkspaceIdentity);
-  // commandsStore is a singleton and Scope can switch targets within one page. Until the
-  // projection matches the current target, do not hand the previous host's commands to the
-  // caller — those rows' filePath belongs to another host, and delete/toggle would execute
-  // stale paths on the current target's host.
+  const loadedAuthorityKey = useCommandsStore((state) => state.loadedAuthorityKey);
+  // commandsStore 是单例，Scope 可在同一页面切 target。投影尚未对齐当前 target 时
+  // 不能把上一个 host 的命令交给调用方渲染——那些行的 filePath 属于别的主机，一旦被
+  // delete/toggle 就会拿着旧路径在当前 target 的 host 上执行。同 home 的两台远端「用户」
+  // 路径相同、都没有 identity，必须再比对 authority。
   const projectionMatchesTarget =
+    (loadedAuthorityKey ?? "") === (cacheAuthorityKey?.trim() || "") &&
     (loadedWorkspaceIdentity?.trim() || loadedWorkspacePath || "") ===
-    (workspaceIdentity?.trim() || workspacePath || "");
+      (workspaceIdentity?.trim() || workspacePath || "");
   const initialize = useCommandsStore((state) => state.initialize);
   const refreshStore = useCommandsStore((state) => state.refresh);
   const createStore = useCommandsStore((state) => state.createCommand);
@@ -50,8 +59,8 @@ export function useCommands(options: UseCommandsOptions) {
     if (!enabled) {
       return;
     }
-    void initialize(workspacePath, commandsService, workspaceIdentity);
-  }, [enabled, workspacePath, workspaceIdentity, commandsService, initialize]);
+    void initialize(workspacePath, commandsService, workspaceIdentity, cacheAuthorityKey);
+  }, [enabled, workspacePath, workspaceIdentity, cacheAuthorityKey, commandsService, initialize]);
 
   const refresh = useCallback(() => refreshStore(commandsService), [commandsService, refreshStore]);
 

@@ -11,10 +11,11 @@
 本节固定 R1–R7、N1/N2 的修复语义，执行结果另记；影响面见
 [复审修复影响与验证](./process-resource-telemetry-fixes.md)。
 
-- **R1 / N2**：独立 Server 在 `/api/server-info` 的 `capabilities.processResourceTelemetry` 可选字段
+- **R1 / N2**：Server 在 `/api/server-info` 的 `capabilities.processResourceTelemetry` 可选字段
   声明支持这组资源旁路事件。Host 仅向声明支持的 Server 订阅；旧 Server 缺字段时继续正常连接，
-  跳过遥测订阅。两个 Server 实现都声明能力。本地及随 Desktop 配套部署的 SSH/WSL/Docker
-  保持原订阅路径，不增加版本号判断、UI 提示或协议主版本变更。
+  跳过遥测订阅。两个 Server 实现都声明能力。本地保持原订阅路径；R3 的 SSH/WSL/Docker
+  会复用版本兼容的 Source Server，也必须检查能力，并在重连换代后重新检查和订阅。
+  不增加版本号判断、UI 提示或协议主版本变更。
 - **R2**：CLI 为每条慢 Bash 完成事实生成随机 `completionToken`，只在协议内传递。
   main 是唯一去重 owner，使用最多 1024 项的近期集合，使同一事实经多个连接、多个 window Host
   到达时只上报一次。不同 token 的相同指标仍各计一次；token 不进入 ARMS，也不新增业务日志；显式开启的原始协议诊断 tap 保留既有帧记录语义。
@@ -76,6 +77,20 @@ CLI 真实读数时间 ──> 分组新读数 ──> 有界窗口；交付不�
 全仓门禁收口同时修复已存在契约文档的误报：managed 模块的文件枚举必须包含 `CONTRACT.md`，
 但文档不参与源码 import / 行数分析；文档真实缺失时仍报 `missing-module-artifact`。
 回归沿用 `checkArchitecture` 的临时模块 fixture 边界，不修改架构策略或刷新 baseline。
+
+## Main 调度延迟诊断
+
+复用现有 10 秒资源采样 timer，不新增心跳、探针、资源读数或 ARMS 事件。Main 用单调时钟计算相邻采样回调间隔减去 10 秒的超额间隔；每次回调更新锚点，超过 5 秒才计入有界的次数和最大值。
+
+借现有报告窗口（生产 5 分钟，开发/E2E 1 分钟）输出一条本地 `main_schedule_delay` JSON 汇总，包含 Main PID、异常次数及最大超额间隔；正常窗口不输出。启停清空状态，正常退出复用残窗排空，不触发新采样。
+
+```text
+现有采样 tick → 单调时间超额间隔 → count/max → 现有报告窗口 → 本地异常汇总
+```
+
+该记录只证明回调晚执行，可能包含系统休眠，不等同于连续卡死，也不定位阻塞函数。Main 卡住后直接被结束时可能无法写出。日志不参与状态同步、恢复或资源窗口计算。
+
+验收通过隔离 Electron 运行时的有界 Main 阻塞，确认超阈值汇总、下一正常窗口无重复输出及启停清零；不增加产品测试开关。
 
 ## Problem Statement
 
@@ -506,7 +521,7 @@ HAVING COUNT(DISTINCT device_mid) >= 100
 - **`packages/ui` 不在范围内**：渲染进程代码起不了子进程，renderer heap 样本经 preload 桥上报。
 - **实现位置**：`scripts/ci/ci-telemetry-keyword-guard.mjs`，由 `scripts/ci/ci-repo-hygiene.mjs`
   在 CI 第一站调用（`.gitlab/ci/30-build.yml`），脚本单测在
-  `scripts/ci/ci-telemetry-keyword-guard.test.mjs`（已接入 `pnpm test:unit`，含「当前仓库必须通过」
+  `scripts/ci/ci-telemetry-keyword-guard.test.mjs`（已接入 `pnpm test:engineering`，含「当前仓库必须通过」
   这条回归）。本地可直接 `node scripts/ci/ci-telemetry-keyword-guard.mjs`。
 - **所有遥测模块必须遵守**：新增或拆分的探针、来源与聚合模块都要按该命名落文件或落进 telemetry 目录，
   否则等于自动脱离门禁。
@@ -740,8 +755,8 @@ HAVING COUNT(DISTINCT device_mid) >= 100
 [prt-host]: ../../packages/desktop/test/hostSelfResourceTelemetry.test.ts
 [prt-renderer]: ../../packages/ui/test/memoryDiagnostics.test.ts
 [prt-scheduler]: ../../packages/desktop/test/schedulerResourceTelemetry.test.ts
-[prt-e2e]: ../../packages/desktop/test/e2e/process-resource-telemetry-roles.test.ts
-[prt-windows]: ../../packages/desktop/test/e2e/windows-agent-metric-probe-absence.test.ts
+[prt-e2e]: ../../packages/desktop/test/e2e/resource-manager/telemetry/process-resource-telemetry-roles.test.ts
+[prt-windows]: ../../packages/desktop/test/e2e/resource-manager/telemetry/windows-agent-metric-probe-absence.test.ts
 [prt-compat]: ../../packages/services/test/zcodeAgentService.resourceTelemetry.test.ts
 [prt-contract]: ../../packages/shared/test/processResourceTelemetry.test.ts
 [prt-remote]: ../../packages/desktop/test/hostServiceResourceTelemetry.test.ts
@@ -806,8 +821,8 @@ SSH/WSL/Docker 保留原订阅路径。旧 Server 的通用 RPC 未知事件行�
 
 ## Out of Scope
 
-- **`cua_helper` 角色**。Windows Helper 由 Host fork，但运行的是外部 pinned 包 zcode-cua-helper-runtime
-  的代码，自采需要改上游并走 `bump:producer` 原子升级；macOS Helper.app 由 launchd 拉起，不在进程树里，
+- **`cua_helper` 角色**。Windows Helper 由 Host fork，运行的是 workspace 包 `packages/zcode-cua`
+  构建出的 Helper runtime，自采需要改该包的 Helper 入口；macOS Helper.app 由 launchd 拉起，不在进程树里，
   Host 只能靠 `ps` 采。二期方案：Helper runtime 在已有 health 心跳中自报 CPU 与 RSS，零外部进程。
 - 在 zcode-server 侧另起独立的 MCP / Bash 探针。远端 CLI 自己产生的资源事实沿既有 trusted Host relay 转发，已由 08 / 09 接线。
 - Windows 上的 MCP CPU 与 Bash 进程树。方向是一个零外部进程的原生扩展（GetProcessMemoryInfo /

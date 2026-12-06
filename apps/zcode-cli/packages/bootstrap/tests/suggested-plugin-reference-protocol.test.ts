@@ -23,7 +23,6 @@ import {
   zcodePluginOperationProgressNotificationSchema,
   zcodePluginsResolveSuggestedReferenceParamsSchema,
   zcodePluginsResolveSuggestedReferenceResultSchema,
-  zcodeProtocolMethods,
   zcodeProtocolNotifications,
 } from "@zcode/shared";
 import type { PluginReferenceCatalogEntry } from "@zcode/contracts";
@@ -94,9 +93,6 @@ describe("plugins/resolveSuggestedReference protocol", () => {
   });
 
   it("registers a strict request/result contract with operation and delivery boundaries", () => {
-    expect(zcodeProtocolMethods.pluginsResolveSuggestedReference).toBe(
-      "plugins/resolveSuggestedReference",
-    );
     expect(zcodePluginOperationStateSchema.parse("cancelling")).toBe("cancelling");
     expect(zcodePluginOperationStateSchema.parse("cancelled")).toBe("cancelled");
     expect(
@@ -112,7 +108,6 @@ describe("plugins/resolveSuggestedReference protocol", () => {
         unexpected: true,
       }),
     ).toThrow();
-    expect(zcodeProtocolNotifications.pluginOperationProgress).toBe("plugins/operationProgress");
     expect(
       zcodePluginsResolveSuggestedReferenceParamsSchema.parse({
         workspace: WORKSPACE,
@@ -323,9 +318,11 @@ describe("plugins/resolveSuggestedReference protocol", () => {
 
   it("fails closed and aborts the official marketplace refresh at ten seconds", async () => {
     let refreshSignal: AbortSignal | undefined;
+    const refreshStarted = Promise.withResolvers<void>();
     mocks.updateZCodePluginMarketplace.mockImplementation(
       (options: { abortSignal?: AbortSignal }) => {
         refreshSignal = options.abortSignal;
+        refreshStarted.resolve();
         return new Promise(() => {});
       },
     );
@@ -337,7 +334,7 @@ describe("plugins/resolveSuggestedReference protocol", () => {
         stableId: STABLE_ID,
         ...DESKTOP_BOUNDARY,
       });
-      await Promise.resolve();
+      await refreshStarted.promise;
       expect(refreshSignal).toBeInstanceOf(AbortSignal);
 
       vi.advanceTimersByTime(9_999);

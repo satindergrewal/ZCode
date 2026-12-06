@@ -2,12 +2,11 @@
 
 import type {
   ComponentProps,
-  CSSProperties,
   PointerEvent as ReactPointerEvent,
   ReactNode,
   WheelEvent as ReactWheelEvent,
 } from "react";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeftFromLine,
   ArrowRightToLine,
@@ -79,8 +78,8 @@ function escapeMarkdownTableCell(value: string): string {
 }
 
 function escapeCsvCell(value: string): string {
-  // Assistant markdown is untrusted input; Excel/Numbers/LibreOffice interpret formula
-  // prefixes when opening CSV. Demote formula-like cells to plain text before download.
+  // assistant markdown 属于不可信输入，CSV 被 Excel/Numbers/LibreOffice
+  // 打开时会解释公式前缀。下载前统一把公式型单元格降级成纯文本。
   const safeValue = /^[\t\r\n]/u.test(value) || /^[\s]*[=+\-@]/u.test(value) ? `'${value}` : value;
 
   if (!/[",\r\n]/u.test(safeValue)) {
@@ -108,9 +107,8 @@ export function buildMarkdownTableText(rows: MarkdownTableRows): string {
 
 export function buildCsvTableText(rows: MarkdownTableRows): string {
   const csv = rows.map((row) => row.map((cell) => escapeCsvCell(cell)).join(",")).join("\r\n");
-  // A Blob's charset never reaches the file bytes: Excel reads BOM-less UTF-8 CSV in the
-  // local code page and CJK turns to mojibake. Add a UTF-8 BOM so spreadsheet apps
-  // reliably detect the encoding.
+  // Blob 的 charset 不会写入文件字节，Excel 会把无 BOM 的 UTF-8 CSV
+  // 按本地代码页解析，导致中文乱码；显式添加 UTF-8 BOM 让表格软件可靠识别编码。
   return `\uFEFF${csv}`;
 }
 
@@ -132,9 +130,8 @@ function resolveMarkdownTableRoot(
   frame: HTMLElement | null,
   fallbackRoot: HTMLElement | null,
 ): HTMLElement | null {
-  // V4 dropped the old ChatView and its data-testid="chat-view", so tables fall back to
-  // intrinsic width and enhanced horizontal scrolling looks pointless. Prefer the
-  // cross-version explicit layout bounds; keep the old selector for compat only.
+  // V4 删除旧 ChatView 后不再渲染 data-testid="chat-view"，表格会退回自身宽度，
+  // 因而误判增强横向滚动没有收益。优先使用跨版本的显式布局边界，旧选择器只保留兼容。
   return frame?.closest<HTMLElement>(MARKDOWN_TABLE_ROOT_SELECTOR) ?? fallbackRoot;
 }
 
@@ -143,9 +140,8 @@ function getMarkdownTableContentInlineInsetPx() {
     return MARKDOWN_TABLE_CONTENT_PADDING_DEFAULT_PX;
   }
 
-  // When the table borrows space to the right of the chat root, subtract the message
-  // column's own responsive right padding — ChatConversationContent's
-  // px-8 max-lg:px-4 max-md:px-2.
+  // 表格宽度借用 ChatView root 右侧空间时，需要扣掉消息列本身的响应式右 padding。
+  // 对应 ChatConversationContent 的 px-8 max-lg:px-4 max-md:px-2。
   if (window.innerWidth < 768) {
     return MARKDOWN_TABLE_CONTENT_PADDING_MD_PX;
   }
@@ -209,9 +205,8 @@ function readMarkdownTableDockHeight(root: HTMLElement | null) {
   const legacyDockHeight = readCssPixelValue(root, "--chat-bottom-dock-height");
   if (legacyDockHeight > 0) return legacyDockHeight;
 
-  // The V4 composer dock lives inside the timeline scroll viewport and no longer sets
-  // the old ChatView CSS variables. Measure the real dock height so the sticky scrollbar
-  // is not covered by the input area.
+  // V4 composer dock 位于 timeline 滚动视口内部，但不再设置旧 ChatView 的
+  // CSS 变量。直接读取真实 dock 高度，避免吸底滚动条被输入区覆盖。
   return (
     root
       ?.querySelector<HTMLElement>(MARKDOWN_TABLE_V4_COMPOSER_DOCK_SELECTOR)
@@ -238,9 +233,8 @@ function resolveMarkdownTableVerticalViewport(
   while (currentElement) {
     const style = window.getComputedStyle(currentElement);
     const canScrollY = /auto|scroll|overlay/u.test(style.overflowY);
-    // An overflow-x-auto viewport can make the browser compute overflow-y as auto; without
-    // confirming real vertical scroll room, short tables mistake their own height for the
-    // viewport and the 80% test always passes.
+    // 横向滚动 viewport 因 overflow-x-auto 可能让浏览器把 overflow-y 计算成 auto；
+    // 如果不确认真的存在纵向滚动空间，短表格会把自身高度误当成可视区域高度，导致 80% 判定永远成立。
     const hasVerticalScrollRange = currentElement.scrollHeight > currentElement.clientHeight + 1;
     if (canScrollY && currentElement.clientHeight > 0 && hasVerticalScrollRange) {
       return currentElement;
@@ -307,9 +301,8 @@ function shouldUseMarkdownTableStickyScrollbar({
   const dockHeight = readMarkdownTableDockHeight(root);
   const tableHeight = table.getBoundingClientRect().height;
 
-  // Subagent prompt/output inherit the session dock height; sticky there would lift the
-  // virtual scrollbar mid-table inside the nested container. Opt out explicitly,
-  // regardless of whether the container currently overflows vertically.
+  // subagent prompt/output 会继承会话 dock 高度；如果也启用 sticky，虚拟滚动条会在
+  // 嵌套容器内错误上抬到表格中段。显式 opt-out 不依赖容器当前是否已经产生纵向 overflow。
   return resolveMarkdownTableStickyScrollbarMode({
     stickyScrollbarDisabled: table.closest(MARKDOWN_TABLE_STICKY_DISABLED_SELECTOR) !== null,
     viewportHeight,
@@ -413,10 +406,6 @@ export function MarkdownTable({ className, children, node: _node, ...props }: Ma
   const [viewportLeftOffset, setViewportLeftOffset] = useState(0);
   const [virtualScrollbarSticky, setVirtualScrollbarSticky] = useState(false);
   const [virtualScrollbarVisible, setVirtualScrollbarVisible] = useState(false);
-  const [virtualScrollThumbStyle, setVirtualScrollThumbStyle] = useState<CSSProperties>({
-    transform: "translateX(0px)",
-    width: "100%",
-  });
   const edgeShadowStateRef = useRef<MarkdownTableEdgeShadowState>("none");
   const expandedScrollEnabledRef = useRef(expandedScrollEnabled);
   const canToggleExpandedScrollRef = useRef(canToggleExpandedScroll);
@@ -429,7 +418,9 @@ export function MarkdownTable({ className, children, node: _node, ...props }: Ma
   const virtualScrollTrackWidthRef = useRef(0);
   const virtualScrollLeftRef = useRef(0);
   const virtualScrollThumbLeftRef = useRef(0);
-  const virtualScrollThumbStyleRef = useRef(virtualScrollThumbStyle);
+  const virtualScrollThumbRef = useRef<HTMLDivElement | null>(null);
+  const contentWidthRef = useRef<HTMLDivElement | null>(null);
+  const widthMotionRef = useRef<ReturnType<typeof prepareTableWidthMotion> | null>(null);
   const isVirtualScrollbarDraggingRef = useRef(false);
   const virtualScrollbarDragOffsetRef = useRef<number | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -486,6 +477,8 @@ export function MarkdownTable({ className, children, node: _node, ...props }: Ma
       return;
     }
 
+    // 横向借位必须与指针同步；模式动画尚未结束时开始滚动，也不能让宽度继续追赶。
+    if (nextViewportLeftOffset > 0) widthMotionRef.current?.dispose();
     viewportLeftOffsetRef.current = nextViewportLeftOffset;
     setViewportLeftOffset(nextViewportLeftOffset);
   }, []);
@@ -506,17 +499,13 @@ export function MarkdownTable({ className, children, node: _node, ...props }: Ma
     setVirtualScrollbarVisible(nextVirtualScrollbarVisible);
   }, []);
   const commitVirtualScrollThumbStyle = useCallback(
-    (nextVirtualScrollThumbStyle: CSSProperties) => {
-      const currentStyle = virtualScrollThumbStyleRef.current;
-      if (
-        currentStyle.width === nextVirtualScrollThumbStyle.width &&
-        currentStyle.transform === nextVirtualScrollThumbStyle.transform
-      ) {
-        return;
-      }
-
-      virtualScrollThumbStyleRef.current = nextVirtualScrollThumbStyle;
-      setVirtualScrollThumbStyle(nextVirtualScrollThumbStyle);
+    (nextStyle: { transform: string; width: string }) => {
+      // thumb 几何每帧变化，但不改变表格业务状态；直接更新该节点，避免重渲染整张表及工具栏。
+      const thumb = virtualScrollThumbRef.current;
+      if (!thumb) return;
+      if (thumb.style.width !== nextStyle.width) thumb.style.width = nextStyle.width;
+      if (thumb.style.transform !== nextStyle.transform)
+        thumb.style.transform = nextStyle.transform;
     },
     [],
   );
@@ -539,12 +528,10 @@ export function MarkdownTable({ className, children, node: _node, ...props }: Ma
   );
   const resolveVirtualScrollMax = useCallback(
     (viewport: HTMLDivElement) => {
-      // Virtual scroll range comes only from the table's own width minus the track width.
-      // Mixing in viewportLeftOffset let left-borrowing change the max and desync thumb
-      // from content progress. Once conditionally mounted, the DOM track uses its CSS
-      // width; if that differs in precision from the saved unmounted layout width, visibility
-      // flip-flops around the same threshold. The overflow test must always read one
-      // stable layout track width.
+      // 虚拟滚动的总距离只应由 table 标签本身宽度减去滚动条槽宽决定；
+      // 之前混入 viewportLeftOffset 后，向左借位会改变最大值，导致 thumb 和内容滚动进度不一致。
+      // 条件挂载后的 DOM track 会使用 CSS 宽度；若它与未挂载时保存的浮点布局宽度精度不同，
+      // 可见性会在同一阈值两侧往返。是否 overflow 必须始终读取同一轮稳定的布局槽宽。
       return resolveMarkdownTableVirtualScrollMax({
         tableWidth: resolveTableWidth(viewport),
         trackWidth: resolveVirtualScrollLayoutWidth(viewport),
@@ -591,21 +578,20 @@ export function MarkdownTable({ className, children, node: _node, ...props }: Ma
     }
 
     const virtualScrollMax = resolveVirtualScrollMax(viewport);
-    // The virtual scrollbar means something only when the table exceeds the visible track;
-    // on small tables a pill suggests scrollable content that is not there.
+    // 虚拟滚动条只在表格宽度超过可视槽时有意义；小表格如果也渲染 pill，
+    // 会误导用户以为还有横向内容可滚。
     commitVirtualScrollbarVisible(virtualScrollMax > 1);
     const nextVirtualScrollLeft = viewportLeftOffsetRef.current + viewport.scrollLeft;
     const clampedVirtualScrollLeft = Math.min(Math.max(0, nextVirtualScrollLeft), virtualScrollMax);
     if (clampedVirtualScrollLeft !== nextVirtualScrollLeft) {
-      // Panel collapse/expand and window resize change the track width; a stale virtual
-      // position can exceed the new bound. Write back through the single entry immediately
-      // so the thumb never sits at the edge while content rests at an old DOM scrollLeft.
+      // 状态面板收起/展开或窗口 resize 会改变槽宽，旧的虚拟滚动位置可能越过新边界。
+      // 这里立即回写统一入口，避免 thumb 到边界而内容还停在旧的 DOM scrollLeft。
       commitVirtualScrollLeft(clampedVirtualScrollLeft);
       return;
     }
 
     virtualScrollLeftRef.current = clampedVirtualScrollLeft;
-    // The mounted track's measured width only feeds thumb ratio/position; it must not decide mounting.
+    // 已渲染 track 的实际宽度只用于 thumb 比例和位置，不能反向决定 track 是否挂载。
     const virtualScrollViewportWidth = resolveRenderedVirtualScrollTrackWidth(viewport);
     const metrics = resolveMarkdownTableVirtualScrollbarMetrics({
       scrollLeft: clampedVirtualScrollLeft,
@@ -650,9 +636,8 @@ export function MarkdownTable({ className, children, node: _node, ...props }: Ma
 
     if (root) {
       const rootRect = root.getBoundingClientRect();
-      // V4's expansion bounds are the full timeline viewport, not the centered message
-      // column; the explicit root exposes responsive safe margins via CSS variables, while
-      // the legacy root keeps its compat rule.
+      // V4 的扩展边界是完整 timeline 视口而非居中的消息内容列；显式根节点
+      // 通过 CSS 变量提供响应式安全边距，旧根节点继续保留原兼容规则。
       const { leftInset, rightInset } = getMarkdownTableRootInlineInsets(root);
       const measuredDistances = resolveMarkdownTableFrameDistances({
         frameWidth: frameRect.width,
@@ -677,20 +662,21 @@ export function MarkdownTable({ className, children, node: _node, ...props }: Ma
     const hasFrameHorizontalOverflow = tableWidth > frameRect.width + 1;
     const hasExpandedScrollBenefit =
       expandedScrollbarWidth > frameRect.width + 1 || expandedMaxLeftOffset > 1;
-    // The toggle matters only when the plain frame truly overflows horizontally AND
-    // enhanced mode adds visible width or left-borrow. Keep it rendered while on so the
-    // user can return to plain scrolling.
+    // 开关只在普通 frame 宽度下确实横向溢出，并且增强模式能提供额外可视宽度或左借位时才有意义；
+    // 已开启时仍保留按钮，让用户可以收回到普通滚动范围。
     commitCanToggleExpandedScroll(
       expandedScrollEnabledRef.current || (hasFrameHorizontalOverflow && hasExpandedScrollBenefit),
     );
 
     maxViewportLeftOffsetRef.current = maxLeftOffset;
     virtualScrollTrackWidthRef.current = measuredScrollbarWidth;
-    commitViewportMaxWidth(`${Math.ceil(maxViewportWidth)}px`);
-    // Rounding up can leave the mounted track up to 1px wider than the track used for the
-    // overflow test; near-threshold subpixel overflow then mount/unmounts the track every
-    // frame and perturbs timeline height.
-    commitScrollbarWidth(`${measuredScrollbarWidth}px`);
+    // 普通模式由 CSS 跟随 frame，避免“读像素 → React 提交 → 再启动宽度过渡”的逐帧反馈。
+    commitViewportMaxWidth(
+      expandedScrollEnabledRef.current ? `${Math.ceil(maxViewportWidth)}px` : "100%",
+    );
+    // 向上取整会让已挂载 track 比用于 overflow 判断的槽宽最多多 1px，
+    // 子像素 overflow 恰好靠近 1px 阈值时会导致 track 每帧挂载/卸载并扰动 timeline 高度。
+    commitScrollbarWidth(expandedScrollEnabledRef.current ? `${measuredScrollbarWidth}px` : "100%");
     commitVirtualScrollbarSticky(
       shouldUseMarkdownTableStickyScrollbar({
         root,
@@ -729,9 +715,8 @@ export function MarkdownTable({ className, children, node: _node, ...props }: Ma
     }
 
     const currentVirtualScrollLeft = viewportLeftOffsetRef.current + viewport.scrollLeft;
-    // Left-borrowing widens the table area leftward; it does not mean content is already
-    // clipped at the scroll container's left. The left shadow appears only once real
-    // internal scrollLeft exists; the right shadow still follows virtual progress.
+    // 向左借位只是把表格区域扩到左侧，不代表表格内容已经在滚动容器左边被遮住；
+    // 左侧阴影只应该在真实内部 scrollLeft 产生后出现，右侧阴影继续按虚拟总进度判断。
     const hasHiddenLeft = viewport.scrollLeft > 1;
     const hasHiddenRight = currentVirtualScrollLeft < maxScrollLeft - 1;
     setNextEdgeShadowState(
@@ -761,9 +746,8 @@ export function MarkdownTable({ className, children, node: _node, ...props }: Ma
       return;
     }
 
-    // Lay the viewport out at natural content width first, then allow growth up to the
-    // frame width plus borrowable right space; a plain w-full loses the shrink-to-fit
-    // semantics small tables rely on.
+    // 表格 viewport 需要先按内容自然宽度排布，再最多扩展到当前 frame 宽度
+    // 加上右侧可借用空间；直接 w-full 会丢失小表格按内容收缩的布局语义。
     let rafId: number | null = null;
     let rectWatchRafId: number | null = null;
     let rectWatchUntil = 0;
@@ -788,9 +772,9 @@ export function MarkdownTable({ className, children, node: _node, ...props }: Ma
         !isMarkdownTableObservedRectEqual(latestFrameRect, nextFrameRect);
 
       if (rectChanged) {
-        // Panel collapse can move only the chat root's left/right; ResizeObserver may not
-        // fire. Polling a rect signature keeps side-borrow and track width following the
-        // layout animation.
+        widthMotionRef.current?.dispose();
+        // status panel 收起/展开可能只改变 chat root 的 left/right 位置，
+        // ResizeObserver 不一定会触发；轮询 rect 签名能让左右借位和滚动槽宽跟随布局动画更新。
         latestRootRect = nextRootRect;
         latestFrameRect = nextFrameRect;
         scheduleMeasure();
@@ -873,54 +857,23 @@ export function MarkdownTable({ className, children, node: _node, ...props }: Ma
       }
 
       event.preventDefault();
-      // Borrow position and content scroll used to be maintained separately and overwrite
-      // each other at the boundary. Map a single virtual scrollLeft: consume leftOffset
-      // first, hand the remainder to the real viewport.scrollLeft.
+      // 向左借位和表格内容滚动原来各自维护位置，边界处会互相覆盖导致无法回滚；
+      // 现在统一用虚拟 scrollLeft 映射：先消耗 leftOffset，再把剩余量交给真实 viewport.scrollLeft。
       commitVirtualScrollLeft(virtualScrollLeftRef.current + horizontalDelta);
       updateViewportLayout();
     };
 
-    // Perf: p12 traces showed streaming children rebuilding the observer with synchronous
-    // layout reads. Bind the observer lifecycle to the DOM node only; content changes go
-    // through ResizeObserver, coalesced into the next frame's measurement.
-    let rafId: number | null = null;
-    const debouncedUpdate = () => {
-      if (rafId !== null) return;
-      rafId = requestAnimationFrame(() => {
-        rafId = null;
-        updateEdgeShadowState();
-      });
-    };
-
+    // root/frame 的尺寸 observer 已统一更新宽度、thumb 和阴影；这里仅处理用户滚动，
+    // 不再为同一 viewport/table 再建 observer 并排一轮重复测量。
     updateEdgeShadowState();
     viewport.addEventListener("scroll", updateEdgeShadowState, {
       passive: true,
     });
     viewport.addEventListener("wheel", handleWheel, { passive: false });
 
-    if (typeof ResizeObserver === "undefined") {
-      window.addEventListener("resize", debouncedUpdate);
-      return () => {
-        viewport.removeEventListener("scroll", updateEdgeShadowState);
-        viewport.removeEventListener("wheel", handleWheel);
-        window.removeEventListener("resize", debouncedUpdate);
-        if (rafId !== null) cancelAnimationFrame(rafId);
-      };
-    }
-
-    const resizeObserver = new ResizeObserver(() => {
-      debouncedUpdate();
-    });
-    resizeObserver.observe(viewport);
-    resizeObserver.observe(table);
-    window.addEventListener("resize", debouncedUpdate);
-
     return () => {
       viewport.removeEventListener("scroll", updateEdgeShadowState);
       viewport.removeEventListener("wheel", handleWheel);
-      resizeObserver.disconnect();
-      window.removeEventListener("resize", debouncedUpdate);
-      if (rafId !== null) cancelAnimationFrame(rafId);
     };
   }, [
     commitVirtualScrollLeft,
@@ -950,9 +903,8 @@ export function MarkdownTable({ className, children, node: _node, ...props }: Ma
       const frameRect = frame.getBoundingClientRect();
       const viewportRect = verticalViewport.getBoundingClientRect();
       const dockHeight = readMarkdownTableDockHeight(root);
-      // When scrolled up, the jump-to-bottom button sits above the composer dock; subtracting
-      // only the dock puts the sticky bar and the button in the same band, letting the wide
-      // track cover the button.
+      // 离底时“回到底部”按钮位于 composer dock 上方；只扣 dock 会让长表
+      // sticky 滚动条与按钮占用同一条水平带，导致按钮被宽滚动槽遮挡。
       const backToBottomClearance = readMarkdownTableBackToBottomClearance(root);
       const offset = resolveMarkdownTableStickyScrollbarOffset({
         frameTop: frameRect.top,
@@ -972,8 +924,8 @@ export function MarkdownTable({ className, children, node: _node, ...props }: Ma
     const syncDockObservation = () => {
       const nextDock =
         root?.querySelector<HTMLElement>(MARKDOWN_TABLE_V4_COMPOSER_DOCK_SELECTOR) ?? null;
-      // The MutationObserver also tracks the jump-to-bottom button inside the dock; even
-      // when the dock node itself is unchanged, schedule a geometry pass.
+      // MutationObserver 也负责感知 dock 内回到底部按钮的挂载/卸载；即使 dock
+      // 节点本身未变化也必须安排一次几何更新。
       if (nextDock === observedDock) {
         scheduleStickyOffset();
         return;
@@ -984,18 +936,16 @@ export function MarkdownTable({ className, children, node: _node, ...props }: Ma
       scheduleStickyOffset();
     };
 
-    // V4 virtual rows position via transform, and native sticky is clamped by transformed
-    // ancestors. Compute the vertical offset from timeline scroll instead, still clamped
-    // to the table's own top/bottom.
+    // V4 virtual row 使用 transform 定位，原生 sticky 会被 transformed ancestor
+    // 限制在自然位置。改为跟随 timeline scroll 计算纵向补偿，且仍受当前表格上下边界约束。
     updateStickyOffset();
     verticalViewport.addEventListener("scroll", scheduleStickyOffset, { passive: true });
     window.addEventListener("resize", scheduleStickyOffset);
     resizeObserver?.observe(frame);
     resizeObserver?.observe(verticalViewport);
     syncDockObservation();
-    // Draft/empty-state switches conditionally mount or replace the V4 composer dock;
-    // watching only the initial node misses the new dock's height growth. Also observe
-    // subtree mutations at the root and rebind.
+    // draft/空态切换会条件挂载或替换 V4 composer dock；只观察初始节点会让
+    // 新 dock 的输入增高不再触发吸底重算，因此同时跟踪根节点的子树变化并重新绑定。
     const dockMutationObserver =
       typeof MutationObserver === "undefined" || !root
         ? null
@@ -1080,9 +1030,8 @@ export function MarkdownTable({ className, children, node: _node, ...props }: Ma
 
       const trackRect = track.getBoundingClientRect();
       isVirtualScrollbarDraggingRef.current = true;
-      // The thumb is a child of the track; presses on it must not bubble to the track's
-      // click-to-jump. Remember the pointer's offset within the thumb and keep it through
-      // the drag so the thumb never snaps to center.
+      // thumb 是 track 的子元素，按住 thumb 时不能冒泡到 track 的点击跳转逻辑；
+      // 记录指针在 thumb 内的位置，拖动时保持这个相对偏移，避免 thumb 突然居中跳动。
       virtualScrollbarDragOffsetRef.current = Math.max(
         0,
         event.clientX - trackRect.left - virtualScrollThumbLeftRef.current,
@@ -1167,7 +1116,15 @@ export function MarkdownTable({ className, children, node: _node, ...props }: Ma
     link.remove();
     URL.revokeObjectURL(url);
   }, [getRows, intl]);
+  useEffect(() => () => widthMotionRef.current?.dispose(), []);
+
   const handleToggleExpandedScroll = useCallback(() => {
+    widthMotionRef.current?.dispose();
+    const motion = prepareTableWidthMotion(
+      contentWidthRef.current,
+      virtualScrollbarWrapperRef.current,
+    );
+    widthMotionRef.current = motion;
     const nextExpandedScrollEnabled = !expandedScrollEnabledRef.current;
     commitExpandedScrollEnabled(nextExpandedScrollEnabled);
 
@@ -1176,14 +1133,13 @@ export function MarkdownTable({ className, children, node: _node, ...props }: Ma
       commitViewportLeftOffset(0);
       const viewport = scrollViewportRef.current;
       if (viewport) {
-        // Leaving enhanced mode can leave virtual position consumed by left-borrow. Clear
-        // leftOffset first, then map the same virtual scrollLeft back to the real one so
-        // content does not jump to the start.
+        // 从增强模式收回普通模式时，既有的虚拟滚动位置可能被左借位消耗；
+        // 先清掉 leftOffset 再把同一个虚拟 scrollLeft 映射回真实 scrollLeft，避免表格内容跳回开头。
         viewport.scrollLeft = virtualScrollLeftRef.current;
       }
     }
 
-    requestAnimationFrame(() => {
+    motion.measure(() => {
       measureViewportMaxWidth();
       latestMeasureEdgeShadowStateRef.current();
     });
@@ -1201,16 +1157,16 @@ export function MarkdownTable({ className, children, node: _node, ...props }: Ma
   const previewDescription = intl.formatMessage({
     id: "markdownTable.previewDescription",
   });
-  // viewportMaxWidth is the virtual track width behind virtualScrollMax and the thumb.
-  // The content layer translateX-borrows leftward, so add the borrowed width back on the
-  // right or the visual right edge follows the shift.
+  // viewportMaxWidth 是虚拟滚动槽宽，用来计算 virtualScrollMax 和 thumb；
+  // 内容层本身会 translateX 向左借位，所以需要把借出去的宽度补回右侧，避免视觉右边界跟着左移。
   const contentViewportMaxWidth =
     viewportLeftOffset > 0
       ? `calc(${viewportMaxWidth} + ${Math.ceil(viewportLeftOffset)}px)`
       : viewportMaxWidth;
 
-  return (
-    <div ref={rootRef} className="my-0 flex min-w-0 flex-col gap-2">
+  // 尺寸跟随不能让复制/下载/预览工具反复重建；语言和模式变化仍更新这些控件。
+  const toolbar = useMemo(
+    () => (
       <div className="flex items-center justify-end gap-1" data-markdown-table-toolbar="">
         <MarkdownTableActionButton
           label={copyLabel}
@@ -1236,6 +1192,23 @@ export function MarkdownTable({ className, children, node: _node, ...props }: Ma
           </MarkdownTableActionButton>
         ) : null}
       </div>
+    ),
+    [
+      canToggleExpandedScroll,
+      copyLabel,
+      downloadLabel,
+      previewLabel,
+      scrollModeLabel,
+      expandedScrollEnabled,
+      handleCopyMarkdown,
+      handleDownloadCsv,
+      handleToggleExpandedScroll,
+    ],
+  );
+
+  return (
+    <div ref={rootRef} className="my-0 flex min-w-0 flex-col gap-2">
+      {toolbar}
       <div
         ref={frameRef}
         className="group/markdown-table-frame relative w-full"
@@ -1243,20 +1216,16 @@ export function MarkdownTable({ className, children, node: _node, ...props }: Ma
         data-markdown-table-virtual-scroll-sticky={virtualScrollbarSticky ? "true" : "false"}
       >
         <div
-          className={cn(
-            "min-w-full w-max",
-            viewportLeftOffset <= 0 &&
-              "transition-[max-width] duration-200 ease-out motion-reduce:transition-none",
-          )}
+          ref={contentWidthRef}
+          className="min-w-full w-max transition-none ease-out motion-reduce:transition-none"
           style={{
             maxWidth: contentViewportMaxWidth,
             transform: viewportLeftOffset > 0 ? `translateX(-${viewportLeftOffset}px)` : undefined,
           }}
         >
           <div
-            // Edge shadows already signal horizontal overflow; a native scrollbar adds noise
-            // at the message block's bottom. The outer width container caps at
-            // frame width + rightDistance; the scroll viewport fills exactly that.
+            // 表格已有边缘阴影提示横向溢出，显示系统滚动条会在消息块底部产生额外视觉噪音；
+            // 外层宽度容器按 frame 宽度 + rightDistance 计算最大宽度，滚动 viewport 只占满该容器。
             className="relative w-full overflow-hidden rounded-xl border border-border"
           >
             <div
@@ -1282,19 +1251,16 @@ export function MarkdownTable({ className, children, node: _node, ...props }: Ma
         <div
           ref={virtualScrollbarWrapperRef}
           aria-hidden={!virtualScrollbarVisible}
-          // Under V4's transformed rows, sticky is emulated via relative + translateY;
-          // computed position cannot express the product state. Expose it explicitly for
-          // cross-implementation E2E and a11y diagnostics.
+          // V4 transformed virtual row 下 sticky 由 relative + translateY 模拟，
+          // computed position 不能表达产品语义；显式状态供跨实现的 E2E 与可访问性诊断读取。
           data-markdown-table-virtual-scroll-sticky={virtualScrollbarSticky ? "true" : "false"}
           data-markdown-table-virtual-scroll-visible={virtualScrollbarVisible ? "true" : "false"}
-          // Track width equals frameRect.width + rightDistance minus the message column's
-          // responsive right padding. Long tables must scroll horizontally while reading
-          // vertically; the sticky bottom avoids the composer and bottom panels. On overflow
-          // changes toggle visibility only — keep the node and its vertical slot so the
-          // timeline height never jumps.
+          // 滚动条槽宽必须等于 frameRect.width + rightDistance 再扣掉消息列响应式右 padding；
+          // 长表格需要在纵向阅读时也能横向滚动，sticky 底部要避让 composer 和底部面板。
+          // overflow 测量变化时只切换可见性，保留节点和纵向占位，避免扰动 timeline 高度。
           style={{ width: scrollbarWidth }}
           className={cn(
-            "pointer-events-none py-1 opacity-0 transition-[width,opacity] duration-200 ease-out motion-reduce:transition-none",
+            "pointer-events-none py-1 opacity-0 transition-opacity duration-200 ease-out motion-reduce:transition-none",
             virtualScrollbarVisible
               ? "visible group-hover/markdown-table-frame:pointer-events-auto group-hover/markdown-table-frame:opacity-100"
               : "invisible",
@@ -1318,7 +1284,7 @@ export function MarkdownTable({ className, children, node: _node, ...props }: Ma
               onPointerDown={handleVirtualScrollbarThumbPointerDown}
               onPointerMove={handleVirtualScrollbarThumbPointerMove}
               onPointerUp={handleVirtualScrollbarThumbPointerEnd}
-              style={virtualScrollThumbStyle}
+              ref={virtualScrollThumbRef}
             />
           </div>
         </div>
@@ -1345,6 +1311,48 @@ export function MarkdownTable({ className, children, node: _node, ...props }: Ma
       </Dialog>
     </div>
   );
+}
+
+/** 只有用户切换表格模式才增加尺寸过渡；外层 resize 跟随当前几何，不叠加追赶动画。 */
+function prepareTableWidthMotion(content: HTMLElement | null, scrollbar: HTMLElement | null) {
+  let active = true;
+  let frame = 0;
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (!reduced) {
+    if (content) {
+      content.style.transitionProperty = "max-width";
+      content.style.transitionDuration = "200ms";
+    }
+    if (scrollbar) scrollbar.style.transitionProperty = "width, opacity";
+  }
+  const dispose = () => {
+    if (!active) return;
+    active = false;
+    cancelAnimationFrame(frame);
+    content?.style.removeProperty("transition-property");
+    content?.style.removeProperty("transition-duration");
+    scrollbar?.style.removeProperty("transition-property");
+  };
+  return {
+    dispose,
+    measure(update: () => void) {
+      frame = requestAnimationFrame(() => {
+        if (!active) return;
+        update();
+        frame = requestAnimationFrame(() => {
+          const animations = [content, scrollbar]
+            .flatMap((node) => node?.getAnimations() ?? [])
+            .filter(
+              (animation) =>
+                animation instanceof CSSTransition &&
+                /^(max-width|width)$/.test(animation.transitionProperty),
+            );
+          // 零尺寸差、减少动画、完成及取消都按真实生命周期清理，不用定时器猜结束。
+          void Promise.allSettled(animations.map((animation) => animation.finished)).then(dispose);
+        });
+      });
+    },
+  };
 }
 
 function MarkdownTableEdgeShadow({

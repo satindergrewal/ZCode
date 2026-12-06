@@ -55,17 +55,17 @@ async function downloadFile(url: string, destinationPath: string): Promise<void>
   if (!response.ok || !response.body) {
     throw new Error(`Download failed: HTTP ${response.status} (${url})`);
   }
-  // The DOM fetch ReadableStream and its node:stream/web namesake are incompatible under @types/node,
-  // so bridge explicitly once; at runtime the object already is a Node web stream.
+  // DOM fetch 的 ReadableStream 与 node:stream/web 的同名类型在 @types/node 下不兼容，
+  // 这里做一次显式桥接；运行时对象本身就是 Node 的 web stream。
   const body = response.body as unknown as NodeWebReadableStream<Uint8Array>;
   await pipeline(Readable.fromWeb(body), createWriteStream(destinationPath, { flags: "w" }));
 }
 
 /**
- * Prepare the target platform's Node binary (pinned v22.16.0). Lookup order:
- * 1. the existing remote-asset mock-cdn cache (avoids duplicate downloads);
- * 2. this package's own cache;
- * 3. download the tar.xz from the Node dist mirror (see resolveNodeDistBase), extract bin/node, and fill the own cache.
+ * 准备目标平台的 Node 二进制（固定 v22.16.0）。查找顺序：
+ * 1. 现有远端资产链的 mock-cdn 缓存（避免重复下载）；
+ * 2. 本包自有缓存；
+ * 3. 从 Node dist 镜像（见 resolveNodeDistBase）下载 tar.xz 并解出 bin/node 后写入自有缓存。
  */
 async function ensureNodeBinary(repoRoot: string, target: ServerTarget): Promise<string> {
   const mockCdnReleasesDir = join(repoRoot, "packages/desktop/mock-cdn/releases");
@@ -139,11 +139,13 @@ async function ensureNodeBinary(repoRoot: string, target: ServerTarget): Promise
 
 async function ensureAgentBundle(repoRoot: string, skipBuild: boolean): Promise<string> {
   const bundlePath = join(repoRoot, "apps/zcode-cli/packages/cli/dist/zcode.cjs");
-  if (await pathExists(bundlePath)) return bundlePath;
   if (skipBuild) {
+    if (await pathExists(bundlePath)) return bundlePath;
     throw new Error(`Agent bundle missing: ${bundlePath} (remove --skip-agent-build to build it)`);
   }
-  log("agent bundle missing, building via scripts/build-desktop-agent-cli.mjs");
+  // Bug 原因：第一目标过去只按 bundle 是否存在决定构建，bootstrap 会把上一代 dist
+  // 复制进所有平台 archive。只有本轮第一目标真实构建后，后续目标才允许 skipBuild 复用。
+  log("building current agent bundle via scripts/build-desktop-agent-cli.mjs");
   await runCommand(
     process.execPath,
     [join(repoRoot, "scripts/build-desktop-agent-cli.mjs")],
@@ -156,10 +158,10 @@ async function ensureAgentBundle(repoRoot: string, skipBuild: boolean): Promise<
 }
 
 async function resolveNativeToolsDir(repoRoot: string, target: ServerTarget): Promise<string> {
-  // Fix: reuse used to be purely existence-based across mock-cdn/releases/*/tools or bundled-tools. The remote macOS asset is pinned to rg13 and
-  // was mistaken for the standalone Server release's rg14; those dirs can also lack license notices. Everything now goes through
-  // prepare-native-search-tools.mjs, which prepares into the server-cli own cache per the target release plan: download via the internal registry when configured,
-  // else unpack the repo archive; cache hits still pass version, digest and arch checks and refresh the sibling notice.
+  // 修复：此前按“文件存在”复用 mock-cdn/releases/*/tools 或 bundled-tools。远端 macOS 资源固定为 rg13，
+  // 会被当成独立 Server 发行包的 rg14 复用；这些目录也可能缺少工具许可声明。现在统一交给
+  // prepare-native-search-tools.mjs 按目标 release plan 准备到 server-cli 自有缓存：内网依赖源已配置时下载，
+  // 未配置时解包仓库归档；缓存命中同样要通过版本、摘要与架构校验，并刷新同目录声明。
   const [platform, arch] = target.split("-");
   const cacheDir = join(repoRoot, "node_modules/.cache/zcode-server-cli", "tools", target);
   log(`prepare native search target assets: ${target}`);
@@ -173,6 +175,17 @@ async function resolveNativeToolsDir(repoRoot: string, target: ServerTarget): Pr
     ],
     repoRoot,
   );
+  if (platform === "win32") {
+    await runCommand(
+      process.execPath,
+      [
+        join(repoRoot, "scripts/build-windows-runtime-host.mjs"),
+        `--arch=${arch}`,
+        `--output-dir=${join(cacheDir, "runtime-host")}`,
+      ],
+      repoRoot,
+    );
+  }
   if (!(await pathExists(cacheDir)))
     throw new Error(`Native search tools preparation produced no directory for ${target}`);
   return cacheDir;
@@ -192,7 +205,7 @@ async function resolveWorkspacePackageDirs(repoRoot: string): Promise<Map<string
         };
         if (packageJson.name) map.set(packageJson.name, join(root, entry.name));
       } catch {
-        // Non-package dirs do not affect staging of other workspace packages.
+        // 非 package 目录不影响其它 workspace 包 staging。
       }
     }
   }
@@ -216,7 +229,7 @@ async function main(): Promise<void> {
   const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
   const repoRoot = await findRepoRoot(packageRoot);
   const target = parseTarget(argv);
-  // The build only reads and ships existing notices; the explicit licenses command validates. The runtime server never depends on repo scripts.
+  // 构建只读取并附带已有声明，校验由显式 licenses 命令负责；运行时 server 不依赖仓库脚本。
   const { readThirdPartyNotices, readNodeNotices } = (await import(
     pathToFileURL(join(repoRoot, "scripts/third-party-notices.mjs")).href
   )) as {
@@ -253,6 +266,7 @@ async function main(): Promise<void> {
     appVersion,
     distDir,
     agentBundlePath,
+    bundledSkillsDir: join(repoRoot, "apps/zcode-cli/packages/bundled-skills"),
     nodeBinaryPath,
     notices: {
       thirdParty: thirdParty.toString("utf8"),
@@ -265,6 +279,7 @@ async function main(): Promise<void> {
     officialPluginsDir,
     outputDir: join(packageRoot, "dist-release"),
     archive: !argv.includes("--no-archive"),
+    componentArchives: !argv.includes("--skip-component-archives"),
   });
 
   log(`release dir: ${staged.releaseDir}`);

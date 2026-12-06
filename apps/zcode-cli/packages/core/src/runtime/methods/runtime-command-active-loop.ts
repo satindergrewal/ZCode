@@ -58,7 +58,8 @@ export async function drainPendingRuntimeCommandsForActiveLoop(
     // No new TurnStarted here; carry consumed facts to this turn terminal, structured subagent sources only, no Bash.
     if (
       removed.mode === "task-notification" &&
-      removed.originMeta?.backgroundSource === "subagent"
+      removed.originMeta?.backgroundSource === "subagent" &&
+      removed.originMeta.subagentStall === undefined
     ) {
       backgroundSubagentResultConsumed = true;
     }

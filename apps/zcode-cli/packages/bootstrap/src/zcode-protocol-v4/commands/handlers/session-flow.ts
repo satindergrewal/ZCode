@@ -1,3 +1,4 @@
+import { normalizeGenUiInput } from "@zcode/core";
 // Session-flow commands: sendText / stop (the pattern template).
 // One file per command group: handlers are pure (host, envelope) -> CommandResult|undefined,
 // decision logic drives core directly, environment capabilities via host hooks (transition notes in ../types.ts).
@@ -7,11 +8,12 @@ import type {
   CommandResult,
 } from "@zcode/shared/zcode-protocol-v4";
 import { isHighspeedProviderId } from "@zcode/shared";
-import { createModelExecutionContext } from "../../../zcode-protocol/model-execution.js";
+import { createModelExecutionContext } from "../../../session-execution/index.js";
 import { mapAttachmentRefsToTurnAttachments } from "../attachment-refs.js";
 import {
   applyHeldQueueDisposition,
   hasPromptInput,
+  resolveOrdinaryQueueModelSelection,
   resolveSubmittedExecutionState,
   V4InputAdmissionRejectedError,
 } from "../input-admission.js";
@@ -23,7 +25,7 @@ import {
   V4PromptRejectedError,
 } from "../prompt-turn.js";
 import { requireRecord } from "../record-access.js";
-import type { V4CommandCoreHost, V4QueuedTurnExecution, V4SessionRecordView } from "../types.js";
+import type { V4CommandCoreHost, V4SessionRecordView, V4TurnExecution } from "../types.js";
 import { V4CommandNoopError } from "../../v4-gateway.js";
 
 /** The wait-idle poll: a 25ms interval, 5s timeout. */
@@ -47,7 +49,11 @@ async function sendText(
   host: V4CommandCoreHost,
   envelope: CommandEnvelope,
 ): Promise<CommandResult | undefined> {
-  const rawPayload = envelope.payload as CommandPayloadMap["sendText"];
+  const originalPayload = envelope.payload as CommandPayloadMap["sendText"];
+  const rawPayload = {
+    ...originalPayload,
+    ...normalizeGenUiInput(originalPayload.text, originalPayload.genUiContext),
+  };
   const record = requireRecord(host, envelope.sessionId);
   // Root cause: the old check saw body only; attachment-only queries already allowed by the UI were misjudged empty in the CLI.
   if (
@@ -58,7 +64,6 @@ async function sendText(
   }
   const activeAutomationId = resolveTurnAutomationId({
     automationId: rawPayload.automationId,
-    inputId: envelope.commandId,
   });
   // Root cause: Highspeed admission and automation dispatch come from different upstreams; on contract drift one turn could receive
   // automationId, highspeedMeta, and speed-up execution material together. The scheduled execution identity wins:
@@ -76,16 +81,26 @@ async function sendText(
       }
     : rawPayload;
   // The canonical intent and admission must see the same payload, or the transcript keeps a credential-less speed-up marker.
-  const intentEnvelope = dropsHighspeed ? ({ ...envelope, payload } as CommandEnvelope) : envelope;
+  const intentEnvelope = { ...envelope, payload } as CommandEnvelope;
   const attachments = await mapAttachmentRefsToTurnAttachments(record.app, payload.attachments);
   const submittedExecutionState = resolveSubmittedExecutionState(record, payload);
   const submissionIntent = (options: Parameters<typeof inputIntentMetadata>[1]) =>
-    inputIntentMetadata(intentEnvelope, { ...options, ...submittedExecutionState });
+    inputIntentMetadata(intentEnvelope, {
+      ...options,
+      ...submittedExecutionState,
+      genUiContext: payload.genUiContext,
+    });
   const routingMode = host.getInputRoutingMode?.(envelope.sessionId ?? "") ?? null;
   const forceStartNow = payload.requestedDelivery === "startNow";
+  // When the queue head is edit-locked by the composer, Core can be fully idle; without
+  // forcing the queue, startNow would jump over the locked item.
+  const queueHeadEditLocked =
+    !forceStartNow &&
+    routingMode === "enqueue" &&
+    host.isQueueHeadEditLocked?.(record.app.sessionId) === true;
   // A speed-up turn = standard Selection pointing at the speed-up provider + one-shot execution material; detect via the Family
   // predicate, never a single provider-id constant, or a BigModel account's card silently drops as a plain turn.
-  const highspeedExecution: V4QueuedTurnExecution | undefined = isHighspeedProviderId(
+  const highspeedExecution: V4TurnExecution | undefined = isHighspeedProviderId(
     payload.modelSelection?.providerId,
   )
     ? payload.modelExecution
@@ -102,17 +117,33 @@ async function sendText(
       routingMode === "guide");
 
   const queueHighspeedTurn = async (): Promise<CommandResult | undefined> => {
-    if (!highspeedExecution) {
+    const highspeedSelection = payload.modelSelection;
+    if (!highspeedExecution || !highspeedSelection) {
       throw new V4InputAdmissionRejectedError(
         "fault.command.inputRejected",
         "Highspeed queue requires turn execution material",
       );
     }
+    const ordinarySelection = resolveOrdinaryQueueModelSelection(
+      record,
+      highspeedExecution.selectionFallback?.target,
+    );
+    const retainQueuedTurnExecution = host.retainQueuedTurnExecution;
+    // Root cause: the queue once persisted the one-shot Highspeed Selection into the QueueItem,
+    // so recall-to-edit restored it into the Composer and polluted the next fallback. The queue
+    // stores only the ordinary submitted model; the speed-up Selection and its credentials must
+    // reside in CLI memory as one execution bundle.
     // Speed-up credentials live in CLI memory only: fetched by (sessionId, sourceCommandId) at promotion, never into queue events.
-    host.retainQueuedTurnExecution?.(record.app.sessionId, envelope.commandId, highspeedExecution);
+    if (retainQueuedTurnExecution) {
+      retainQueuedTurnExecution(record.app.sessionId, envelope.commandId, {
+        modelSelection: highspeedSelection,
+        modelExecution: highspeedExecution,
+      });
+    }
     try {
       const requestedDelivery = routingMode === "guide" ? "guide" : "queue";
-      // The speed-up turn's Selection must enter the canonical intent: promotion reads the model from the queue item, never the session.
+      // The speed-up turn's Selection must enter the canonical intent as the ordinary model:
+      // promotion reads the model from the queue item, never from the session.
       const intent = submissionIntent({
         text: payload.text,
         requestedDelivery,
@@ -120,6 +151,11 @@ async function sendText(
         ...(routingMode === "guide" ? { fallbackReasonCode: HIGHSPEED_QUEUE_FALLBACK_REASON } : {}),
         attachmentRefs: payload.attachments,
       });
+      intent.modelSelection = ordinarySelection;
+      if (!retainQueuedTurnExecution) delete intent.highspeed;
+      // Enqueueing matches the canonical edit-enqueue: submit only the ordinary Selection. Core
+      // writes it into the resident session model; the execution never enters admission and is
+      // applied from the staged bundle at the promotion boundary.
       const queued = await startPromptTurn(host, record, {
         content: payload.text,
         ...(payload.browserAmbientContext
@@ -143,7 +179,9 @@ async function sendText(
         inputId: envelope.commandId,
       };
     } catch (error) {
-      host.deleteQueuedTurnExecution?.(record.app.sessionId, envelope.commandId);
+      if (retainQueuedTurnExecution) {
+        host.deleteQueuedTurnExecution?.(record.app.sessionId, envelope.commandId);
+      }
       throw error;
     }
   };
@@ -155,7 +193,6 @@ async function sendText(
   }
   const foregroundPromotionLeaseId = forceStartNow ? `send-now:${envelope.commandId}` : undefined;
   let foregroundPromotionLeaseAcquired = false;
-  let preempted = false;
   const releaseForegroundPromotionLease = () => {
     if (!foregroundPromotionLeaseAcquired || !foregroundPromotionLeaseId) return;
     record.app.runtime.releaseForegroundPromotionLease(foregroundPromotionLeaseId);
@@ -184,7 +221,7 @@ async function sendText(
         payload.heldQueueDisposition,
         payload.expectedHeldQueueItemIds,
       );
-      preempted = await preemptActiveTurnAndWait(host, record, {
+      await preemptActiveTurnAndWait(host, record, {
         abortMessage: "v4 sendText startNow preempts active turn",
         goalPausedMutationReason: "send_now_goal_paused",
         preserveQueueAutoDrainOnCancel: true,
@@ -229,9 +266,11 @@ async function sendText(
         ? { browserAmbientContext: payload.browserAmbientContext }
         : {}),
       inputId: envelope.commandId,
-      // Immediate-send switched the runtime turn, so in-flight user input missed the human hint.
-      // Mark plain text only on Core's actual preemption receipt; idle and attachment input keep the legacy path.
-      ...(preempted && !attachments?.length ? { inputPresentation: "user_steer" as const } : {}),
+      // Immediate-send is the user's newest instruction: after preemption the turn starts like an
+      // idle one, as a plain user message with no mid-turn hint.
+      // Fix root cause: marking user_steer after preemption made the model see a "continue the
+      // current turn" hint; with MCS off that hint also merged into the previous request's
+      // already-sent tool_result, rewriting what that request had cached.
       intent,
       ...(payload.context_refs ? { sharedContextRefs: payload.context_refs } : {}),
       ...turnBackgroundAttributionOf(payload),
@@ -244,6 +283,7 @@ async function sendText(
       // The promotion lease belongs to Core busy authority; without requireIdle,
       // the post-preemption startNow lands in the deferred queue, drained automatically only once the lease releases.
       ...(forceStartNow ? { requireIdle: true } : {}),
+      ...(queueHeadEditLocked ? { requireQueue: true } : {}),
     });
   } catch (error) {
     if (
@@ -397,7 +437,7 @@ export async function preemptActiveTurnAndWait(
     /** When false (queue promotion inserts input), skip the goal pause: the goal stays active and the promoted prompt's post-turn goal loop continues the mission. */
     suppressGoalPauseOnCancel?: boolean;
   },
-): Promise<boolean> {
+): Promise<void> {
   const bootstrapAbortController = record.activeAbortController;
   // A background notification's model-only turn holds foreground authority via the Core runtime command
   // independently, creating no Bootstrap activeAbortController.
@@ -418,7 +458,6 @@ export async function preemptActiveTurnAndWait(
     }
   }
   await waitForSessionIdle(record);
-  return runtimeStop?.kind === "stopped";
 }
 
 export const sessionFlowHandlers = { sendText, stop };

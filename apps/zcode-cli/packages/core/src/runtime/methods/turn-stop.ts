@@ -1,14 +1,17 @@
+import { committedToolSearchDelivery } from "./turn-output-token-continuation.js";
 import { HookEventName, TurnMachineImpl, createMessageId, createPartId } from "../deps.js";
 import type { MessageId, Model, TraceContext } from "../deps.js";
 import { emptyTokenUsageInfo, toTokenUsageInfo } from "../helpers/index.js";
 import type { RuntimeModelTextResult } from "../types.js";
 import type { AgentRuntimeInternal } from "../internal.js";
 import { drainInlineGuideForNextRequest } from "./turn-guide-drain.js";
+import { persistAnnouncements } from "./context-refresh.js";
+import { buildLifecycleHookContextEntry } from "./hooks.js";
 import { recordModelHistoryRound, type RegularTurnLoopState } from "./turn-loop-state.js";
 import {
-  appendTurnRequestEntries,
   commitAssistantToTurnRequest,
   commitTurnRequestEntries,
+  markRepairedStep,
 } from "./turn-output-token-continuation.js";
 import { createRuntimeAssistantEntry } from "../../agent/message-history.js";
 
@@ -46,15 +49,22 @@ export async function persistCompletedAssistantStep(
   }
   let committed = commitAssistantToTurnRequest(runtime, state, options.result, undefined);
   if (!committed && options.includeEmptyAssistant) {
-    commitTurnRequestEntries(runtime, state.turnRequestState, [
-      createRuntimeAssistantEntry(
-        "",
-        undefined,
-        undefined,
-        model,
-        toTokenUsageInfo(options.result.usage),
+    commitTurnRequestEntries(
+      runtime,
+      state.turnRequestState,
+      markRepairedStep(
+        [
+          createRuntimeAssistantEntry(
+            "",
+            undefined,
+            undefined,
+            model,
+            toTokenUsageInfo(options.result.usage),
+          ),
+        ],
+        options.result,
       ),
-    ]);
+    );
     committed = true;
   }
   if (!committed) {
@@ -93,9 +103,11 @@ export async function persistCompletedAssistantStep(
     state.currentUserMessageId,
     options.assistantCreatedAt,
     {
+      toolSearchDelivery: committedToolSearchDelivery(state.turnRequestState),
       completed: Date.now(),
       finish: options.result.finishReason,
       tokens: persistedTokens,
+      signedReasoningReset: options.result.signedReasoningReset,
     },
     options.modelTraceContext,
     model,
@@ -117,8 +129,8 @@ export async function persistOutputTokenLimitErrorCarrier(
   const createdAt = Date.now();
   const tokens = emptyTokenUsageInfo();
 
-  // With partial and terminal error on one durable assistant, Compact cannot replay
-  // the partial while excluding the transcript-only error; split messages keep the filter.
+  // partial 与终态 error 共用 durable assistant 时，Compact 无法同时重放
+  // provider partial 并排除 transcript-only error。两者拆成独立消息后沿用既有过滤边界即可。
   await runtime.persistAssistantMessage(
     messageId,
     state.currentUserMessageId,
@@ -174,8 +186,8 @@ export async function finishModelStepWithoutToolCalls(
   });
   if (assistantCommitted) recordModelHistoryRound(state);
   if (state.automationCreateLimitReached) {
-    // Post-cap allows one text-only explanation; skip guides and Stop hooks
-    // or they re-request and stretch the tool-closed turn into a recovery loop.
+    // 上限命中后只允许这一轮纯文本说明。跳过 guide 和 Stop hook，避免它们再次
+    // 触发模型请求，把已经关闭工具的 turn 延长成新的恢复循环。
     if (state.activeTurn) {
       await this.fallbackPendingGuidesToQueue({
         activeTurn: state.activeTurn,
@@ -193,8 +205,9 @@ export async function finishModelStepWithoutToolCalls(
     return "break";
   }
   if (await drainInlineGuideForNextRequest(this, state)) {
-    // Normal text-only close is resumable: assistant persisted, guide enters as user role,
-    // same active turn, next request; no future-queue redirect.
+    // 正常 text-only 是可续跑边界：assistant 已持久化，guide 以 user role 进入历史，
+    // 保持同一 active turn 继续下一次 provider request，不改投 future queue。
+    state.normalInputPreparationPending = "text_guide";
     state.turnMachine = new TurnMachineImpl(state.turnMachine.aggregateResults());
     return "continue";
   }
@@ -207,17 +220,23 @@ export async function finishModelStepWithoutToolCalls(
   );
   if (this.shouldContinueAfterStopHooks(stopHookResult, state.stopHookContinuationCount)) {
     state.stopHookContinuationCount += 1;
-    const hookEntry = this.injectHookAdditionalContextIntoMessageHistory(
+    // Stop 的上下文写在这次 assistant 之后；先写库再进历史和当前请求，冷恢复原样回放。
+    const hookEntry = buildLifecycleHookContextEntry(
       HookEventName.Stop,
       stopHookResult.additionalContexts,
     );
-    appendTurnRequestEntries(state.turnRequestState, hookEntry ? [hookEntry] : []);
+    await persistAnnouncements(
+      this,
+      state.turnRequestState,
+      hookEntry ? [hookEntry] : [],
+      state.turnTraceContext,
+    );
     state.turnMachine = new TurnMachineImpl(state.turnMachine.aggregateResults());
     return "continue";
   }
   if (state.activeTurn) {
-    // When barrier/reservation blocks safe inlining, the authoritative queue remains fallback;
-    // consumable text-only guides already drained as user-role continuations.
+    // FIFO barrier / reservation 阻止本轮安全 inline 时，仍保留既有权威 queue 兜底；
+    // 正常可消费的 text-only guide 已在上方作为 user-role continuation drain。
     await this.fallbackPendingGuidesToQueue({
       activeTurn: state.activeTurn,
       events: state.events,
@@ -226,8 +245,8 @@ export async function finishModelStepWithoutToolCalls(
     });
   }
   if (state.activeTurn) state.activeTurn.steerable = false;
-  // assistant completed is model-step close only; a Stop hook may continue the product turn.
-  // Only the final break lets turn.ts persist the boundary post goal accounting.
+  // assistant completed 只代表 model step 收口；Stop hook 仍可能继续同一 product turn。
+  // 只有最终 break 才把它交给 turn.ts 在 goal accounting 后持久化最终 boundary。
   state.stableProductStartMessageId = state.currentUserMessageId;
   state.stableBoundaryAssistantMessageId = options.assistantMessageId;
   state.turnMachine = new TurnMachineImpl(

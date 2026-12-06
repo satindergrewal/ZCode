@@ -17,14 +17,6 @@ function eventFrom(sessionId: string, type: SessionEventType = SessionEventType.
   return { ...createSessionEvent(type, sessionId as never, {}), sessionId } as SessionEvent;
 }
 
-test("main-session events pass the gate", () => {
-  assert.equal(isMainSessionEvent(eventFrom(MAIN), MAIN), true);
-});
-
-test("actor/child-session events are dropped", () => {
-  assert.equal(isMainSessionEvent(eventFrom(ACTOR), MAIN), false);
-});
-
 test("every noisy actor event kind is dropped, not just some", () => {
   // The user-visible noise is exactly these: streamed deltas, tool calls (submit_result rides tool_call_*), turn terminals.
   for (const type of [

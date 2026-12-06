@@ -66,6 +66,7 @@ function stubRuntime() {
       return () => sinks.delete(sink);
     },
     getModelRef: () => MODEL,
+    close: async () => {},
     closeBrowserSession: async () => {},
     signal: (): AbortSignal | undefined => abortSignal,
     toolStarted: (toolCallId: string) => emit(SessionEventType.ToolCallStarted, toolCallId),
@@ -178,7 +179,7 @@ describe("driver 侧座位闸门", () => {
     expect(run.seatGate.stats()).toEqual({ limit: 1, working: 4, parked: 0 });
 
     // 其余三个的下一个 turn step：快路径未命中（runner 因此发 queued → waiting(slot)），随后停驻。
-    const parked = run.admissions.slice(1).map((admission, offset) => {
+    run.admissions.slice(1).map((admission, offset) => {
       expect(admission.tryAcquire?.({ model: MODEL })).toBeUndefined();
       return admission.acquire({
         model: MODEL,
@@ -187,7 +188,6 @@ describe("driver 侧座位闸门", () => {
     });
     await flush();
     expect(run.seatGate.stats()).toEqual({ limit: 1, working: 1, parked: 3 });
-    expect(parked).toHaveLength(3);
 
     // 工具跑完之后，同一个子代理的下一个请求就是 turn step 了——但它是此刻唯一在工作的那个，
     // 上界之内，所以照常通过（上界 1 永远留得下一个在跑的人）。

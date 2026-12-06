@@ -12,18 +12,66 @@ import type {
 } from "./index.js";
 
 /**
- * Invocation-scoped execution information between Runtime and Adapter.
+ * 会话用过的能力标签，adapter 写入归因 header `x-zcode-session-features`
+ * （docs/design/v2/model/session-features-header.md）。
+ * 词表只追加、不改名；废弃的标签保留常量，不复用名字。值必须是小写 snake_case。
+ */
+export const ModelRequestSessionFeature = {
+  /** 模型代码经 node_repl 调用了浏览器运行时，不论成败；旧路径（core 内置 js 工具）不打。 */
+  BrowserUse: "browser_use",
+  /** 模型代码经 node_repl 调用了 Computer Use 运行时，或调用了旧版 computer-use MCP 工具，不论成败。 */
+  ComputerUse: "computer_use",
+  /**
+   * 官方命令端点收到本会话创建 Sites 部署的请求（`POST /api/v1/sites/{siteId}/deployments`），
+   * 不看结果。
+   */
+  SiteDeploy: "site_deploy",
+  /** 模型调用 ToolSearch（local 模式下名为 LocalToolSearch）且执行成功。 */
+  ToolSearchCalled: "tool_search_called",
+  /** 主循环请求的 ToolSearch 实际生效模式为 local。 */
+  ToolSearchLocal: "tool_search_local",
+  /** 主循环请求的 ToolSearch 实际生效模式为 native。 */
+  ToolSearchNative: "tool_search_native",
+  /** 模型调用 CreateWorkflow 成功启动了后台 run。 */
+  WorkflowAuto: "workflow_auto",
+  /**
+   * 模型调用 CreateWorkflow 且有了结算结果，不论成败；权限拒绝（permission_denied）与工具未注册
+   * （tool_not_found）不算。成功启动时与 WorkflowAuto 同时出现。
+   */
+  WorkflowAutoAttempt: "workflow_auto_attempt",
+  /** 用户输入的内置 `/workflow` 命令被展开为工作流模板。 */
+  WorkflowCmd: "workflow_cmd",
+} as const;
+
+export type ModelRequestSessionFeature =
+  (typeof ModelRequestSessionFeature)[keyof typeof ModelRequestSessionFeature];
+
+const MODEL_REQUEST_SESSION_FEATURE_VALUES: ReadonlySet<string> = new Set(
+  Object.values(ModelRequestSessionFeature),
+);
+
+export function isModelRequestSessionFeature(value: unknown): value is ModelRequestSessionFeature {
+  return typeof value === "string" && MODEL_REQUEST_SESSION_FEATURE_VALUES.has(value);
+}
+
+/**
+ * Runtime 与 Adapter 之间的调用级执行信息。
  *
- * Not part of the business ModelRequest, and ordinary callers may not use it to change provider or model identity.
- * Set by the Runtime at the unified model-call boundary; read by the Adapter within the same async call chain.
+ * 它不属于业务 ModelRequest，也不允许普通调用方据此改变 Provider 或模型身份。
+ * Runtime 只在统一模型调用边界设置，Adapter 在同一异步调用链内读取。
  */
 export interface ModelInvocationContext {
   metadata?: Record<string, unknown>;
   modelCall?: ModelApiCallObservation;
   modelRequestSessionType?: ModelRequestSessionType;
-  /** Retry budget tier; chosen by the runtime per taskType, letting the adapter relax give-up conditions for transient failures. */
+  /**
+   * 本会话已用能力标签；runtime 层在每次调用时读取 owner 的当前集合。Adapter 写入受控归因
+   * header，不允许 provider 静态 headers 覆盖；缺省或空集合时不发送。
+   */
+  modelRequestSessionFeatures?: readonly ModelRequestSessionFeature[];
+  /** 重试预算档位；runtime 按 taskType 决定，adapter 据此放宽瞬态失败的放弃条件。 */
   modelRetryBudget?: ModelRetryBudget;
-  /** Admission port; carried in by the runtime deps, acquired by the adapter before each attempt. */
+  /** 准入端口；runtime 从 deps 带入，adapter 每次尝试先 acquire。 */
   modelRequestAdmission?: ModelRequestAdmission;
   statusSink?: ModelStatusSink;
   traceContext?: TraceContext;
@@ -46,7 +94,7 @@ export interface ModelInvocationContext {
   }>;
 }
 
-/** Per-attempt dynamic auth material used by the adapter for one physical request. */
+/** Adapter 为单个物理请求 attempt 使用的动态鉴权材料。 */
 export interface ModelRequestAuth {
   accountScope?: string;
   apiKey?: string;
@@ -62,13 +110,13 @@ export interface ModelRequestAuthSourceInput {
   traceContext?: TraceContext;
 }
 
-/** Execution-scoped auth source bound at Model creation and resolved before each physical request attempt. */
+/** Model 创建时绑定、在每个物理请求 attempt 前解析的执行作用域鉴权来源。 */
 export interface ModelRequestAuthSource {
   resolve(input: ModelRequestAuthSourceInput): Promise<ModelRequestAuth | undefined>;
 }
 
 export interface ModelRequestDependencies {
-  /** Presence means this Model must obtain per-request auth; a missing Source fails closed as well. */
+  /** 属性存在表示当前 Model 必须取得请求级鉴权；Source 缺失同样 fail-closed。 */
   requestAuth?: {
     source?: ModelRequestAuthSource;
   };

@@ -257,8 +257,10 @@ export async function applyEmbeddedBrowserPermissionPolicy(
     // enum and is unaffected.
     if (DEVICE_CHECK_PERMISSIONS.has(permission)) return true;
     if (!PROMPT_PERMISSIONS.has(permission)) return false;
-    if (getEmbeddedBrowserSitePermission(requestingOrigin, permission) === "allow") return true;
-    return sessionAllow.get(requestingOrigin)?.has(permission) === true;
+    // Electron check 可能传入带尾部斜杠或路径的 URL；必须与 request 使用相同的 origin 键。
+    const origin = originFromUrl(requestingOrigin);
+    if (getEmbeddedBrowserSitePermission(origin, permission) === "allow") return true;
+    return sessionAllow.get(origin)?.has(permission) === true;
   });
 
   // Semantics correction from testing: setDevicePermissionHandler returning false hard-blocks

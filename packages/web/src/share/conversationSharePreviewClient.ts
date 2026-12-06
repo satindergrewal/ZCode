@@ -1,38 +1,32 @@
 import {
   conversationShareErrorEnvelopeSchema,
-  conversationShareKnownErrorCodeSchema,
+  classifyConversationShareError,
+  conversationShareRequestIdSchema,
   conversationSharePreviewDataSchema,
   createConversationShareSuccessEnvelopeSchema,
   decodeConversationShareRows,
   isConversationShareSchemaVersionSupported,
   parseConversationSharePathname,
-  type ConversationShareApiErrorCode,
+  type ConversationShareErrorKind,
   type ConversationSharePreview,
-  type Locale,
 } from "@zcode/shared";
 
 const SHARE_CODE_PATTERN = /^[A-Za-z0-9._~-]{1,512}$/u;
 
-export type ConversationSharePreviewErrorKind =
-  | "authentication_required"
-  | "not_found"
-  | "expired"
-  | "rate_limited"
-  | "network"
-  | "invalid_contract"
-  | "unsupported_schema_version"
-  | "unknown";
+export type ConversationSharePreviewErrorKind = ConversationShareErrorKind;
 
 export class ConversationSharePreviewClientError extends Error {
   readonly kind: ConversationSharePreviewErrorKind;
   readonly status?: number;
-  readonly code?: ConversationShareApiErrorCode;
+  readonly code?: number;
+  readonly requestId?: string;
 
   constructor(options: {
     kind: ConversationSharePreviewErrorKind;
     message: string;
     status?: number;
-    code?: ConversationShareApiErrorCode;
+    code?: number;
+    requestId?: string;
     cause?: unknown;
   }) {
     super(options.message, options.cause === undefined ? undefined : { cause: options.cause });
@@ -40,6 +34,8 @@ export class ConversationSharePreviewClientError extends Error {
     this.kind = options.kind;
     this.status = options.status;
     this.code = options.code;
+    const requestId = conversationShareRequestIdSchema.safeParse(options.requestId);
+    if (requestId.success) this.requestId = requestId.data;
   }
 }
 
@@ -59,8 +55,8 @@ export function parseConversationShareRoute(pathname: string): string | null {
   return isSafeConversationShareCode(code) ? code : null;
 }
 
-/** Page locale comes from the path prefix: /cn/share zh, bare /share en; non-share paths fall back to the browser locale. */
-export function resolveConversationShareRouteLocale(pathname: string): Locale {
+/** 页面语言由路径前缀决定：/cn/share 中文，裸 /share 英文；非分享路径回退到浏览器语言。 */
+export function resolveConversationShareRouteLocale(pathname: string): "zh-CN" | "en-US" {
   const parsed = parseConversationSharePathname(pathname);
   if (parsed) return parsed.locale;
   return /^zh(?:-|$)/iu.test(navigator.language) ? "zh-CN" : "en-US";
@@ -71,28 +67,6 @@ export function buildShareImportDeepLink(shareCode: string): string {
     throw new TypeError("Invalid conversation share code");
   }
   return `zcode://share/import?code=${encodeURIComponent(shareCode)}`;
-}
-
-function mapErrorKind(code: ConversationShareApiErrorCode): ConversationSharePreviewErrorKind {
-  switch (code) {
-    case 3213:
-      return "authentication_required";
-    case 3211:
-      return "not_found";
-    case 3212:
-      return "expired";
-    case 3002:
-      return "rate_limited";
-    default:
-      return "unknown";
-  }
-}
-
-function mapHttpStatus(status: number): ConversationSharePreviewErrorKind {
-  if (status === 401) return "authentication_required";
-  if (status === 404 || status === 403) return "not_found";
-  if (status === 429) return "rate_limited";
-  return "unknown";
 }
 
 export interface ConversationSharePreviewClientOptions {
@@ -106,9 +80,8 @@ export interface ConversationSharePreviewDiagnostics {
   warn(event: string, details: Record<string, unknown>): void;
 }
 
-// fetch/CORS/DNS failures must not collapse into a generic network error: whether the
-// request left and which endpoint it hit matter. Logs keep sanitized targets and transport
-// metadata only -- never share codes, JWTs, response bodies, or signed URLs.
+// fetch/CORS/DNS 异常不能统一折叠为 network：需要看到请求是否发起以及实际 endpoint。
+// 日志只保留脱敏目标和传输元数据，禁止记录 share code、JWT、响应正文或 Signed URL。
 const DEFAULT_DIAGNOSTICS: ConversationSharePreviewDiagnostics = {
   info(event, details) {
     console.info("[conversation-share-web]", event, details);
@@ -129,8 +102,7 @@ export class ConversationSharePreviewClient {
 
   constructor(options: ConversationSharePreviewClientOptions) {
     this.baseUrl = options.baseUrl.trim().replace(/\/+$/u, "");
-    // Storing window.fetch and calling it as an instance method binds this to the Client;
-    // Chromium throws Illegal invocation.
+    // 直接保存 window.fetch 后以实例方法调用会把 this 绑定到 Client，Chromium 因此抛 Illegal invocation。
     this.fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
     this.diagnostics = options.diagnostics ?? DEFAULT_DIAGNOSTICS;
   }
@@ -188,12 +160,28 @@ export class ConversationSharePreviewClient {
       contentType: response.headers.get("content-type"),
     });
 
-    const body = await response.text();
+    const headerId = conversationShareRequestIdSchema.safeParse(
+      response.headers.get("x-request-id"),
+    );
+    const requestId = headerId.success ? headerId.data : undefined;
+    let body: string;
+    try {
+      body = await response.text();
+    } catch (cause) {
+      throw new ConversationSharePreviewClientError({
+        kind: "network",
+        message: "Share response interrupted",
+        status: response.status,
+        requestId,
+        cause,
+      });
+    }
     if (!response.ok && !body.trim()) {
       throw new ConversationSharePreviewClientError({
-        kind: mapHttpStatus(response.status),
+        kind: classifyConversationShareError(response.status),
         message: "Conversation share API failed",
         status: response.status,
+        requestId,
       });
     }
     let payload: unknown;
@@ -201,9 +189,10 @@ export class ConversationSharePreviewClient {
       payload = JSON.parse(body) as unknown;
     } catch (error) {
       throw new ConversationSharePreviewClientError({
-        kind: "invalid_contract",
+        kind: response.ok ? "invalid_contract" : classifyConversationShareError(response.status),
         message: "Conversation share API returned invalid JSON",
         status: response.status,
+        requestId,
         cause: error,
       });
     }
@@ -211,19 +200,20 @@ export class ConversationSharePreviewClient {
     if (!response.ok) {
       const parsedError = conversationShareErrorEnvelopeSchema.safeParse(payload);
       if (parsedError.success) {
-        // Unknown business codes keep the server msg instead of failing the whole envelope into a context-free HTTP error.
-        const knownCode = conversationShareKnownErrorCodeSchema.safeParse(parsedError.data.code);
+        // 未知业务码保留 code 和请求 ID，方便关联服务端日志。
         throw new ConversationSharePreviewClientError({
-          kind: knownCode.success ? mapErrorKind(knownCode.data) : mapHttpStatus(response.status),
+          kind: classifyConversationShareError(response.status, parsedError.data.code),
           message: parsedError.data.msg,
           status: response.status,
-          ...(knownCode.success ? { code: knownCode.data } : {}),
+          requestId: requestId ?? parsedError.data.logid,
+          code: parsedError.data.code,
         });
       }
       throw new ConversationSharePreviewClientError({
-        kind: mapHttpStatus(response.status),
+        kind: classifyConversationShareError(response.status),
         message: "Conversation share API failed",
         status: response.status,
+        requestId,
       });
     }
 
@@ -233,13 +223,13 @@ export class ConversationSharePreviewClient {
         kind: "invalid_contract",
         message: "Conversation share preview does not match the public contract",
         status: response.status,
+        requestId,
         cause: parsed.error,
       });
     }
     const data = parsed.data.data;
-    // Landing mirrors deploy and roll back independently, so one can be older than the client
-    // that published the share. A version newer than this build means 'please upgrade',
-    // not 'invalid share format'.
+    // 落地页镜像是独立部署、独立回滚的，所以它随时可能比发布分享的客户端旧。版本高于本
+    // build 认知时要说「请升级」，不能混进「分享格式无效」。
     if (!isConversationShareSchemaVersionSupported(data.schema_version)) {
       this.diagnostics.warn("preview_schema_version_unsupported", {
         requestTarget,
@@ -249,9 +239,10 @@ export class ConversationSharePreviewClient {
         kind: "unsupported_schema_version",
         message: "Conversation share requires a newer ZCode version",
         status: response.status,
+        requestId,
       });
     }
-    // Degrade per row: skip and count unrecognized rows instead of failing the whole page.
+    // 逐行降级：认不出的行跳过并计数，不让整页打不开。
     const decoded = decodeConversationShareRows(data.rows);
     if (decoded.unsupportedCount > 0) {
       this.diagnostics.info("preview_dropped_unsupported_rows", {

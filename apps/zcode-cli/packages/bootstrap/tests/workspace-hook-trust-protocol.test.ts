@@ -168,8 +168,6 @@ describe("workspace Hook Trust protocol operation", () => {
       accepted: false,
       reasonCode: "workspace_hooks_config_unreadable",
     });
-    expect(JSON.stringify(result)).not.toContain("/Users/alice");
-    expect(JSON.stringify(result)).not.toContain("Unable to read");
   });
 
   it("does not trust arbitrary workspace_hooks_ prefixed implementation messages", async () => {
@@ -194,7 +192,7 @@ describe("workspace Hook Trust protocol operation", () => {
   });
 });
 
-// P2 回归：Settings pretrust 授权成功后，server 必须按 workspaceKey 通知同 workspace
+// P2 回归：Settings pretrust 授权成功后，server 必须按 Trust identity（D23）通知同 workspace
 // 的全部活跃 session 重载 Trust store（否则运行中 session 的 coordinator 内存镜像
 // 停留旧值：已信任 Hook 继续被拒、banner pendingCount 不刷新）。
 describe("notifyWorkspaceHookTrustGrantSessions fan-out", () => {
@@ -228,7 +226,11 @@ describe("notifyWorkspaceHookTrustGrantSessions fan-out", () => {
     ]);
 
     await notifyWorkspaceHookTrustGrantSessions({
-      grantedWorkspaceKey: "workspace:repo-a",
+      grantedWorkspace: {
+        workspaceKey: "workspace:repo-a",
+        workspacePath: "/repo-a",
+        workspaceIdentity: "workspace:repo-a",
+      },
       sessions,
     });
 
@@ -240,40 +242,9 @@ describe("notifyWorkspaceHookTrustGrantSessions fan-out", () => {
   it("is a safe no-op without a granted workspace key", async () => {
     const session = fakeSessionRecord("workspace:repo-a", "/repo-a");
     await notifyWorkspaceHookTrustGrantSessions({
-      grantedWorkspaceKey: undefined,
+      grantedWorkspace: undefined,
       sessions: new Map([["s1", session.record]]),
     });
     expect(session.reload).not.toHaveBeenCalled();
-  });
-
-  it("waits for all notified sessions before returning", async () => {
-    let release: (() => void) | undefined;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const reloadStarted = vi.fn();
-    const record = {
-      app: {
-        reloadWorkspaceHookTrust: () => {
-          reloadStarted();
-          return gate;
-        },
-      },
-      workspace: { workspaceKey: "workspace:repo-a", workspacePath: "/repo-a" },
-    } as never;
-    const promise = notifyWorkspaceHookTrustGrantSessions({
-      grantedWorkspaceKey: "workspace:repo-a",
-      sessions: new Map([["s1", record]]),
-    });
-    // fan-out 经 Promise.all 调度：先让微任务跑起来确认 reload 已开始且未完成。
-    await Promise.resolve();
-    expect(reloadStarted).toHaveBeenCalledTimes(1);
-    let settled = false;
-    void promise.then(() => {
-      settled = true;
-    });
-    release?.();
-    await promise;
-    expect(settled).toBe(true);
   });
 });

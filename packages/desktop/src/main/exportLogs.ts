@@ -1,4 +1,4 @@
-/* eslint-disable max-lines -- log export spans collection, redaction, and packaging; centralizing it keeps debugging and consistency */
+/* eslint-disable max-lines -- 导出日志流程涉及文件收集、脱敏与打包，集中维护便于排查与一致性 */
 import { constants, createReadStream, createWriteStream } from "node:fs";
 import {
   access,
@@ -17,6 +17,7 @@ import { dirname, join, posix } from "node:path";
 import { Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { ZipFile } from "yazl";
+import { CLI_MEMORY_DIAGNOSTIC_DIRECTORY, CLI_MEMORY_FILE_PATTERN } from "@zcode/shared";
 
 import {
   createFeedbackDiagnosticArchive,
@@ -41,9 +42,9 @@ function getZCodeCliLogDir() {
 }
 
 /**
- * Computer Use Helper runtime dir. On macOS LaunchServices starts the Helper and discards stderr,
- * so it tees lifecycle and background-input diagnostics to `<socket>.exit.log` (see zcode-cua
- * helperExitLogPathFor). The same dir holds `.tokens` broker credentials; collection must whitelist by filename.
+ * Computer Use Helper 的运行目录。macOS 上 Helper 由 LaunchServices 启动，stderr 被系统丢弃，
+ * 所以它把生命周期与后台输入诊断 tee 到 `<socket>.exit.log`（见 zcode-cua
+ * helperExitLogPathFor）。同目录下还有 `.tokens` broker 凭据，收集时必须按文件名白名单。
  */
 function getCuaHelperRunDir() {
   return join(homedir(), ".zcode", "computer-use", "run");
@@ -151,9 +152,9 @@ const EXCLUDED_ARCHIVE_DIRECTORY_NAMES = new Set(["debug"]);
 const DEFAULT_LOG_EXPORT_LOOKBACK_DAYS = 3;
 const MILLISECONDS_PER_DAY = 24 * 60 * 60 * 1000;
 const REDACTED_PLACEHOLDER = "***REDACTED***";
-// Sensitive key-name families: any key containing these substrings counts as sensitive (catch-all wildcard),
-// covering custom names (db_password, my_secret, x-conn-string, ...) without enumerating each one.
-// Note: `token`/`auth` are loose substrings; the allowlist below excludes false positives (input_tokens, author).
+// 敏感键名“族”：只要键名里包含这些子串就视为敏感（兜底通配），
+// 从而覆盖自定义命名（如 db_password、my_secret、x-conn-string 等）而不必逐个精确列举。
+// 注意：`token` / `auth` 等是宽松子串，配合下方白名单排除误伤项（如 input_tokens、author）。
 const SENSITIVE_KEY_SUBSTRING_PATTERN = [
   "password",
   "passwd",
@@ -172,12 +173,46 @@ const SENSITIVE_KEY_SUBSTRING_PATTERN = [
   "db(?:_|-)?url",
 ].join("|");
 const SENSITIVE_KEY_NAME_REGEX = new RegExp(`(?:${SENSITIVE_KEY_SUBSTRING_PATTERN})`, "i");
-// Allowlist: common keys that match sensitive substrings but are not secrets, keeping context needed to debug.
-// Do not allowlist every *_tokens: access_tokens/session_tokens must still be redacted,
-// while max_tokens/budget_tokens are output/thinking budgets, not credentials, needed to see provider limit hits;
-// so only explicit LLM token count/budget fields and auth-containing words like author/authority pass.
-const NON_SENSITIVE_KEY_NAME_ALLOWLIST_REGEX =
-  /^(?:public(?:_|-)?key|keywords?|tokenizer|token(?:_|-)?count|(?:prompt|completion|total|input|output|cached|reasoning|max|budget|accepted(?:_|-)?prediction|rejected(?:_|-)?prediction|tool(?:_|-)?use(?:_|-)?prompt)(?:_|-)?tokens|author(?:s|ity|ed)?)$/i;
+// 白名单：命中敏感子串但实际并非密钥的常见键名，避免脱掉排障需要的上下文。
+// 不能把任意 "*_tokens" 都白名单化，否则 access_tokens/session_tokens 会被原样导出；
+// max_tokens/budget_tokens 是模型输出与思考预算，不是凭据，需保留用于判断 provider 请求是否撞限；
+// 因此这里只放行明确的 LLM token 计数/预算字段，以及 author/authority 这类含 "auth" 的普通词。
+// 敏感键下的数字也会被脱敏，计数键必须逐个列进来：前缀只由“计数用词”组成（不含 access/session/
+// refresh/id/read/write 单独出现），覆盖各家 provider 的用量字段（cache_read_input_tokens、
+// ephemeral_5m_input_tokens、*_tokens_details、max_completion_tokens、*TokenCount）和 ZCode 内部的
+// camelCase 计数（cacheReadTokens、maxOutputTokens）。buildSnapshot 是快照耗时，误中了 "dsn" 子串。
+// 下面的 "_" 是键名分隔符占位，组装完整个正则后统一换成“可选的 _ 或 -”（兼容 camelCase）。
+const TOKEN_COUNT_KEY_PREFIX_PATTERN = [
+  "prompt",
+  "completion",
+  "total",
+  "input",
+  "output",
+  "reasoning",
+  "max",
+  "budget",
+  "audio",
+  "candidates",
+  "thoughts",
+  "accepted_prediction",
+  "rejected_prediction",
+  "tool_use_prompt",
+  "max_output",
+  "max_completion",
+  "prompt_cache_(?:hit|miss)",
+  "(?:un)?cached(?:_(?:read|write|content))?(?:_input)?",
+  "cache_(?:read|write|creation)(?:_input)?",
+  "ephemeral_\\d+[mh]_input",
+].join("|");
+const NON_SENSITIVE_KEY_NAME_ALLOWLIST_REGEX = new RegExp(
+  [
+    "^(?:public_key|keywords?|tokenizer|token_count|build_snapshot|author(?:s|ity|ed)?",
+    `|(?:total_)?(?:${TOKEN_COUNT_KEY_PREFIX_PATTERN})_(?:tokens(?:_details)?|token_count))$`,
+  ]
+    .join("")
+    .replaceAll("_", "(?:_|-)?"),
+  "i",
+);
 
 function isSensitiveKeyName(keyName: string): boolean {
   if (NON_SENSITIVE_KEY_NAME_ALLOWLIST_REGEX.test(keyName)) {
@@ -186,23 +221,34 @@ function isSensitiveKeyName(keyName: string): boolean {
   return SENSITIVE_KEY_NAME_REGEX.test(keyName);
 }
 
-// These regexes capture key+value loosely first; isSensitiveKeyName then decides redaction,
-// replacing a hardcoded key blacklist with sensitive-family + wildcard + allowlist exceptions.
+// 以下正则先宽松捕获“键名 + 值”，再由 isSensitiveKeyName 决定是否脱敏，
+// 这样键名黑名单不再是硬编码列表，而是“敏感族 + 通配 + 白名单例外”。
+// 第三个分支只取对象/数组的开括号，由 redactJsonStyleValues 按括号配对整段替换（见该函数）。
 const JSON_STYLE_SENSITIVE_VALUE_REGEX =
-  /(["'])([A-Za-z0-9_.-]+)\1(\s*:\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^,\r\n}\]]+)/g;
+  /(["'])([A-Za-z0-9_.-]+)\1(\s*:\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[[{]|[^,\r\n}\]]+)/g;
 const ASSIGNMENT_STYLE_SENSITIVE_VALUE_REGEX =
   /((?:^|\n)[ \t]*)([A-Za-z0-9_.-]+)([ \t]*=[ \t]*)([^\r\n#]+)/g;
 const HEADER_STYLE_SENSITIVE_VALUE_REGEX =
   /((?:^|\n)[ \t]*)([A-Za-z0-9-]+)([ \t]*:[ \t]*)([^\r\n]+)/g;
+// Bearer、URL query、连接串三条规则与 staging 一致：值里的引号和反斜杠一律当内容。
+// JSONL 行已按结构脱敏，这里只处理已解码的字符串和解析不了的文本行；为保护文本里内嵌的 JSON
+// 而在引号处停下，会让 `p"a"s`、`ex'ample` 这类口令整段或部分原样导出（审查两次复现）。
+// 代价是文本行里的内嵌 JSON 可能被多替换一段（例如吞到下一个字段的 @），只损失上下文，不泄露。
 const BEARER_TOKEN_REGEX = /(Bearer\s+)([^\s"']+)/g;
 const QUERY_TOKEN_REGEX =
   /([?&](?:key|api(?:_|-)?key|access(?:_|-)?token|refresh(?:_|-)?token|token|password|passwd|pwd|secret|client(?:_|-)?secret|auth(?:_|-)?token|session(?:_|-)?token)=)([^&#\s]+)/gi;
-// Redact by value shape: the credentials inside scheme://user:pass@host connection strings,
-// covering postgres/mysql/mongodb/redis/amqp URLs regardless of key name. Scheme and host stay for debugging.
-// An empty user segment covers redis://:password@host; the password run is greedy to the last @ (hosts contain none),
-// so passwords containing bare @ (P@ssw0rd) redact whole and leave no fragments.
+// 按“值形态”脱敏：连接串 scheme://user:pass@host 里的凭据部分，
+// 不依赖键名即可覆盖 postgres/mysql/mongodb/redis/amqp 等数据库连接信息。保留 scheme 与 host 便于排障。
+// 用户名段允许为空以覆盖 redis://:password@host；口令段贪婪匹配到最后一个 @（host 段不含 @），
+// 这样口令里含裸 @（如 P@ssw0rd）也能整段脱敏，不残留片段。
 const CONNECTION_STRING_CREDENTIALS_REGEX =
   /\b([a-z][a-z0-9+.-]*:\/\/)([^:/\s]*):([^/\s]+)@(?=[^@/\s])/gi;
+// 结构化脱敏的递归深度上限。真实日志不到几十层；超限的行整行换成占位行，避免栈溢出中断导出。
+const MAX_JSON_REDACTION_DEPTH = 256;
+const JSON_DEPTH_EXCEEDED = Symbol("json-redaction-depth-exceeded");
+const JSON_DEPTH_EXCEEDED_LINE = JSON.stringify({
+  exportRedaction: `line replaced: JSON nested deeper than ${MAX_JSON_REDACTION_DEPTH} levels`,
+});
 const TEXT_DETECTION_SAMPLE_BYTES = 64 * 1024;
 const EMPTY_BOM = Buffer.alloc(0);
 
@@ -219,16 +265,19 @@ interface TextDecodingScore {
   invalidCharRatio: number;
 }
 
-function redactValue(rawValue: string): string {
+function redactValue(rawValue: string, quoteBareValue = false): string {
   const leadingSpaces = rawValue.match(/^\s*/)?.[0] ?? "";
   const trailingSpaces = rawValue.match(/\s*$/)?.[0] ?? "";
   const core = rawValue.trim();
+  // JSON 键（双引号）下的裸值（数字、布尔、null）换成带引号的占位符，保证该行仍是合法 JSON。
   const quote =
     core.startsWith('"') && core.endsWith('"')
       ? '"'
       : core.startsWith("'") && core.endsWith("'")
         ? "'"
-        : "";
+        : quoteBareValue
+          ? '"'
+          : "";
   const redacted = quote ? `${quote}${REDACTED_PLACEHOLDER}${quote}` : REDACTED_PLACEHOLDER;
   return `${leadingSpaces}${redacted}${trailingSpaces}`;
 }
@@ -249,20 +298,75 @@ function redactConnectionStringCredentials(rawContent: string): string {
   );
 }
 
+/** 从开括号位置起按字符串感知的括号配对找结束位置（结束括号之后）；同一行内配不上返回 -1。 */
+function findBracketedValueEnd(content: string, start: number): number {
+  let depth = 0;
+  let stringQuote = "";
+  for (let index = start; index < content.length; index += 1) {
+    const char = content[index];
+    if (char === "\n" || char === "\r") return -1;
+    if (stringQuote) {
+      if (char === "\\") index += 1;
+      else if (char === stringQuote) stringQuote = "";
+      continue;
+    }
+    if (char === '"' || char === "'") stringQuote = char;
+    else if (char === "{" || char === "[") depth += 1;
+    else if (char === "}" || char === "]") {
+      depth -= 1;
+      if (depth === 0) return index + 1;
+    }
+  }
+  return -1;
+}
+
+/**
+ * 文本里 `"key": value` 形式的敏感值。对象/数组值不能只看第一个字段：内层键名不敏感时
+ * （`{"token":{"value":"…"}}`）凭据会原样导出，因此按括号配对整段换成带引号的占位符；
+ * 同一行内配不上（截断的 JSON）就替换到行尾。只有开括号、后面没有内容的行是多行格式化 JSON
+ * （config.json）的开头，保持原样，后续行仍逐行按键名脱敏，不破坏文件结构。
+ */
+function redactJsonStyleValues(content: string): string {
+  const pattern = JSON_STYLE_SENSITIVE_VALUE_REGEX;
+  pattern.lastIndex = 0;
+  let output = "";
+  let cursor = 0;
+  for (let match = pattern.exec(content); match; match = pattern.exec(content)) {
+    // 四个捕获组在正则里都是必选的，默认值只为满足 noUncheckedIndexedAccess。
+    const [whole, quote = '"', keyName = "", , rawValue = ""] = match;
+    if (!isSensitiveKeyName(keyName)) continue;
+    const valueStart = match.index + whole.length - rawValue.length;
+    let valueEnd = valueStart + rawValue.length;
+    let replacement: string;
+    if (rawValue === "{" || rawValue === "[") {
+      const bracketEnd = findBracketedValueEnd(content, valueStart);
+      if (bracketEnd === -1) {
+        const lineBreak = content.slice(valueStart).search(/[\r\n]/);
+        const lineEnd = lineBreak === -1 ? content.length : valueStart + lineBreak;
+        if (content.slice(valueStart + 1, lineEnd).trim() === "") continue;
+        valueEnd = lineEnd;
+      } else {
+        valueEnd = bracketEnd;
+      }
+      replacement = `${quote}${REDACTED_PLACEHOLDER}${quote}`;
+    } else {
+      replacement = redactValue(rawValue, quote === '"');
+    }
+    output += content.slice(cursor, valueStart) + replacement;
+    cursor = valueEnd;
+    pattern.lastIndex = valueEnd;
+  }
+  pattern.lastIndex = 0;
+  return output + content.slice(cursor);
+}
+
 function sanitizeSensitiveLogContent(rawContent: string): string {
-  // Log export cannot copy files verbatim: tokens/apiKeys in user config and protocol logs would ship too.
-  // Field debugging needs file structure and context, but not the secrets themselves;
-  // redact common sensitive values at export time while keeping fields and log lines intact for triage.
-  // Key handling is no longer a hardcoded blacklist but sensitive-family + substring wildcard + allowlist (isSensitiveKeyName),
-  // plus value-shape connection-string redaction for custom-named secrets such as database URLs.
-  return redactConnectionStringCredentials(rawContent)
-    .replace(
-      JSON_STYLE_SENSITIVE_VALUE_REGEX,
-      (match, quote: string, keyName: string, separator: string, rawValue: string) =>
-        isSensitiveKeyName(keyName)
-          ? `${quote}${keyName}${quote}${separator}${redactValue(rawValue)}`
-          : match,
-    )
+  // 导出日志不能按文件原样拷贝：会把用户配置和协议日志里的 token/apiKey 一并带出。
+  // 线上排障需要“保留文件结构和上下文”，但不应该泄露密钥本体；
+  // 这里在导出阶段统一对常见敏感值做脱敏，字段和日志行仍完整保留，支持继续定位问题。
+  // 键名不再是硬编码黑名单，而是“敏感键名族 + 子串通配 + 白名单例外”（isSensitiveKeyName），
+  // 并叠加按值形态的连接串脱敏，以覆盖数据库连接串等自定义命名的敏感信息。
+  return redactJsonStyleValues(redactConnectionStringCredentials(rawContent))
     .replace(
       ASSIGNMENT_STYLE_SENSITIVE_VALUE_REGEX,
       (match, prefix: string, keyName: string, separator: string, rawValue: string) =>
@@ -279,6 +383,196 @@ function sanitizeSensitiveLogContent(rawContent: string): string {
     )
     .replace(BEARER_TOKEN_REGEX, `$1${REDACTED_PLACEHOLDER}`)
     .replace(QUERY_TOKEN_REGEX, `$1${REDACTED_PLACEHOLDER}`);
+}
+
+interface JsonRedactionState {
+  changed: boolean;
+}
+
+type JsonRedactionResult =
+  | { kind: "invalid" }
+  | { kind: "unchanged" }
+  | { kind: "changed"; text: string };
+
+// TS 6 的 lib 还没有 JSON.rawJSON / JSON.isRawJSON 的声明；Electron 44（V8 15）已支持。
+const RAW_JSON = JSON as unknown as {
+  rawJSON?: (text: string) => unknown;
+  isRawJSON?: (value: unknown) => boolean;
+};
+
+function isRawJsonNumber(value: unknown): boolean {
+  return RAW_JSON.isRawJSON?.(value) === true;
+}
+
+/**
+ * 重写一行时数字按原始字面量写回：超过 2^53 的整数（请求 id、纳秒时间戳）和 `1.50` 这类写法
+ * 经 Number 往返会被改写。只包装往返后会变的数字，其余仍是普通 number。
+ */
+function parseJsonPreservingNumbers(text: string): unknown {
+  const rawJSON = RAW_JSON.rawJSON;
+  if (!rawJSON) return JSON.parse(text) as unknown;
+  return JSON.parse(text, (_key, value: unknown, context?: { source?: string }) =>
+    typeof value === "number" && context?.source !== undefined && String(value) !== context.source
+      ? rawJSON(context.source)
+      : value,
+  ) as unknown;
+}
+
+/**
+ * 解析并脱敏一段 JSON 文本。先用普通 JSON.parse 判断是否需要改；只有需要改时才按原始数字字面量
+ * 重新解析再写回，未命中的行不承担 reviver 的开销，也不会被重新序列化。
+ */
+function redactJsonText(text: string, depth: number): JsonRedactionResult {
+  const parsed = parseJsonLine(text);
+  if (parsed === undefined) return { kind: "invalid" };
+  const probe: JsonRedactionState = { changed: false };
+  redactJsonValue(parsed.value, false, probe, depth);
+  if (!probe.changed) return { kind: "unchanged" };
+  const state: JsonRedactionState = { changed: false };
+  const redacted = redactJsonValue(parseJsonPreservingNumbers(text), false, state, depth);
+  return { kind: "changed", text: JSON.stringify(redacted) };
+}
+
+function redactJsonStringValue(value: string, state: JsonRedactionState, depth: number): string {
+  const trimmed = value.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    // 字符串里嵌着的 JSON（请求体、工具参数）按结构递归，否则内层的 api_key 会被当成普通文本漏掉。
+    // 嵌套 JSON 与外层共用深度预算，字符串里一层套一层也不能绕过上限。
+    const nested = redactJsonText(trimmed, depth + 1);
+    if (nested.kind === "unchanged") return value;
+    if (nested.kind === "changed") {
+      state.changed = true;
+      return nested.text;
+    }
+  }
+  const sanitized = sanitizeSensitiveLogContent(value);
+  if (sanitized !== value) state.changed = true;
+  return sanitized;
+}
+
+/**
+ * 对象键也可能是凭据：连接串、带 token 的 URL、`Bearer …` 被当作键时，按值形态脱敏后再写回。
+ * 两个键脱敏后可能相同，加序号避免后写的覆盖先写的。
+ *
+ * `nextSuffix` 按对象记录每个脱敏结果下次从哪个序号试起：敏感父字段下的键全部脱敏成同一个占位符，
+ * 每个键都从 ` (2)` 重新试会是 O(n²)，一行几千个键就会长时间阻塞主进程。试过的候选都已被占用，
+ * 占用只增不减（结果对象只增加键、原对象不变），所以接着上次往后试，结果与逐个从头试完全相同。
+ */
+function redactJsonObjectKey(
+  key: string,
+  source: object,
+  result: Record<string, unknown>,
+  nextSuffix: Map<string, number>,
+  state: JsonRedactionState,
+  sensitive: boolean,
+): string {
+  let sanitized: string;
+  if (sensitive) {
+    // 敏感父字段下的键本身就可能是凭据（`{"token":{"tok_…":{…}}}` 这类以 token 为键的映射），
+    // 不能指望它带有连接串、URL、Bearer 等可识别的形态：和值一样整体换成占位符，重名加序号。
+    sanitized = REDACTED_PLACEHOLDER;
+  } else {
+    // 绝大多数键是标识符：文本规则都要求 `://`、`=`、`:`、空格、`?`、`&` 或引号之一，纯标识符
+    // 不可能命中，跳过以免每个键都跑一遍全部正则（本机 10 万行日志里这一步占了新增耗时的大头）。
+    if (!/[^\w.$-]/.test(key)) return key;
+    sanitized = sanitizeSensitiveLogContent(key);
+    if (sanitized === key) return key;
+  }
+  state.changed = true;
+  // 序号 1 表示不加后缀的原样结果。
+  let index = nextSuffix.get(sanitized) ?? 1;
+  let candidate = index === 1 ? sanitized : `${sanitized} (${index})`;
+  while (Object.hasOwn(result, candidate) || Object.hasOwn(source, candidate)) {
+    index += 1;
+    candidate = `${sanitized} (${index})`;
+  }
+  nextSuffix.set(sanitized, index + 1);
+  return candidate;
+}
+
+function redactJsonValue(
+  value: unknown,
+  sensitive: boolean,
+  state: JsonRedactionState,
+  depth = 0,
+): unknown {
+  if (depth > MAX_JSON_REDACTION_DEPTH) throw JSON_DEPTH_EXCEEDED;
+  if (typeof value === "string") {
+    if (sensitive) {
+      state.changed = true;
+      return REDACTED_PLACEHOLDER;
+    }
+    return redactJsonStringValue(value, state, depth);
+  }
+  const isNumber = typeof value === "number" || isRawJsonNumber(value);
+  if (isNumber && sensitive) {
+    // 数字可能就是凭据本身（纯数字密码、PIN）：敏感键下换成字符串占位符，该行仍是合法 JSON。
+    // 非敏感键下的数字（token 计数、耗时）原样保留；计数键靠上面的白名单免于误伤。
+    state.changed = true;
+    return REDACTED_PLACEHOLDER;
+  }
+  if (isNumber) return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => redactJsonValue(item, sensitive, state, depth + 1));
+  }
+  if (value !== null && typeof value === "object") {
+    // 用无原型对象重建：普通 {} 上写 `__proto__` 会触发原型 setter，这个键会从导出里消失。
+    const result = Object.create(null) as Record<string, unknown>;
+    const nextSuffix = new Map<string, number>();
+    for (const [key, item] of Object.entries(value)) {
+      // 键名是否敏感按原键判断；父字段已敏感时，键自己也按敏感处理。
+      const outputKey = redactJsonObjectKey(key, value, result, nextSuffix, state, sensitive);
+      result[outputKey] = redactJsonValue(
+        item,
+        sensitive || isSensitiveKeyName(key),
+        state,
+        depth + 1,
+      );
+    }
+    return result;
+  }
+  // 布尔和 null 只有 true/false/null 三个取值，承载不了凭据，即使在敏感键下（auth 开关、
+  // token: null 表示未配置）也原样保留，排障时能看出“有没有配置”。
+  return value;
+}
+
+function parseJsonLine(line: string): { value: unknown } | undefined {
+  try {
+    return { value: JSON.parse(line) as unknown };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 整行是 JSON（model-io / CLI 日志的 JSONL）时按结构脱敏再序列化，导出后每行仍能 JSON.parse。
+ * 根因：文本正则直接改 JSON 文本，会留下未加引号的占位符、吞掉 `\"` 的反斜杠、把对象值切掉半截。
+ * 未命中敏感内容的行原样输出；命中的行重写时数字保留原始字面量。
+ * 顶层是 JSON 字符串的行（`"{\"password\":…}"`）也按结构处理，否则转义后的内层凭据只经过文本规则。
+ */
+function sanitizeSensitiveJsonLine(line: string): string | undefined {
+  const trimmed = line.trim();
+  if (!/^[[{"]/.test(trimmed)) return undefined;
+  let result: JsonRedactionResult;
+  try {
+    result = redactJsonText(trimmed, 0);
+  } catch (error) {
+    // 超深的行无法安全逐层判断，整行换成说明占位（仍是合法 JSON），导出继续，原文不进归档。
+    if (error === JSON_DEPTH_EXCEEDED) return JSON_DEPTH_EXCEEDED_LINE;
+    throw error;
+  }
+  if (result.kind === "invalid") return undefined;
+  if (result.kind === "unchanged") return line;
+  const leading = line.match(/^\s*/)?.[0] ?? "";
+  const trailing = line.match(/\s*$/)?.[0] ?? "";
+  return `${leading}${result.text}${trailing}`;
+}
+
+function sanitizeSensitiveLogChunk(chunk: string): string {
+  return chunk.replace(
+    /[^\r\n]+/g,
+    (line) => sanitizeSensitiveJsonLine(line) ?? sanitizeSensitiveLogContent(line),
+  );
 }
 
 function detectUtf16EncodingByNullPattern(sample: Buffer): SupportedTextEncoding | null {
@@ -457,9 +751,9 @@ function detectUtf16EncodingByAsciiPairPattern(sample: Buffer): SupportedTextEnc
   let utf16LeAsciiRunScore = 0;
   let utf16BeAsciiRunScore = 0;
 
-  // In CJK text a code unit's low byte can legitimately be 0 (e.g. U+4E00);
-  // counting 0x00+ASCII pairs directly misreads that noise as the other endianness.
-  // Count contiguous ASCII-zero runs instead; only whole ASCII tokens (api keys/headers) count as signal.
+  // CJK 文本里会出现“单个码元低字节刚好是 0”的情况（如 U+4E00），
+  // 直接统计 `0x00 + ASCII` 配对会把这些离散噪声误判成另一端字节序。
+  // 这里改为统计“连续 ASCII-零字节 run”，只把成段英文 token（api key/header）作为有效信号。
   const flushRunScore = (runLength: number): number => (runLength >= 3 ? runLength : 0);
 
   for (let index = 0; index + 1 < sample.length; index += 2) {
@@ -537,17 +831,17 @@ function detectTextFileEncoding(sample: Buffer): TextFileEncodingInfo | null {
     return { encoding: "utf-8", bomLength: 0, bomBytes: EMPTY_BOM };
   }
 
-  // BOM-less UTF-16 dominated by CJK can have a very low null-byte ratio,
-  // A null-ratio-only check calls it non-text, copies verbatim, and skips sensitive-field redaction.
-  // Add an ASCII-zero-pair fallback (e.g. `OPENAI_API_KEY=\r\n`) covering mixed text in real logs.
+  // CJK 占比高的 UTF-16 无 BOM 文本，空字节比例可能很低，
+  // 仅靠 null-ratio 会被误判为“非文本”并走原样复制，导致敏感字段漏脱敏。
+  // 这里增加“ASCII-零字节对”兜底检测（例如 `OPENAI_API_KEY=\r\n`），覆盖真实日志中的混合文本场景。
   const utf16Encoding =
     detectUtf16EncodingByAsciiPairPattern(sample) ??
     detectUtf16EncodingByNullPattern(sample) ??
     detectUtf16EncodingByDecodedTextScore(sample);
   if (!utf16Encoding) {
-    // BOM-less UTF-16 with no zero bytes appears regularly in pure-CJK content.
-    // UTF-8 fatal decode fails on those; the UTF-8 path garbles text and misses sensitive matches.
-    // Fallback: valid UTF-8 wins; invalid UTF-8 that is not UTF-16 either is binary.
+    // 无 BOM 且不含空字节的 UTF-16 文本，在纯 CJK 内容里经常出现。
+    // 这类样本 UTF-8 fatal decode 会失败；此时按 UTF-8 处理会产生乱码并漏掉敏感字段匹配。
+    // 兜底策略：UTF-8 合法则按 UTF-8，非法且无法识别成 UTF-16 时才视为二进制。
     if (isValidUtf8Sample(sample)) {
       return { encoding: "utf-8", bomLength: 0, bomBytes: EMPTY_BOM };
     }
@@ -622,7 +916,7 @@ function createSensitiveContentSanitizerTransform(encoding: SupportedTextEncodin
           callback();
           return;
         }
-        const sanitizedChunk = sanitizeSensitiveLogContent(completeChunk);
+        const sanitizedChunk = sanitizeSensitiveLogChunk(completeChunk);
         callback(null, encodeTextWithEncoding(sanitizedChunk, encoding));
       } catch (error) {
         callback(error as Error);
@@ -635,7 +929,7 @@ function createSensitiveContentSanitizerTransform(encoding: SupportedTextEncodin
           callback();
           return;
         }
-        const sanitizedChunk = sanitizeSensitiveLogContent(remainingContent);
+        const sanitizedChunk = sanitizeSensitiveLogChunk(remainingContent);
         callback(null, encodeTextWithEncoding(sanitizedChunk, encoding));
       } catch (error) {
         callback(error as Error);
@@ -724,35 +1018,35 @@ function isExcludedDirectoryArchivePath(relativePath: string): boolean {
 
 function isExcludedRelativePath(relativePath: string): boolean {
   const normalizedRelativePath = normalizeArchivePath(relativePath);
-  // Full log export used to only redact content yet still ship credentials.json itself.
-  // Credential stores are not debug logs and providers reuse names; skip by filename at manifest time.
+  // 完整日志导出过去只做内容脱敏，仍会把 credentials.json 文件本身放进包。
+  // 凭据存储文件不是排障日志，且不同提供商可能复用同名文件；因此在收集清单阶段按文件名跳过。
   if (isSensitiveCredentialArchivePath(normalizedRelativePath)) {
     return true;
   }
-  // debug dirs hold high-frequency model/runtime traces, not material users should ship.
-  // Collecting ~/.zcode/cli/debug explicitly pulled such context into exports; skip by path segment.
+  // debug 目录通常是模型/运行时高频轨迹，不是用户要交付的日志包材料。
+  // 过去显式收集 ~/.zcode/cli/debug 会把这类上下文带进手动导出和反馈完整日志，这里按目录段统一跳过。
   if (isExcludedDirectoryArchivePath(normalizedRelativePath)) {
     return true;
   }
   if (isNonLogStateArchivePath(normalizedRelativePath)) {
     return true;
   }
-  // ~/.zcode/v2/dev holds stdio-traffic and other high-frequency protocol streams, reaching GBs on real machines,
-  // Far beyond feedback attachment limits; keep out of diagnostic bundles.
+  // ~/.zcode/v2/dev 保存 stdio-traffic 等高频协议流，真实机器上会累计到 GB 级。
+  // 远超反馈附件的大小上限，不应随诊断包带出。
   if (isHighVolumeRuntimeArchivePath(normalizedRelativePath)) {
     return true;
   }
-  // docshot history backups and asset dirs can reach gigabytes
-  // and are not diagnostic logs feedback needs.
+  // docshot 历史备份和素材目录体积可达 GB 级，
+  // 且不属于用户反馈所需的诊断日志。
   if (isDocshotArchivePath(normalizedRelativePath)) {
     return true;
   }
-  // The ACP runtime dir is retired; legacy data can still hold hundreds of MB of captures and old auth files.
-  // Runtime config moved to agent-config; exporting those dirs stalls exports and may leak old proxy key material.
+  // ACP runtime 目录已退役，老用户数据里仍可能残留数百 MB 抓包和旧鉴权文件。
+  // 当前运行态配置已经迁到 agent-config；继续导出这些旧目录会让导出长时间无反馈，还可能带出旧代理证书私钥。
   if (isRetiredAcpRuntimePath(normalizedRelativePath)) {
     return true;
   }
-  // Library/Caches is runtime cache, not debug logs; exporting it only bloats the bundle.
+  // Library/Caches 是运行时缓存，不是排障所需日志；导出它只会放大日志包。
   if (isExcludedCachePath(normalizedRelativePath)) {
     return true;
   }
@@ -792,9 +1086,9 @@ async function filterRecentLogArchiveFiles(
     }
 
     const fileStats = await stat(file.absolutePath).catch(() => null);
-    // Exports used to bundle directories wholesale; aged diagnostics grew packages to hundreds of MB.
-    // Keep only time-window-reproducible log files by mtime (last 3 days);
-    // never filter debugging config such as settings, so stale-but-active config survives.
+    // 导出日志过去按目录全量打包，长时间运行后旧 diagnostics 会把日志包放大到数百 MB。
+    // 这里仅对“可由时间窗口复现现场”的日志类文件按 mtime 保留近 3 天；
+    // settings 等排障配置不参与过滤，避免久未修改但仍影响当前行为的配置丢失。
     if (fileStats?.isFile() && fileStats.mtimeMs >= cutoffMs) {
       recentFiles.push(file);
     }
@@ -817,7 +1111,7 @@ function logSkippedLogArchiveDirectory(
   archivePath: string,
   error: unknown,
 ): void {
-  logger.warn("[export-logs] unreadable log dir skipped during export", {
+  logger.warn("[export-logs] 日志目录不可读，已在导出时自动跳过", {
     absolutePath,
     archivePath,
     error: formatErrorMessage(error),
@@ -837,8 +1131,8 @@ async function walkLogArchiveDirectory(
   visitedDirs.add(resolvedDir);
 
   const dirents = await readdir(absoluteDir, { withFileTypes: true }).catch((error: unknown) => {
-    // User-level log sources may contain subdirs restricted by the OS or third-party CLIs.
-    // Skip a dir whose scandir fails so one EACCES cannot abort the whole export.
+    // 用户目录下的日志来源可能包含被系统或第三方 CLI 限制权限的子目录。
+    // 单个目录 scandir 失败时跳过该目录，避免一次 EACCES 把整个日志包导出中断。
     logSkippedLogArchiveDirectory(absoluteDir, relativeDir, error);
     return null;
   });
@@ -873,8 +1167,8 @@ async function walkLogArchiveDirectory(
       continue;
     }
 
-    // Log dirs contain symlinks into shared provider resources.
-    // Handle by target type and dedupe via realpath so recursion neither duplicates content nor loops.
+    // 日志目录里存在 provider 共享资源的软链入口。
+    // 这里按目标类型处理并配合 realpath 去重，避免递归跟随时把同一份内容重复打进包，甚至形成循环遍历。
     if (targetStats.isDirectory()) {
       await walkLogArchiveDirectory(absolutePath, archivePath, visitedDirs, files);
       continue;
@@ -901,9 +1195,9 @@ async function collectLogArchiveFilesFromDirectory(
 }
 
 /**
- * Collects a single dir (no recursion) by filename allowlist, for runtime dirs mixing diagnostics with credentials.
- * Recursive collection ships secrets like .tokens in logs users forward, and an EXCLUDED list is always reactive.
- * An allowlist denies by default: anything added later cannot leak.
+ * 按文件名白名单收集单层目录，不递归。用于运行目录这类"诊断文件与凭据同放"的场景：
+ * 递归收集会把 .tokens 之类的机密带进用户会转发出去的日志包，而 EXCLUDED 名单是
+ * 事后补救、天然滞后。白名单则默认拒绝——目录里以后多出什么都不会跟着漏出去。
  */
 async function collectLogArchiveFilesByName(
   absoluteDir: string,
@@ -961,8 +1255,8 @@ export async function createLogArchiveArtifacts(
   await collectLogArchiveFilesFromDirectory(sourceDir, "", visitedDirs, files);
 
   const zcodeCliLogDir = getZCodeCliLogDir();
-  // GLM / zcode-cli runtime logs live in ~/.zcode/cli/log, not the app data root ~/.zcode/v2.
-  // Scanning v2 only would omit the most important native-side logs for CLI startup/protocol/crash triage.
+  // GLM / zcode-cli 的运行日志写在 ~/.zcode/cli/log，不在应用主数据目录 ~/.zcode/v2 下。
+  // 如果导出日志只扫描 v2，定位 agent CLI 启动、协议或崩溃问题时会缺少最关键的原生侧日志。
   await collectLogArchiveFilesFromDirectory(
     zcodeCliLogDir,
     posix.join(".zcode", "cli", "log"),
@@ -971,9 +1265,15 @@ export async function createLogArchiveArtifacts(
   );
 
   const zcodeCliDir = getZCodeCliDir();
-  // CLI triage also needs its runtime config and model IO traces.
-  // config.json is the active config; rollout is the model-io call trace,
-  // neither lives under ~/.zcode/cli/log; both are needed to reproduce a session fully.
+  await collectLogArchiveFilesByName(
+    join(zcodeCliDir, CLI_MEMORY_DIAGNOSTIC_DIRECTORY),
+    posix.join(".zcode", "cli", CLI_MEMORY_DIAGNOSTIC_DIRECTORY),
+    (name) => CLI_MEMORY_FILE_PATTERN.test(name),
+    files,
+  );
+  // 排查 agent CLI 问题还需要它的运行配置与模型 IO 轨迹。
+  // config.json 是当前生效配置；rollout 是 model-io 调用轨迹，
+  // 二者都不在 ~/.zcode/cli/log 下，需要额外收集才能完整还原现场。
   await collectLogArchiveFile(
     join(zcodeCliDir, "config.json"),
     posix.join(".zcode", "cli", "config.json"),
@@ -986,11 +1286,11 @@ export async function createLogArchiveArtifacts(
     files,
   );
 
-  // Computer Use Helper structured diagnostics must ship: without them a feedback bundle greps
-  // zero hits for background-keyboard-begin-rejected,
-  // because LaunchServices starts the Helper and discards stderr; it tees diagnostics to
-  // ~/.zcode/computer-use/run/<socket>.exit.log, under neither app data nor ~/.zcode/cli.
-  // That dir also holds .tokens broker credentials, so the allowlist takes only *.exit.log, no recursion.
+  // Computer Use Helper 的结构化诊断必须进日志包：否则反馈包里
+  // grep "background keyboard begin rejected" 命中 0，
+  // 因为 Helper 由 LaunchServices 启动、stderr 被系统丢弃，它把诊断 tee 到
+  // ~/.zcode/computer-use/run/<socket>.exit.log，既不在 app data 也不在 ~/.zcode/cli 下。
+  // 同目录下有 .tokens broker 凭据，因此按文件名白名单只收 *.exit.log，不递归该目录。
   await collectLogArchiveFilesByName(
     getCuaHelperRunDir(),
     posix.join(".zcode", "computer-use", "run"),
@@ -1044,8 +1344,8 @@ async function copyLogArchiveFilesToDirectory(
     }
 
     try {
-      // Sample-detect the encoding and stream-redact, avoiding whole-file memory spikes on large logs.
-      // Support UTF-16 explicitly (BOM and BOM-less) so such files are not misread as binary, leaking sensitive fields.
+      // 这里改为“采样识别编码 + 流式脱敏”，避免全量 readFile 带来的大文件内存峰值。
+      // 同时显式支持 UTF-16 文本（含 BOM/无 BOM 常见形态），防止被误判成二进制后原样泄露敏感字段。
       const sourceSample = await readFileSample(file.absolutePath);
       const textEncodingInfo = detectTextFileEncoding(sourceSample);
       if (!textEncodingInfo) {
@@ -1064,9 +1364,9 @@ async function copyLogArchiveFilesToDirectory(
             .then(() => true)
             .catch(() => false)
         : false;
-      // telemetry/agent logs can be rotated, deleted, or chmod-ed after the export manifest is scanned;
-      // symlink targets can die in that window. On copy failure, re-verify source readability;
-      // an unreadable source counts as a bad file and is skipped, so one ENOENT/EACCES cannot fail the export.
+      // telemetry/agent 日志文件可能在“扫描完待导出列表”之后被后台轮转、删除或改权限，
+      // 软链目标也可能在这段窗口里失效。复制失败后再核一次源文件可读性；
+      // 如果源头已经不可读，就把它当成坏文件跳过，避免单个 ENOENT/EACCES 让导出整体失败。
       if (!sourceReadableAfterFailure) {
         skippedFiles.push({
           absolutePath: file.absolutePath,
@@ -1087,7 +1387,7 @@ function logSkippedLogArchiveFiles(skippedFiles: LogArchiveSkippedFileEntry[]): 
     return;
   }
 
-  logger.warn("[export-logs] unreadable log files skipped during export", {
+  logger.warn("[export-logs] 检测到不可读日志文件，已在导出时自动跳过", {
     skippedCount: skippedFiles.length,
     skippedFiles: skippedFiles.slice(0, 10),
   });
@@ -1102,9 +1402,9 @@ export async function writeLogArchiveZip(
   await mkdir(stageRootDir, { recursive: true });
   const stagingDir = await mkdtemp(join(stageRootDir, "stage-"));
   try {
-    // yazl.addFile re-stats and re-opens the source path internally.
-    // For symlinked targets or mid-rotation telemetry, that can still throw async and raise an unhandled error event.
-    // Copy readable files to a temp dir first and zip from there, so zip sees only regular files we control.
+    // yazl.addFile 内部会再次对源路径执行 fs.stat/createReadStream。
+    // 对于软链目标或正在被轮转的 telemetry 文件，这一步仍然可能异步抛错并触发未监听的 error 事件。
+    // 这里先把可读文件稳定复制到临时目录，再从临时目录压缩，保证 zip 阶段只面对我们自己控制的常规文件。
     await writeLogArchiveDirectory(stagingDir, artifacts);
 
     const zipFile = new ZipFile();
@@ -1143,6 +1443,12 @@ export async function createFeedbackLogArchiveFromExportLogs(
 ): Promise<{ path: string; size: number }> {
   return createFeedbackDiagnosticArchive({
     sources: [
+      {
+        directory: join(getZCodeCliDir(), CLI_MEMORY_DIAGNOSTIC_DIRECTORY),
+        archivePrefix: ".zcode/cli/memory-diagnostics",
+        contentPolicy: "cli-memory",
+        onlyCurrentDay: false,
+      },
       { directory: join(sourceDir, "logs"), archivePrefix: "logs" },
       { directory: getZCodeCliLogDir(), archivePrefix: ".zcode/cli/log" },
       {
@@ -1195,7 +1501,7 @@ export async function exportLogs(
     const zipPath = join(outputDir, `${exportBaseName}.zip`);
     const directoryPath = join(outputDir, exportBaseName);
 
-    logger.info("[export-logs] packing logs", {
+    logger.info("[export-logs] 开始打包日志", {
       source: sourceDir,
       zipDest: zipPath,
       directoryDest: directoryPath,
@@ -1206,7 +1512,7 @@ export async function exportLogs(
       await writeZip(zipPath, artifacts, { stageRootDir: getStageRootDir() });
       await showItemInFolder(zipPath);
 
-      logger.info("[export-logs] log export completed", {
+      logger.info("[export-logs] 日志导出完成", {
         path: zipPath,
         format: "zip",
       });
@@ -1214,9 +1520,9 @@ export async function exportLogs(
     } catch (zipError) {
       const zipErrorMessage = zipError instanceof Error ? zipError.message : String(zipError);
 
-      // Windows zipping no longer needs PowerShell/.NET, but archive writes can still be interrupted by AV or disk policy.
-      // Fall back to directory export so users always get the raw logs instead of a hard error.
-      logger.warn("[export-logs] zip export failed; falling back to directory export", {
+      // Windows 的压缩能力不再依赖 PowerShell/.NET，但归档写入仍可能被杀软、磁盘策略等外部因素打断。
+      // 这里回退为目录导出，保证用户至少能稳定拿到原始日志，而不是直接报错。
+      logger.warn("[export-logs] zip 导出失败，回退到目录导出", {
         error: zipErrorMessage,
         zipPath,
         fallbackPath: directoryPath,
@@ -1228,13 +1534,11 @@ export async function exportLogs(
       } catch (directoryError) {
         const directoryErrorMessage =
           directoryError instanceof Error ? directoryError.message : String(directoryError);
-        throw new Error(
-          `zip export failed: ${zipErrorMessage}; directory export failed: ${directoryErrorMessage}`,
-        );
+        throw new Error(`zip 导出失败：${zipErrorMessage}；目录导出失败：${directoryErrorMessage}`);
       }
 
       await showItemInFolder(directoryPath);
-      logger.info("[export-logs] log export completed", {
+      logger.info("[export-logs] 日志导出完成", {
         path: directoryPath,
         format: "directory",
       });
@@ -1242,7 +1546,7 @@ export async function exportLogs(
     }
   } catch (err) {
     const message = formatErrorMessage(err);
-    logger.error("[export-logs] log export failed", { error: message });
+    logger.error("[export-logs] 日志导出失败", { error: message });
     return { success: false, error: message };
   }
 }

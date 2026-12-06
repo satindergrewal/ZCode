@@ -20,7 +20,7 @@ import {
   marketingSettingsSections,
   waitForMarketingCapability,
 } from "@/lib/marketingNavigation.js";
-import { BUILTIN_MODEL_PROVIDER_IDS, ZCODE_ENV } from "@zcode/shared";
+import { BUILTIN_MODEL_PROVIDER_IDS, toZhOrEnLocale, ZCODE_ENV } from "@zcode/shared";
 import { useServices } from "@/hooks/useServices.js";
 import { usePlatform } from "@/hooks/usePlatform.js";
 import { useZCodeStore } from "@/store/StoreProvider.js";
@@ -49,7 +49,7 @@ import { MarketingRefreshContext } from "@/components/marketing-touch/useMarketi
 
 const Context = createContext<MarketingTouchController | null>(null);
 
-// Exported for the bottom-left activity arbiter (SidebarBottomActivity) to read banner visibility; the controller stays the sole owner.
+// 导出给左下角活动仲裁层（SidebarBottomActivity）读取 Banner 可见性；控制器仍是唯一 owner。
 export { Context as MarketingTouchContext };
 
 export function MarketingTouchProvider({
@@ -79,7 +79,7 @@ export function MarketingTouchProvider({
   const openRewards = useOpenRewards();
   const openRewardsRef = useRef(openRewards);
   openRewardsRef.current = openRewards;
-  const { intl, locale } = useZCodeIntl();
+  const { intl, locale, localeResolved } = useZCodeIntl();
   const startEntitlement = useStartPlanEntitlement(
     BUILTIN_MODEL_PROVIDER_IDS.bigmodelStartPlan,
     services.usageStatsService,
@@ -89,7 +89,10 @@ export function MarketingTouchProvider({
   const identity = user?.id ?? "anonymous";
   const createRuntime = useCallback(() => {
     const service = services.marketingTouchService;
-    if (!service || restoring) return null;
+    // 冷启动竞态修复：IntlProvider 读完 setting.json 之前 locale 只是占位初值（中文系统即 zh-CN），
+    // 以前这时就创建 runtime 发 marketing/touch，X-Client-Language 会带错语言。等语言确定后再启动；
+    // locale 变化本来就会重建 runtime，所以这里只多等一次设置读取。
+    if (!service || restoring || !localeResolved) return null;
     let poller: ReturnType<typeof createMarketingTouchPoller>;
     const controller = createMarketingTouchController({
       query: () => service.query({ locale }),
@@ -103,10 +106,12 @@ export function MarketingTouchProvider({
           delivery.resource_position === "banner"
             ? delivery.banner.success_popup?.hero
             : delivery.popup.hero;
-        const success = prepareMarketingHero(visual, assets, locale, desktop);
+        // 投放内容只有中英两套；非中文界面语言用英文渲染。请求头仍用真实 locale。
+        const contentLocale = toZhOrEnLocale(locale);
+        const success = prepareMarketingHero(visual, assets, contentLocale, desktop);
         const background =
           delivery.resource_position === "banner"
-            ? prepareMarketingHero(delivery.banner.background, assets, locale, desktop)
+            ? prepareMarketingHero(delivery.banner.background, assets, contentLocale, desktop)
             : undefined;
         let released = false;
         const release = async () => {
@@ -159,7 +164,7 @@ export function MarketingTouchProvider({
               if (!controller.store.getState().dialog)
                 toast(intl.formatMessage({ id: "manualClaimPlan.claim.share.copyTextSucceeded" }));
             } else if (action.args.page === "rewards") {
-              // Only confirms the window-level Provider got the intent; login continuation never depends on a marketing instance destroyed on account change.
+              // 只确认窗口级 Provider 接收意图；登录续接不依赖会在账号变化时销毁的营销实例。
               if (!openRewardsRef.current) throw new Error("marketing_navigation_unavailable");
               await openRewardsRef.current();
             } else {
@@ -199,7 +204,7 @@ export function MarketingTouchProvider({
                     if (!tabs.activeWorkspacePath)
                       throw new Error("marketing_navigation_unavailable");
                     requestPluginStoreOpen(action.args.plugin_id);
-                    // The marketplace lives in a workspace; merely emitting the event mounts behind the settings layer — exit settings and activate the original workspace.
+                    // 市场在工作区内；仅发事件会在设置层后挂载，必须退出设置并激活原工作区。
                     if (
                       !tabs.activateTabByPath(tabs.activeWorkspacePath, {
                         workspaceIdentity: tabs.activeWorkspaceIdentity ?? undefined,
@@ -272,16 +277,16 @@ export function MarketingTouchProvider({
                 ? result.message
                 : intl.formatMessage({ id: "manualClaimPlan.claim.failure.generic" }),
             };
-          // The claim already settled success; a follow-up refresh failure only skews the local entitlement projection and cannot reverse it.
+          // 成功已由 claim 确定，后置刷新失败只影响本地权益投影，不能逆转领取结果。
           void Promise.allSettled([
             refreshStartEntitlementRef.current({ force: true, silent: true, reason: "purchase" }),
-            // After the provider migration the old service is gone; refresh the authoritative settings view instead of building a second credential-refresh chain.
+            // Provider 迁移后旧服务已不存在；统一刷新权威设置视图，不重建第二条凭据刷新链路。
             services.providerSettingsService.refresh("marketing-plan-claim"),
           ]).then((results) => {
             if (results.some((value) => value.status === "rejected"))
               logger.warn("[marketing-touch] claim succeeded but entitlement refresh failed");
           });
-          // The claim result surfaces in the Controller's result dialog, so the success toast cannot duplicate it.
+          // 领取结果由 Controller 的结果弹窗承载，避免成功 toast 与弹窗重复提示。
           return { status: "success" };
         } catch {
           if (signal.aborted) return { status: "cancelled" };
@@ -310,6 +315,7 @@ export function MarketingTouchProvider({
     Boolean(user),
     restoring,
     locale,
+    localeResolved,
     intl,
     requestLogin,
     desktop,
@@ -370,7 +376,7 @@ function ConnectedBanner({ controller }: { controller: MarketingTouchController 
         .type === "claim_zcode_plan",
     ),
   );
-  // Shares the arbiter's (SidebarBottomActivity) visibility predicate so the two checks cannot drift.
+  // 与仲裁层（SidebarBottomActivity）共用同一可见性谓词，避免两处判断漂移。
   if (!isMarketingBannerRenderable(banner)) return null;
   const buttons = banner.delivery.banner.buttons;
   const action = buttons.find((button) => button.action.type !== "close");
@@ -380,8 +386,8 @@ function ConnectedBanner({ controller }: { controller: MarketingTouchController 
       src={dark && banner.darkImage ? banner.darkImage : banner.image}
       bundle={banner.bannerHero?.type === "interactive_bundle" ? banner.bannerHero : undefined}
       video={banner.bannerHero?.type === "video" ? banner.bannerHero : undefined}
-      locale={locale}
-      // Image-only banners may carry empty copy; action presence is never inferred from the label.
+      locale={toZhOrEnLocale(locale)}
+      // 纯图片 Banner 允许空文案；动作是否存在不能由标签决定。
       hasAction={Boolean(action)}
       hasClose={Boolean(close)}
       actionLabel={

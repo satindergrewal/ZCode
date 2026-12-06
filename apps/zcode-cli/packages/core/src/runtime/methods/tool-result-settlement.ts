@@ -11,26 +11,26 @@ import {
   createStreamRecoveryAnchorId,
   emitStreamRecoveryAnchor,
   emitStreamingToolLedgerUpdate,
-  isErrorForToolResult,
   isTurnCancellationError,
   modelContentForToolResult,
   stringifyToolResultOutput,
+  toolBatchModelEntries,
 } from "../helpers/index.js";
 import { persistToolResultMediaAttachments } from "../helpers/tool-result-media-persistence.js";
 import type { AgentRuntimeInternal } from "../internal.js";
 import type { StreamedToolExecutionResult } from "../types.js";
-import { createRuntimeToolResultEntry } from "../../agent/message-history.js";
 import { recordBrowserTurnToolResult } from "../../repl/browser-turn-state.js";
 import { completedToolPartMetadata, mcpToolPartMetadata } from "./tool-part-metadata.js";
 import { projectToolNameForNonEmptyBoundary } from "./tool-part-persistence.js";
 import type { RegularTurnLoopState } from "./turn-loop-state.js";
 import { emitNestedModelUsageEvents } from "./turn-nested-model-usage.js";
 import { commitTurnRequestEntries } from "./turn-output-token-continuation.js";
+import { persistAnnouncements } from "./context-refresh.js";
 import { recordToolUsageFromResult } from "./turn-tool-usage.js";
+import { recordSessionFeaturesFromToolResults } from "../session-features/contract.js";
 
 export interface ToolResultPart {
   partID: PartId;
-  declarationIndex: number;
   input: Record<string, unknown>;
   startedAt: number;
 }
@@ -48,21 +48,14 @@ export async function settleToolResults(
   },
 ): Promise<void> {
   const { results, toolParts, toolCallById, streamedResultsById } = options;
-  // Root cause: the tool call was already in history, but the old logic appended results item-by-item after the async save; a mid-way failure
-  // left calls without results. The whole batch of real results must enter both model histories synchronously before any async finalization.
-  // This guarantees in-process history only; restore anchors still depend on per-item persistence success.
-  commitTurnRequestEntries(
-    this,
-    state.turnRequestState,
-    results.map((result) =>
-      createRuntimeToolResultEntry(
-        result.toolCallId,
-        result.toolName,
-        modelContentForToolResult(result),
-        isErrorForToolResult(result),
-      ),
-    ),
-  );
+  const batchEntries = toolBatchModelEntries(results, {
+    registry: this.registry,
+    modelCallWrapperOf: (toolCallId) => toolCallById.get(toolCallId)?.modelCallWrapper,
+  });
+  // 根因：工具调用已进入历史，但旧逻辑在异步保存之后逐项加入结果；中途失败会
+  // 留下缺失结果的调用。整批真实结果必须在任何异步收尾之前同步进入两份模型历史。
+  // 这只保证当前进程历史完整，恢复锚点仍以各项持久化成功为前提。
+  commitTurnRequestEntries(this, state.turnRequestState, batchEntries.toolResults);
   for (const result of results) {
     recordBrowserTurnToolResult({
       output: result.output,
@@ -71,6 +64,8 @@ export async function settleToolResults(
       turnId: state.turnId,
     });
   }
+  // 结果已进入历史后同步打能力标签，下一次模型请求就带上（session-features 只读结果）。
+  recordSessionFeaturesFromToolResults.call(this, results, options.modelTraceContext);
   await emitNestedModelUsageEvents(this, {
     events: state.events,
     results,
@@ -104,6 +99,7 @@ export async function settleToolResults(
     const content = stringifyToolResultOutput(result);
     const projectedResultToolName = projectToolNameForNonEmptyBoundary(result.toolName);
     const persisted = toolParts.get(result.toolCallId);
+    const toolCall = toolCallById.get(result.toolCallId);
     if (persisted) {
       const mediaPersistence = result.success
         ? await persistToolResultMediaAttachments({
@@ -125,9 +121,16 @@ export async function settleToolResults(
           messageID: options.assistantMessageId,
           type: "tool",
           callID: result.toolCallId,
-          declarationIndex: persisted.declarationIndex,
+          ...(toolCall?.blockIndex !== undefined ? { blockIndex: toolCall.blockIndex } : {}),
           tool: projectedResultToolName.toolName,
-          metadata: projectedResultToolName.metadata,
+          metadata: {
+            ...projectedResultToolName.metadata,
+            ...(toolCall?.modelCallWrapper ? { modelCallWrapper: toolCall.modelCallWrapper } : {}),
+            // 修复原因：子代理身份与后台启动事实原来只在模型可见文本里（agentId 行、output_file 行、
+            // 启动回执前缀），冷加载、子会话目录与崩溃对账只能用正则从文本里找，error 状态的 part
+            // 还找不到；这里写成结构化字段（agentId / childSessionId / background / outputFile），读的一侧直接用。
+            ...result.subagent,
+          },
           state: result.success
             ? {
                 status: "completed",
@@ -150,8 +153,8 @@ export async function settleToolResults(
                 status: "error",
                 input: persisted.input,
                 error: result.error?.message ?? content,
-                // Why: state.error faces UI / logs and may differ from what the model actually received.
-                // the model got; attach the raw string for exact cold replay.
+                // 修复原因：state.error 面向 UI / 日志，可能比模型实际收到的
+                // modelContent 更笼统；仅附加保存 string 内容供冷恢复精确重放。
                 metadata: {
                   ...mcpToolPartMetadata(
                     this.registry.getMetadata(result.toolName)?.mcpPresentation,
@@ -176,8 +179,8 @@ export async function settleToolResults(
       contentLength: content.length,
     });
     try {
-      // Why: the checkpoint is post-closure extra work. If Stop fires here it must
-      // finish persisting every sibling first, never enter reminder flush early.
+      // 修复原因：checkpoint 是 tool result 闭合后的附加操作。Stop 若在这里
+      // 触发，必须先完成所有 sibling 的持久化收尾，不能提前进入 reminder flush。
       await this.emitFileMutationCheckpoint({
         abortSignal: state.turnAbortSignal,
         events: state.events,
@@ -191,7 +194,6 @@ export async function settleToolResults(
       deferredCheckpointCancellation ??= error;
       continue;
     }
-    const toolCall = toolCallById.get(result.toolCallId as ToolCallId);
     if (toolCall) {
       const resultPartId = persisted?.partID;
       const recoveryAnchorId = createStreamRecoveryAnchorId(
@@ -228,6 +230,16 @@ export async function settleToolResults(
     );
   }
 
+  // 工具 Hook 的附加上下文与工具声明的批次提示（例如 Read 部分视图提示）紧跟在这批 tool result 之后
+  // （顺序见 toolBatchModelEntries）。持久化后进入历史，resume 后位置不变。
+  // 它们属于这批结果，Stop 打断 checkpoint 时也先写入再抛出：结果 → 附件 → 中断标记。
+  // 先抛出会丢附件：tool result 已在历史里，模型之后只看到被截断的正文。
+  await persistAnnouncements(
+    this,
+    state.turnRequestState,
+    batchEntries.attachments,
+    options.modelTraceContext,
+  );
   if (deferredCheckpointCancellation) {
     throw deferredCheckpointCancellation;
   }
@@ -267,8 +279,8 @@ async function enqueueFollowUpUserInputFromToolResult(
     return;
   }
 
-  // Why: ExitPlanMode approval feedback must escalate into a real user message;
-  // rejection here means broken state or over-limit input; never swallow it.
+  // 修复原因：ExitPlanMode 审批反馈必须升级成真实 user message；
+  // 如果这里被拒绝，说明 active turn 状态异常或输入超过 steer 限制，不能静默吞掉。
   this.logger?.warn("Failed to queue follow-up user input from tool result", {
     ...traceContextToLogContext(traceContext),
     activeTurnId: steerResult.activeTurnId,

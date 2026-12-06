@@ -1,10 +1,16 @@
+import type { MobilePluginDiscoveryTelemetry } from "./telemetry.js";
+import { z } from "zod";
 import type { MobileSessionCreateTelemetry } from "./sessionCreateTelemetry.js";
-/* eslint-disable max-lines -- web-remote control keeps legacy /web-remote and new external-relay types together; split by transport/app payload later. */
-import type { DockerContainerInfo, SSHConfigAliasOption, WSLDistro } from "./platform.js";
+/* eslint-disable max-lines -- Web 远程控制共享 App payload 与 workspace bridge 契约。 */
+import type { WebRemoteControlRelayV2PairStatus } from "#src/web-remote-relay/index.js";
 import type {
+  DockerContainerInfo,
+  SSHConfigAliasOption,
+  WSLDistro,
   CreateTempTextAttachmentRequest,
   CreateTempTextAttachmentResult,
 } from "./platform.js";
+
 import type {
   LoadCliMcpFromUserDirectoryRequest,
   LoadCliMcpFromUserDirectoryResult,
@@ -15,7 +21,9 @@ import type {
 import type { ZCodeProvider } from "./zcode-task-types-core.js";
 import type { SessionWorkflowActivity } from "./zcode-protocol-v4/sessions-index-workflow-activity.js";
 import type { WebRemoteControlRpcTransportPayload } from "./web-remote-control-rpc-transport.js";
+import type { WebRemoteControlMobileLogAppPayload } from "#src/web-remote-relay/index.js";
 import type { WorkspacePurpose } from "./workspacePurpose.js";
+import type { WebRemoteControlActionPayload } from "#src/web-remote-relay/index.js";
 
 export const WEB_REMOTE_CONTROL_WORKSPACE_RECONNECT_TIMEOUT_MS = 120_000;
 export const WEB_REMOTE_CONTROL_OUTBOUND_PAYLOAD_BUFFER_TIMEOUT_MS = 5_000;
@@ -30,7 +38,16 @@ export interface WebRemoteControlContext {
   theme?: WebRemoteControlThemeSeed;
 }
 
+/** Renderer 只通知会话变化；main 必须重新读取本地凭据。 */
+export const webRemoteControlAuthStateChangeSchema = z
+  .object({
+    state: z.enum(["signed-in", "signed-out"]),
+  })
+  .strict();
+export type WebRemoteControlAuthStateChange = z.infer<typeof webRemoteControlAuthStateChangeSchema>;
+
 export type WebRemoteControlStatusKind =
+  | "auth-required"
   | "idle"
   | "starting"
   | "running"
@@ -39,6 +56,8 @@ export type WebRemoteControlStatusKind =
   | "error";
 
 export type WebRemoteControlFailureReason =
+  | "device-not-owned"
+  | "auth-required"
   | "session-not-found"
   | "session-expired"
   | "session-conflict"
@@ -60,8 +79,8 @@ export function createWebRemoteControlConnectionRecoveryTimeoutFailure(
   message: string,
 ): WebRemoteControlFailure {
   return {
-    // Bugfix: the mobile resume timeout after long backgrounding -- the real fault is the phone connection not restored,
-    // not desktop-disconnected; that mapping misleads users into thinking the desktop is offline.
+    // Bugfix: 手机端长时间后台后恢复超时，真实问题是手机连接未恢复，
+    // 不能映射成 desktop-disconnected，否则错误页会误导用户以为电脑端离线。
     reason: "connection-recovery-timeout",
     message,
   };
@@ -96,139 +115,16 @@ export interface WebRemoteControlMobileDeviceInfo extends WebRemoteControlRelayD
   updatedAt: number;
 }
 
-export type WebRemoteControlRelayRole = "device" | "terminal";
-// Bugfix: zcode-remote-hub currently expresses pair state only as waiting/matched;
-// KICKED, WRONG_PARAM etc are error codes, not pair_status. Narrowing the shared type
-// stops clients misreading nonexistent rejected/killed states as desktop-WS-must-close.
-export type WebRemoteControlRelayPairStatus = "waiting" | "matched";
-export type WebRemoteControlRelayErrorCode =
-  | "AUTH_FAILED"
-  | "DEVICE_OFFLINE"
-  | "KICKED"
-  | "WRONG_PARAM"
-  | "INTERNAL";
-
-export interface WebRemoteControlRelayOutgoingBase {
-  client_ts?: number;
-}
-
-export interface WebRemoteControlRelayIncomingBase {
-  server_ts?: number;
-}
-
-export interface WebRemoteControlRelayDeviceRegisterInit extends WebRemoteControlRelayOutgoingBase {
-  type: "device_register_init";
-  device_mid: string;
-  pass_hash: string;
-  meta: WebRemoteControlRelayDeviceMeta;
-}
-
-export interface WebRemoteControlRelayDeviceRegisterAck extends WebRemoteControlRelayIncomingBase {
-  type: "device_register_ack";
-  device_sid: string;
-}
-
-export interface WebRemoteControlRelayAuthInit extends WebRemoteControlRelayOutgoingBase {
-  type: "auth_init";
-  role: WebRemoteControlRelayRole;
-  device_sid: string;
-  meta: WebRemoteControlRelayDeviceMeta;
-}
-
-export interface WebRemoteControlRelayAuthChallenge extends WebRemoteControlRelayIncomingBase {
-  type: "auth_challenge";
-  nonce: string;
-}
-
-export interface WebRemoteControlRelayAuthResponse extends WebRemoteControlRelayOutgoingBase {
-  type: "auth_response";
-  device_sid: string;
-  proof: string;
-}
-
-export interface WebRemoteControlRelayAuthAck extends WebRemoteControlRelayIncomingBase {
-  type: "auth_ack";
-  device_sid: string;
-  terminal_sid?: string;
-  pair_status: WebRemoteControlRelayPairStatus;
-}
-
-export interface WebRemoteControlRelayPairStatusQuery extends WebRemoteControlRelayOutgoingBase {
-  type: "pair_status_query";
-  device_sid: string;
-}
-
-export interface WebRemoteControlRelayPairStatusAck extends WebRemoteControlRelayIncomingBase {
-  type: "pair_status_ack";
-  terminal_sid?: string;
-  pair_status: WebRemoteControlRelayPairStatus;
-}
-
-export interface WebRemoteControlRelayDataMessage<TPayload = unknown>
-  extends WebRemoteControlRelayOutgoingBase, WebRemoteControlRelayIncomingBase {
-  type: "data";
-  payload: TPayload;
-}
-
-export interface WebRemoteControlRelayError extends WebRemoteControlRelayIncomingBase {
-  type: "error";
-  code: WebRemoteControlRelayErrorCode;
-  message: string;
-}
-
-export type WebRemoteControlRelayOutgoingMessage =
-  | WebRemoteControlRelayDeviceRegisterInit
-  | WebRemoteControlRelayAuthInit
-  | WebRemoteControlRelayAuthResponse
-  | WebRemoteControlRelayPairStatusQuery
-  | WebRemoteControlRelayDataMessage<WebRemoteControlAppPayload>;
-
-export type WebRemoteControlRelayIncomingMessage =
-  | WebRemoteControlRelayDeviceRegisterAck
-  | WebRemoteControlRelayAuthChallenge
-  | WebRemoteControlRelayAuthAck
-  | WebRemoteControlRelayPairStatusAck
-  | WebRemoteControlRelayDataMessage<WebRemoteControlAppPayload>
-  | WebRemoteControlRelayError;
-
-export interface WebRemoteControlRelayAuthProofVector {
-  passHash: string;
-  nonce: string;
-  role: WebRemoteControlRelayRole;
-  deviceSid: string;
-  proof: string;
-}
-
-export const WEB_REMOTE_CONTROL_RELAY_AUTH_PROOF_VECTORS: WebRemoteControlRelayAuthProofVector[] = [
-  {
-    passHash: "dGVzdF9oYXNo",
-    nonce: "nonce-1",
-    role: "device",
-    deviceSid: "device-1",
-    proof: "XK0m7u-26VS88uk7ISAX5Z_9pjzq8jqyP77N-HkCsPE",
-  },
-  {
-    passHash: "dGVzdF9oYXNo",
-    nonce: "nonce-1",
-    role: "terminal",
-    deviceSid: "device-1",
-    proof: "YkqkJy-p-iZK1g1AcoGd0Q83REOggX1EygWkcxW4oLU",
-  },
-];
-
-export interface WebRemoteControlExternalQrParams {
-  deviceSid: string;
-  passHash: string;
-  timestamp: number;
+export interface WebRemoteControlV2QrParams {
+  deviceSid?: string;
   deviceMid?: string;
   deviceName?: string;
   appVersion?: string;
-  theme?: WebRemoteControlThemeSeed;
 }
 
-export interface BuildWebRemoteControlExternalQrUrlOptions extends WebRemoteControlExternalQrParams {
+export type BuildWebRemoteControlExternalQrUrlOptions = WebRemoteControlV2QrParams & {
   baseUrl: string;
-}
+};
 
 function readNonEmptySearchParam(params: URLSearchParams, name: string): string | undefined {
   const value = params.get(name)?.trim();
@@ -263,8 +159,8 @@ export function resolveWebRemoteControlRoutePathFromBaseUrl(baseUrl: string): st
 }
 
 export function matchesWebRemoteControlRoutePath(pathname: string, routePath: string): boolean {
-  // Bugfix: dev/production entries can carry a trailing /remote/ slash;
-  // routing must accept /remote and /remote/ yet not read /remote/favicon.ico as the app entry.
+  // Bugfix: dev / production 入口可能带 /remote/ 尾斜杠；
+  // 路由判断需要接受 /remote 与 /remote/，但不能把 /remote/favicon.ico 当成应用入口。
   const normalizeRoutePath = (value: string) => value.replace(/\/+$/, "") || "/";
   return normalizeRoutePath(pathname) === normalizeRoutePath(routePath);
 }
@@ -272,17 +168,15 @@ export function matchesWebRemoteControlRoutePath(pathname: string, routePath: st
 export function buildWebRemoteControlExternalQrUrl({
   baseUrl,
   deviceSid,
-  passHash,
-  timestamp,
   deviceMid,
   deviceName,
   appVersion,
-  theme,
 }: BuildWebRemoteControlExternalQrUrlOptions): string {
   const url = new URL(baseUrl);
-  url.searchParams.set("sid", deviceSid);
-  url.searchParams.set("hash", passHash);
-  url.searchParams.set("t", String(timestamp));
+  if (deviceSid !== undefined) url.searchParams.set("sid", deviceSid);
+  // 旧凭据只允许清除，不能从 base URL 重新带入新二维码。
+  url.searchParams.delete("hash");
+  url.searchParams.delete("t");
 
   if (deviceMid?.trim()) {
     url.searchParams.set("mid", deviceMid);
@@ -293,42 +187,24 @@ export function buildWebRemoteControlExternalQrUrl({
   if (appVersion?.trim()) {
     url.searchParams.set("app_version", appVersion);
   }
-  void theme;
-  // Bugfix: mobile theme is pinned to the local default dark, no longer threaded through the QR url.
-  // The theme param coupled desktop theming to the phone's first launch and complicated maintenance;
-  // the param stays for compat only, avoiding a big-bang change across call sites.
-
   return url.toString();
 }
 
 export function parseWebRemoteControlExternalQrParams(
   params: URLSearchParams,
-): WebRemoteControlExternalQrParams | null {
-  const deviceSid = readNonEmptySearchParam(params, "sid");
-  const passHash = readNonEmptySearchParam(params, "hash");
-  const rawTimestamp = readNonEmptySearchParam(params, "t");
-  const timestamp = rawTimestamp ? Number(rawTimestamp) : Number.NaN;
-  const theme = readNonEmptySearchParam(params, "theme");
-
-  if (!deviceSid || !passHash || !Number.isFinite(timestamp)) {
-    return null;
+): WebRemoteControlV2QrParams | null {
+  if (params.has("hash") || params.has("t")) return null;
+  const result: WebRemoteControlV2QrParams = {};
+  for (const [key, param] of [
+    ["deviceSid", "sid"],
+    ["deviceMid", "mid"],
+    ["deviceName", "name"],
+    ["appVersion", "app_version"],
+  ] as const) {
+    const value = readNonEmptySearchParam(params, param);
+    if (value) result[key] = value;
   }
-
-  return {
-    deviceSid,
-    passHash,
-    timestamp,
-    ...(readNonEmptySearchParam(params, "mid")
-      ? { deviceMid: readNonEmptySearchParam(params, "mid") }
-      : {}),
-    ...(readNonEmptySearchParam(params, "name")
-      ? { deviceName: readNonEmptySearchParam(params, "name") }
-      : {}),
-    ...(readNonEmptySearchParam(params, "app_version")
-      ? { appVersion: readNonEmptySearchParam(params, "app_version") }
-      : {}),
-    ...(isWebRemoteControlThemeSeed(theme) ? { theme } : {}),
-  };
+  return result;
 }
 
 export type WebRemoteControlTokenKind = "window-pairing";
@@ -384,7 +260,7 @@ export interface WebRemoteControlStartCancelledResult {
   status: "cancelled";
 }
 
-/** Compat for platform impls that can still return a cancelled terminal state; current desktop launch/refresh never produces it. */
+/** 兼容仍可返回取消终态的平台实现；当前 Desktop 启动和刷新链路不会产生该结果。 */
 export type WebRemoteControlStartOperationResult =
   | WebRemoteControlStartResult
   | WebRemoteControlStartCancelledResult;
@@ -398,6 +274,8 @@ export interface WebRemoteControlStatus {
   expiresAt?: number;
   mobileConnected?: boolean;
   mobileViewState?: WebRemoteControlMobileViewState;
+  /** Main 校验后的瞬时可见任务；remoteSessionId 仅由所属 bridge 注入，不接受 Web 自报。 */
+  mobileTaskView?: (WebRemoteControlMobileTaskView & { remoteSessionId?: string }) | null;
   mobileDeviceInfo?: WebRemoteControlMobileDeviceInfo;
   qrUrl?: string;
   connectUrl?: string;
@@ -500,6 +378,7 @@ export type WebRemoteControlPlatformResponse =
   | WebRemoteControlPlatformErrorResponse;
 
 export interface WebRemoteControlExternalLocalWorkspaceBridge {
+  terminalOwnerId?: string;
   bridgeSessionId: string;
   bridgeGeneration?: number;
   recoveryId?: string;
@@ -510,6 +389,7 @@ export interface WebRemoteControlExternalLocalWorkspaceBridge {
 }
 
 export interface WebRemoteControlExternalRemoteWorkspaceBridge {
+  terminalOwnerId?: string;
   bridgeSessionId: string;
   bridgeGeneration?: number;
   recoveryId?: string;
@@ -519,6 +399,8 @@ export interface WebRemoteControlExternalRemoteWorkspaceBridge {
   workspaceIdentity: string;
   remoteSessionId: string;
   initialTaskId?: string;
+  /** 旧桌面不声明；客户端不能根据惰性 RPC proxy 是否存在猜测能力。 */
+  capabilities?: { windowProjectDirectory?: true };
 }
 
 export type WebRemoteControlExternalWorkspaceBridge =
@@ -526,6 +408,7 @@ export type WebRemoteControlExternalWorkspaceBridge =
   | WebRemoteControlExternalRemoteWorkspaceBridge;
 
 export interface WebRemoteControlBootstrapRequestPayload {
+  terminalClientSessionId?: string;
   zcode_type: "bootstrap-request";
   requestId: string;
 }
@@ -555,6 +438,7 @@ export interface WebRemoteControlWorkspaceListUpdatedPayload {
 }
 
 export interface WebRemoteControlWorkspaceBridgeOpenPayload {
+  terminalClientSessionId?: string;
   zcode_type: "workspace-bridge-open";
   requestId: string;
   bridgeSessionId: string;
@@ -562,6 +446,10 @@ export interface WebRemoteControlWorkspaceBridgeOpenPayload {
   recoveryId?: string;
   workspaceKey: string;
   taskId?: string;
+  project?: { projectId: string | null; hostId?: string; draftId?: string; reuseDraft?: boolean };
+  taskHostId?: string;
+  /** 仅解析任务目录供文件树使用，不选择任务或标记已读。 */
+  fileTreeTaskId?: string;
 }
 
 export interface WebRemoteControlWorkspaceBridgeReadyPayload {
@@ -610,6 +498,26 @@ export interface WebRemoteControlMobileViewStatePayload {
   deviceInfo?: WebRemoteControlMobileDeviceInfo;
 }
 
+export interface WebRemoteControlMobileTaskView {
+  workspacePath: string;
+  workspaceIdentity?: string;
+  taskId: string;
+}
+
+export interface WebRemoteControlMobileTaskViewUpdatePayload {
+  zcode_type: "mobile-task-view-update";
+  epoch: string;
+  seq: number;
+  bridgeSessionId: string;
+  bridgeGeneration?: number;
+  view: WebRemoteControlMobileTaskView | null;
+}
+
+export interface WebRemoteControlMobileTaskViewRequestPayload {
+  zcode_type: "mobile-task-view-request";
+  epoch: string;
+}
+
 export type WebRemoteControlPlatformRequestPayload = {
   [K in WebRemoteControlPlatformMethod]: {
     zcode_type: "platform-request";
@@ -637,7 +545,7 @@ export type WebRemoteControlPlatformResponsePayload =
       error: string;
     };
 
-/** @deprecated legacy adapter tests/migration only; the production parser rejects since 04D-3. */
+/** @deprecated 仅供 legacy adapter 单测/迁移使用；production parser 自 04D-3 起拒绝。 */
 export interface WebRemoteControlRpcFramePayload {
   zcode_type: "rpc-frame";
   bridgeSessionId: string;
@@ -652,7 +560,13 @@ export interface WebRemoteControlBridgeDegradedPayload {
   bridgeSessionId: string;
   bridgeGeneration?: number;
   recoveryId?: string;
-  reason: "rpc-transport-fault" | "rpc-frame-gap" | "buffer-overflow" | "buffer-timeout";
+  reason:
+    | "rpc-transport-fault"
+    | "rpc-frame-gap"
+    | "buffer-overflow"
+    | "buffer-timeout"
+    | "source-session-replaced"
+    | "terminal-owner-ended";
   seq?: number;
   expectedSeq?: number;
   droppedCount?: number;
@@ -681,7 +595,7 @@ export interface WebRemoteControlMobileDiagnosticPayload {
   timestamp: number;
   state?: string;
   previousState?: string;
-  pairStatus?: WebRemoteControlRelayPairStatus;
+  pairStatus?: WebRemoteControlRelayV2PairStatus;
   closeCode?: number;
   closeReason?: string;
   wasClean?: boolean;
@@ -694,7 +608,10 @@ export interface WebRemoteControlMobileDiagnosticPayload {
 }
 
 export type WebRemoteControlAppPayload =
-  | { zcode_type: "telemetry-report"; event: MobileSessionCreateTelemetry }
+  | {
+      zcode_type: "telemetry-report";
+      event: MobileSessionCreateTelemetry | MobilePluginDiscoveryTelemetry;
+    }
   | WebRemoteControlBootstrapRequestPayload
   | WebRemoteControlBootstrapResponsePayload
   | WebRemoteControlWorkspaceListRequestPayload
@@ -706,12 +623,16 @@ export type WebRemoteControlAppPayload =
   | WebRemoteControlWorkspaceReconnectRequestPayload
   | WebRemoteControlWorkspaceReconnectResponsePayload
   | WebRemoteControlMobileViewStatePayload
+  | WebRemoteControlMobileTaskViewUpdatePayload
+  | WebRemoteControlMobileTaskViewRequestPayload
   | WebRemoteControlPlatformRequestPayload
   | WebRemoteControlPlatformResponsePayload
   | WebRemoteControlRpcTransportPayload
   | WebRemoteControlBridgeDegradedPayload
   | WebRemoteControlAppErrorPayload
-  | WebRemoteControlMobileDiagnosticPayload;
+  | WebRemoteControlMobileDiagnosticPayload
+  | WebRemoteControlActionPayload
+  | WebRemoteControlMobileLogAppPayload;
 
 export interface WebRemoteControlWorkspaceTarget {
   workspacePath: string;
@@ -742,10 +663,9 @@ export type WebRemoteControlReconnectWorkspaceResult =
       error: string;
     };
 
-export type WebRemoteControlTaskDisplayStatus = "idle" | "running" | "completed" | "error";
-
 export interface WebRemoteControlTaskTarget {
   taskId: string;
+  hostId?: string;
   title: string;
   workspacePath: string;
   workspaceIdentity?: string;
@@ -756,20 +676,10 @@ export interface WebRemoteControlTaskTarget {
   updatedAt: number;
   provider?: ZCodeProvider;
   unreadAt?: number;
-  displayStatus?: WebRemoteControlTaskDisplayStatus;
-  // The session has background work (dynamic-workflow run / background bash / detached subagent). List ordering only,
-  // never the displayStatus icon; absent = false, legacy desktop snapshots parse as ever.
-  hasBackgroundWork?: boolean;
-  // Workflow run summary (docs/dynamic-workflow/presentation.md, The sidebar run line): the phone row draws the same
-  // run line as desktop under the title. Display only, no sorting or status pill; absent with no run, legacy snapshots fine.
-  workflowActivity?: SessionWorkflowActivity;
-  pinned?: boolean;
-  archived?: boolean;
 }
 
 export interface WebRemoteControlWorkspaceListResult {
   workspaces: WebRemoteControlWorkspaceTarget[];
-  tasks?: WebRemoteControlTaskTarget[];
   activeWorkspaceKey?: string;
   activeTaskId?: string;
 }
@@ -777,9 +687,14 @@ export interface WebRemoteControlWorkspaceListResult {
 export type WebRemoteControlMobileNavigationIntent = "chat";
 
 export interface WebRemoteControlWorkspaceSwitchOptions {
+  /** 仅 Web 页面导航使用，不发送给 Host；目标 Root 打开文件面板。 */
+  openFileManager?: boolean;
   taskId?: string;
+  taskHostId?: string;
+  /** 仅解析任务目录供文件树使用，不选择任务或标记已读。 */
+  fileTreeTaskId?: string;
   mobileNavigationIntent?: WebRemoteControlMobileNavigationIntent;
-  /** Phone task-home only; once the target bridge exists, clears unread counts for just this snapshot. */
+  /** 手机端从项目侧栏打开未读任务时携带；目标 bridge 建立后只清除这次快照对应的未读。 */
   markTaskReadExpectedUnreadAt?: number;
 }
 
@@ -819,12 +734,13 @@ export type WebRemoteControlWorkspaceBridge =
 
 export interface WebRemoteControlWindowBootstrapResult {
   windowControlSessionId: string;
-  /** The connected desktop's actual version; the phone keeps its URL when absent on old desktops. */
+  /** 当前连接的桌面实际版本；旧桌面缺失时手机保留原 URL。 */
   desktopAppVersion?: string;
   workspaces: WebRemoteControlWorkspaceTarget[];
-  tasks: WebRemoteControlTaskTarget[];
   initialViewState?: WebRemoteControlMobileViewState;
   mobileViewState?: WebRemoteControlMobileViewState;
+  /** 仅新端提供；用 bootstrap 补足配对瞬间的重申请求，不能用来恢复可见任务。 */
+  mobileTaskViewEpoch?: string;
 }
 
 export interface WebRemoteControlWindowControlReadyEvent {
@@ -840,7 +756,7 @@ export function resolveWebRemoteControlWorkspaceKey(
   return target.workspaceIdentity?.trim() || target.workspacePath;
 }
 
-function isWebRemoteControlBridgeableWorkspaceTarget(
+export function isWebRemoteControlBridgeableWorkspaceTarget(
   workspace: WebRemoteControlWorkspaceTarget,
 ): boolean {
   return (
@@ -875,8 +791,8 @@ export function resolveWebRemoteControlInitialWorkspaceSelection({
     };
   }
 
-  // Bugfix: the phone list showed disconnected SSH workspaces, but such entries have no remoteSessionId
-  // and must not become the initial bridge target, or pre-sync reconnect state loops into the not-connected error page.
+  // Bugfix: 手机端列表会展示已断开的 SSH workspace，但这类项没有 remoteSessionId，
+  // 不能作为初始 bridge 目标。否则重连状态尚未同步时会反复进入“尚未连接”的错误页。
   const firstWorkspace = bridgeableWorkspaces[0];
   if (!firstWorkspace) {
     if (selectedWorkspaceKey && allWorkspaceKeys.has(selectedWorkspaceKey)) {

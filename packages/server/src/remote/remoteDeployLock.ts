@@ -26,7 +26,7 @@ function destroyStreamBestEffort(stream: NodeJS.ReadableStream | NodeJS.Writable
   try {
     (stream as NodeJS.ReadableStream & { destroy?: () => void }).destroy?.();
   } catch {
-    // After the release timeout, best-effort close of this lock-holder stream only; a cleanup failure must not mask the timeout diagnostics.
+    // release timeout 后只尽力关闭本次 lock-holder stream；清理失败不能再次覆盖 timeout 诊断。
   }
 }
 
@@ -82,11 +82,10 @@ function encodePosixOctal(value: string): string {
 function buildRemoteDeployLockCommand(lockDir: string, ownerToken: string): string {
   const scriptPath = `${lockDir}.holder-${ownerToken}.sh`;
   const script = buildRemoteDeployLockScript(lockDir, ownerToken);
-  // wsl.exe reassembles `bash -lc` args through the default shell first, so local
-  // `$var`s in the script would expand to empty before the real shell runs. Persist
-  // octal-encoded contents and execute the file, keeping stdin free for the release
-  // marker. The lock script is POSIX-only and runs under explicit sh for remotes
-  // without bash (Alpine/BusyBox).
+  // 历史原因：WSLBackend 曾以 `wsl.exe -- bash -lc` 启动，默认 shell 会先把脚本里的局部 `$var`
+  // 展开为空，所以这里改为纯八进制内容落盘后再执行。该根因已由 buildWslArgs 改用 `--exec` 修复
+  //（R3-ISSUE-024），落盘路径继续保留：三种 backend 共用一条命令，同时保留 stdin 给 release marker。
+  // 锁脚本只使用 POSIX 语法，显式用 sh 执行，兼容 Alpine/BusyBox 等没有 bash 的远端。
   return [
     "set -eu",
     `mkdir -p ${quotePosixPathArg(posix.dirname(scriptPath))}`,
@@ -162,9 +161,8 @@ export async function acquireRemoteDeployLock(
         }
         settled = true;
         cleanup();
-        // While another owner keeps heartbeating, stale recovery never fires and
-        // the waiter hangs forever. After the deadline, destroy only this waiter's
-        // stream; leave the remote lock alone and let the shared backend live on.
+        // 其他 owner 持续 heartbeat 时 stale recovery 永远不会触发，waiter 会永久挂住。
+        // deadline 后只销毁本次 waiter 的 stream，不删除远端 lock，也不 dispose 共享 backend。
         destroyLockStreamBestEffort(stream);
         reject(
           new Error(
@@ -172,10 +170,8 @@ export async function acquireRemoteDeployLock(
           ),
         );
       };
-      // Install the deadline before subscribing to stdout; some streams emit
-      // buffered markers synchronously on data-listener registration. The other
-      // order would leave a timer that already-resolved markers never clear
-      // until the deadline.
+      // 先安装 deadline 再订阅 stdout；某些 stream 在注册 data listener 时会同步吐出缓冲 marker。
+      // 若顺序相反，marker 已 resolve 后才创建的 timer 会残留到 deadline。
       timeout = setTimeout(onTimeout, acquireTimeoutMs);
       stream.stdout.on("data", onStdout);
       void close.promise.then((code) => {
@@ -222,9 +218,8 @@ export async function acquireRemoteDeployLock(
             ]);
           } catch (error) {
             if (error === timeoutError) {
-              // A half-open remote or a lost close event would park deployServer in
-              // its finally forever. Past the deadline, destroy only this owner's
-              // stdio and let a later backend dispose reclaim the connection.
+              // 远端半开或 close 事件丢失会让 deployServer 永久卡在 finally。
+              // deadline 后只销毁当前 owner 的 stdio，让 backend 后续 dispose 接管底层连接回收。
               destroyLockStreamBestEffort(stream);
             }
             throw error;

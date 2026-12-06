@@ -15,6 +15,7 @@ import { createGenerateTextOptions } from "./runner-options.js";
 import { detectProviderBusinessFinishError } from "./provider-finish-business-error.js";
 import {
   normalizeReasoning,
+  orderGeneratedContent,
   normalizeSources,
   normalizeToolCalls,
   normalizeToolResults,
@@ -26,6 +27,7 @@ import {
   shouldRecordModelIO,
 } from "./runner-debug.js";
 import {
+  createEmptyContextExceededError,
   getGenerateTextResultMetadata,
   isZeroOutputModelCompletion,
   logGenerateTextDiagnostics,
@@ -35,6 +37,7 @@ import { canRetryEmptyCompletion, scheduleEmptyCompletionRetry } from "./empty-c
 import {
   calculateRetryDelay,
   logRetryDelayDecision,
+  retryDelayWithAdmissionCooldown,
   sleep,
   toAdapterError,
 } from "./runner-retry.js";
@@ -53,9 +56,15 @@ import type {
 } from "./runner-runtime.js";
 import { AccountRequestRetry } from "./account-request-retry.js";
 import { resolveModelForAttempt, RuntimeHeadersRefreshError } from "./runner-runtime-headers.js";
-import { retryAllowedByFailurePolicy } from "./workflow-model-failure-policy.js";
+import {
+  nextUnrecognizedCodeStreak,
+  retryAllowedByFailurePolicy,
+} from "./workflow-model-failure-policy.js";
 import { modelFailureStatusFields, providerRequestIdFromHeaders } from "./runner-telemetry.js";
-import { repairReasoningHistoryAfterSignatureRejection } from "./reasoning-history-normalization.js";
+import {
+  repairReasoningHistoryAfterRejection,
+  thinkingSignatureRejectionEvidence,
+} from "./reasoning-history-normalization.js";
 import { admitAttempt, type AttemptAdmission } from "./request-admission.js";
 import {
   retryAttemptLoopContinues,
@@ -75,8 +84,8 @@ export async function runGenerateText(input: {
   statusSink?: ModelStatusSink;
   modelIoFullRetentionEnabled: boolean;
 }): Promise<ModelTextResult> {
-  // Retry budget tier: workflow actor requests are unbounded,
-  // relaxing only give-up on transient failures; status events use maxAttempts 0 for unbounded.
+  // 重试预算档位：workflow actor 的请求带 unbounded，
+  // 只放宽瞬态失败的放弃条件；状态事件里的 maxAttempts 以 0 表示无上限。
   const retryBudget = input.request.modelRetryBudget;
   const statusMaxAttempts = (extraAttempts: number): number =>
     retryBudgetMaxAttempts(retryBudget, input.retry.maxAttempts + extraAttempts);
@@ -93,6 +102,8 @@ export async function runGenerateText(input: {
   let signatureRepairAttempted = false;
   const authRetry = new AccountRequestRetry(input.request, input.resolved, input.logger);
   let emptyCompletionRetryCount = 0;
+  // 不认识的业务码在本次请求里连续出现的次数：workflow 策略表据此停下，见 workflow-model-failure-policy.ts。
+  let unrecognizedCodeStreak = 0;
 
   for (
     let attempt = 1;
@@ -119,9 +130,9 @@ export async function runGenerateText(input: {
     let requestHeaders: Record<string, string> = {};
     let requestHeaderCount = 0;
 
-    // Process-level admission: wait for a slot before issuing each attempt;
-    // the token returns when the attempt ends (success/failure/throw via finally; before the backoff sleep). Cancellation while
-    // waiting follows the cancelled-sleep path: record a connect-stage cancelled failure and throw.
+    // 进程级准入：每次尝试发出前等槽位，
+    // 票据在本次尝试结束时归还（成功 / 失败 / 抛出都经 finally；退避 sleep 之前先归还）。等待中被
+    // 取消 → 与 sleep 被取消同一条路：记 connect 阶段的 cancelled 失败，抛出。
     let admission: AttemptAdmission;
     try {
       admission = await admitAttempt({
@@ -190,12 +201,12 @@ export async function runGenerateText(input: {
         statusPublishOptions(input, admission),
       );
 
-      // Some non-streaming provider/fetch compat layers never settle the generateText promise after AbortSignal,
-      // leaving the runtime stopped while the goal verifier waits for the upstream to return naturally.
-      // The adapter is the local cancellation boundary: reject as soon as signal aborts; late provider results are dropped.
+      // 部分非流式 provider/fetch 兼容层收到 AbortSignal 后不会及时 settle
+      // generateText promise，导致 runtime 已 Stop，goal verifier 仍要等上游自然返回才收口。
+      // adapter 是本地取消契约边界：signal 一旦 abort 就立即拒绝，迟到 provider 结果只丢弃。
       const pendingResult = input.runtime.generateText(options);
-      // A constructed options object is not an accepted request; synchronous setup throws at the call site.
-      // Only once generateText returns a pending promise does response attribution start, keeping local setup out of provider errors.
+      // options 构造成功不等于 runtime 已接受请求；同步 setup 异常会在调用点直接抛出。
+      // 只有 generateText 调用返回 pending promise 后才进入 response 归因边界，避免把本地 setup 记成 provider。
       requestInvocationCompleted = true;
       const result = await waitForGenerateTextOrAbort(pendingResult, input.request.abortSignal);
       const responseHeaders = sanitizeModelNetworkHeaders(
@@ -223,6 +234,18 @@ export async function runGenerateText(input: {
         ? serializeStructuredOutput(result)
         : result.text;
       const reasoning = normalizeReasoning(result.reasoning);
+      const contextError = createEmptyContextExceededError({
+        finishReason: result.finishReason,
+        rawFinishReason: result.rawFinishReason ?? result.providerMetadata?.rawFinishReason,
+        hasAssistantContent:
+          text.length > 0 ||
+          (reasoning ?? []).some(
+            (block) => block.text.length > 0 || Object.keys(block.providerOptions ?? {}).length > 0,
+          ),
+        toolCallCount: toolCalls?.length ?? 0,
+        usage,
+      });
+      if (contextError) throw contextError;
       const reasoningLength = (reasoning ?? []).reduce(
         (total, block) => total + block.text.length,
         0,
@@ -231,6 +254,9 @@ export async function runGenerateText(input: {
         input.request.preserveProviderStreamBoundaries !== true &&
         isZeroOutputModelCompletion({
           finishReason: result.finishReason,
+          rawFinishReason:
+            result.rawFinishReason ??
+            (result.providerMetadata as Record<string, unknown> | undefined)?.rawFinishReason,
           reasoningLength,
           textLength: text.length,
           toolCallCount: toolCalls?.length ?? 0,
@@ -244,8 +270,8 @@ export async function runGenerateText(input: {
         })
       ) {
         const completedAt = Date.now();
-        // An empty completion is a normal provider resolve and never reaches the retry catch;
-        // detect and retry once before returning, or core only gets the final empty-response error.
+        // 空 completion 是 provider promise 正常 resolve，不会进入异常重试 catch；
+        // 必须在 adapter 返回前识别并重试一次，否则 core 只能收到最终空响应错误。
         logGenerateTextDiagnostics({
           attempt,
           completedAt,
@@ -259,10 +285,12 @@ export async function runGenerateText(input: {
         emptyCompletionRetryCount += 1;
         await scheduleEmptyCompletionRetry({
           abortSignal: input.request.abortSignal,
+          admission,
           attempt,
           completedAt,
           errorPhase: "response",
           logger: input.logger,
+          modelRequestAdmission: input.request.modelRequestAdmission,
           requestHeaders,
           requestStatusSink: input.request.statusSink,
           responseHeaders,
@@ -318,8 +346,13 @@ export async function runGenerateText(input: {
         statusPublishOptions(input, admission),
       );
 
+      // 结构化输出的 text 是序列化结果，不对应模型块，不编号。
+      const textBlocks = input.request.responseJsonSchema
+        ? undefined
+        : orderGeneratedContent(result, { text, reasoning, toolCalls });
       return {
         text,
+        ...(textBlocks ? { textBlocks } : {}),
         finishReason: result.finishReason,
         usage,
         reasoning,
@@ -327,9 +360,11 @@ export async function runGenerateText(input: {
         toolResults,
         sources,
         providerMetadata: result.providerMetadata as Record<string, unknown> | undefined,
+        // 修复后的重试成功：core 在产出的 assistant 上记标记，之后的请求不再发被拒的块。
+        ...(signatureRepairAttempted ? { signedReasoningReset: true } : {}),
       };
     } catch (error) {
-      // With the merge, auth resolution moved inside the attempt try; like stream, keep typed pre-flight missing-credential errors.
+      // 合并后鉴权解析进入 attempt try；与 stream 一致保留网络前凭据缺失的类型化错误。
       if (
         error instanceof ModelProtocolError &&
         error.code === ModelErrorCode.ModelRequestAuthMissing
@@ -339,10 +374,10 @@ export async function runGenerateText(input: {
       const classified = classifyModelFailure(error, input.request.abortSignal);
       if (error instanceof RuntimeHeadersRefreshError) {
         classified.message = error.message;
-        classified.retryable = false;
+        classified.retryable = error.retryable;
       }
-      // off-peak special case (idle plan providers, see offpeak-retry.ts): queued-429 budget exemption;
-      // 3102 (compat legacy 3001) marks defeat via the stable flag to trigger desktop-side resume.
+      // off-peak 特判（仅 idle plan provider，见 offpeak-retry.ts）：排队 429 豁免预算、
+      // 3102（兼容旧 3001）以稳定标记落败触发 desktop 侧续跑。
       const offPeak = resolveOffPeakFailureDecision({
         offPeak: resolved.accountAccess?.mode === "off-peak",
         failure: classified,
@@ -358,18 +393,23 @@ export async function runGenerateText(input: {
           : offPeak?.kind === "queued"
             ? { ...classified, retryable: true, retryReason: ModelRetryReason.OffpeakQueued }
             : classified;
+      const providerCode = inspectProviderFailure(error).providerErrorCode;
+      unrecognizedCodeStreak = nextUnrecognizedCodeStreak(
+        unrecognizedCodeStreak,
+        failure,
+        providerCode,
+      );
       const responseHeaders = sanitizeModelNetworkHeaders(
         getResponseHeaders(unwrapRetryError(error)),
       );
-      const repairedMessages =
-        !signatureRepairAttempted && resolved.providerKind === "anthropic"
-          ? repairReasoningHistoryAfterSignatureRejection(requestMessages, error)
-          : undefined;
+      const repairedMessages = !signatureRepairAttempted
+        ? repairReasoningHistoryAfterRejection(requestMessages, error, resolved.providerKind)
+        : undefined;
       const retryWithRepairedHistory = repairedMessages !== undefined;
       if (repairedMessages) {
-        // Signatures are valid only for the thinking block that produced them. On a confirmed signature 400,
-        // replace only this request's copy and grant one physical retry outside the normal budget; never
-        // reuse the requestId on a rolled-back attempt nor rewrite canonical history.
+        // 签名和加密推理只对生成它的上游有效。明确收到对应的 400 时，
+        // 只替换本次请求副本，并给一次不占普通 retry 预算的物理请求机会；不能通过
+        // 回退 attempt 复用 requestId，也不能改写 canonical history。
         signatureRepairAttempted = true;
         requestMessages = repairedMessages;
         statusContext = {
@@ -381,12 +421,8 @@ export async function runGenerateText(input: {
         offPeak?.kind === "queued"
           ? true
           : retryBudgetAllows(retryBudget, retryBudgetAttempt, input.retry.maxAttempts) &&
-            // Workflow traffic (unbounded budget) reads the policy table, not the classifier retryable; bounded budgets are byte-identical.
-            retryAllowedByFailurePolicy(
-              failure,
-              retryBudget,
-              inspectProviderFailure(error).providerErrorCode,
-            );
+            // workflow 流量（无上限预算）读策略表而不是分类器的 retryable；有界预算逐字不变。
+            retryAllowedByFailurePolicy(failure, retryBudget, providerCode, unrecognizedCodeStreak);
       const retryWithAuth = authRetry.claim(error, options === undefined);
       if (retryWithAuth)
         statusContext = {
@@ -429,6 +465,7 @@ export async function runGenerateText(input: {
           ...modelFailureStatusFields(error, failure, options ? "response" : "prepare"),
           timestamp: new Date(completedAt).toISOString(),
           type: "model_request_failed",
+          ...(error instanceof AiSdkModelAdapterError && error.usage ? { usage: error.usage } : {}),
         },
         {
           ...statusPublishOptions(input, admission),
@@ -447,6 +484,7 @@ export async function runGenerateText(input: {
         });
         throw toAdapterError(error, failure, statusContext, attempt, {
           errorPhase: requestInvocationCompleted ? "response" : "prepare",
+          unrecognizedCodeStreak,
         });
       }
 
@@ -464,13 +502,17 @@ export async function runGenerateText(input: {
       }
 
       if (retryWithRepairedHistory) {
-        input.logger?.warn("Retrying model request after thinking signature rejection", {
+        input.logger?.warn("Retrying model request after reasoning rejection", {
           attempt,
           event: "model.reasoning_signature_repair.retry",
           maxAttempts: statusContext.maxAttempts,
           nextAttempt: attempt + 1,
+          // 同一事件也用于 Responses 加密推理被拒，记下类型以区分。
+          providerKind: resolved.providerKind,
           requestId: statusContext.requestId,
           status: "waiting",
+          // 记下 provider 原文和 prefix 不一致响应头：写明哪一块、因为什么被拒，排查前缀变化时用。
+          ...thinkingSignatureRejectionEvidence(error, responseHeaders),
         });
         await publishRetryScheduledStatus(
           input,
@@ -488,12 +530,20 @@ export async function runGenerateText(input: {
         continue;
       }
 
-      const delayMs =
+      // off-peak 排队有自己的服务端协议，等待不叠加冷却；普通重试取 max(本地退避, 准入端口的剩余冷却)。
+      const { admissionCooldownMs, backoffMs, delayMs } =
         offPeak?.kind === "queued"
-          ? offPeak.delayMs
-          : calculateRetryDelay(input.retry, retryBudgetAttempt, failure.retryAfterMs);
+          ? { admissionCooldownMs: 0, backoffMs: offPeak.delayMs, delayMs: offPeak.delayMs }
+          : retryDelayWithAdmissionCooldown({
+              admission: input.request.modelRequestAdmission,
+              backoffMs: calculateRetryDelay(input.retry, retryBudgetAttempt, failure.retryAfterMs),
+              jitter: input.retry.jitter,
+              statusContext,
+            });
       logRetryDelayDecision({
+        admissionCooldownMs,
         attempt,
+        backoffMs,
         canRetry,
         delayMs,
         failure,
@@ -513,7 +563,7 @@ export async function runGenerateText(input: {
         admission,
       );
 
-      // No token during backoff: free the slot for others, re-admit on retry.
+      // 退避期间不持票：槽位让给别人，重试再准入。
       admission.release();
       try {
         await sleep(delayMs, input.request.abortSignal);
@@ -539,7 +589,7 @@ export async function runGenerateText(input: {
             type: "model_request_failed",
           },
           {
-            // Token already returned during backoff: this cancellation belongs to no attempt, do not forward it.
+            // 退避期间票据已归还：这次取消不属于任何一次尝试，不转投票据。
             ...statusPublishOptions(input),
             failureError: unwrapRetryError(sleepError),
           },
@@ -549,7 +599,7 @@ export async function runGenerateText(input: {
         });
       }
       if (offPeak?.kind === "queued") {
-        // Queue waits burn no retry budget: rewind the counter so the for-loop retries in place, probing unbounded.
+        // 排队等待不消耗重试预算：回退计数让 for 自增后原地重试，无限探测。
         attempt -= 1;
       }
     } finally {
@@ -630,7 +680,7 @@ function statusPublishOptions(
     logger: input.logger,
     requestStatusSink: input.request.statusSink,
     statusSink: input.statusSink,
-    // This attempt's admission token doubles as its status-event sink.
+    // 本次尝试的准入票据也是它的状态事件汇。
     ...(admission?.ticket === undefined ? {} : { admissionTicket: admission.ticket }),
   };
 }

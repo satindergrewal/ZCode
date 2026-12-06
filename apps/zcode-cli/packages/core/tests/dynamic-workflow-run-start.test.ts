@@ -404,10 +404,9 @@ describe("startSavedWorkflowRun — 成功路径", () => {
     );
   });
 
-  it("submit 带上脚本点名的模型，已解析成结构化选择；没点名时整个键缺席", async () => {
+  it("submit 带上脚本点名的模型，已解析成结构化选择", async () => {
     const cwd = makeDir("dwf-launch-cwd-");
     seed(cwd, "judged", 'await agent("评审员", { model: "GPT-5" }).ask("x");\nreturn 1;');
-    seed(cwd, "plain", OK_SCRIPT);
     const { runtime, submitCalls } = makeRuntime({
       name: "ok-models",
       cwd,
@@ -432,7 +431,6 @@ describe("startSavedWorkflowRun — 成功路径", () => {
 
     const result = await runtime.startSavedWorkflowRun({ name: "reporter" });
 
-    expect(result.ok).toBe(true);
     const toolCallId = (result as { toolCallId: string }).toolCallId;
     expect(result).toMatchObject({ ok: true, runId: "dwfrun-ok" });
     expect(toolCallId).toMatch(/^launch-/);

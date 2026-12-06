@@ -1,18 +1,22 @@
-/* oxlint-disable eslint(max-lines) -- platform events and share imports share one lifecycle. */
+/* oxlint-disable eslint(max-lines) -- 平台事件和分享导入共用同一生命周期。 */
+import { getConversationShareErrorDetails } from "@/lib/conversationShareError.js";
 import { useEffect, useRef, useState } from "react";
 import { useZCodeSessionStore } from "@/store/zcodeSessionStore.js";
-import type { IPlatformService } from "@zcode/shared";
+import type { CreateTaskOptions } from "@/app-shell/types.js";
+import type { IPlatformService, ZCodeTaskClientMode } from "@zcode/shared";
+import { readV4ComposerDraft, V4_DRAFT_SCOPE_ROOT } from "@/v4/composer/composerDraftStore.js";
+import { readComposerWorkspaceScope } from "@/v4/composer/composerDraftStore.js";
+import { useComposerClientNamespace } from "@/hooks/useServices.js";
 import { isWorkspaceTab, type TabStoreState, type WindowTabState } from "@/store/tabStore.js";
 import { useTabStore } from "@/store/TabStoreProvider.js";
 import { logger } from "@/logger.js";
-import { seedImportedSessionDraft } from "@/v4/composer/newTaskDraft.js";
+import { resolveImportedComposerConfig } from "@/v4/composer/newTaskDraft.js";
 import { dismissToast, toast, updateToast } from "@/components/ui/toast.js";
 import { matchesPrimaryShortcut } from "@/lib/keyboardShortcuts.js";
 import { isShortcutRecordingActive } from "@/shortcuts/bindings.js";
 import { isRendererReloadNavigation } from "@/lib/rendererNavigation.js";
 import {
-  buildConnectedRemoteWorkspaceSessionTargets,
-  buildWebRemoteControlWorkspaceTargets,
+  useWebRemoteControlWorkspaceSync,
   shouldPublishCompleteWorkspaceSnapshot,
 } from "@/root/rootPlatformWorkspaceSync.js";
 import { useOptionalBaseWorkspaceServices } from "@/hooks/useWorkspaceServices.js";
@@ -28,6 +32,8 @@ export function useRootPlatformEffects({
   initialWorkspaceIdentity,
   initialWorkspacePurpose,
   initialTaskId,
+  initialTaskDraft,
+  clientMode = "desktop-continuous",
   canBootstrapInitialWorkspace = true,
   addTab,
   setIsBootstrappingInitialWorkspace,
@@ -41,14 +47,13 @@ export function useRootPlatformEffects({
   allowOpenWorkspace = true,
   isDesktop,
   locale,
+  localeResolved = true,
   tabs,
   activeWorkspacePath,
   activeWorkspaceIdentity,
   reconnectingRemoteWorkspaceKeys = [],
   remoteWorkspaceErrorByWorkspaceKey = {},
-  totalUnreadTaskCount,
   webRemoteControlFeatureEnabled = false,
-  webRemoteControlSessionActive = false,
   hasCompletedFullTabRestore = true,
   intl,
   isRestoringOAuthSession,
@@ -57,6 +62,8 @@ export function useRootPlatformEffects({
   initialWorkspaceIdentity?: string;
   initialWorkspacePurpose?: import("@zcode/shared").WorkspacePurpose;
   initialTaskId?: string;
+  initialTaskDraft?: CreateTaskOptions;
+  clientMode?: ZCodeTaskClientMode;
   canBootstrapInitialWorkspace?: boolean;
   addTab: (
     workspacePath: string,
@@ -68,22 +75,26 @@ export function useRootPlatformEffects({
   setIsBootstrappingInitialWorkspace: (value: boolean) => void;
   platform: IPlatformService;
   activateTabByPath: (workspacePath: string, options?: { workspaceIdentity?: string }) => boolean;
-  startDraftInWorkspace: (workspacePath: string, workspaceIdentity?: string) => void;
+  startDraftInWorkspace: (
+    workspacePath: string,
+    workspaceIdentity?: string,
+    options?: CreateTaskOptions,
+  ) => void;
   startNewTaskFromActiveWorkspace: (source: string) => void;
   openWorkspace: () => void;
-  openWorkspacePath: (workspacePath: string) => void;
+  openWorkspacePath: (workspacePath: string, activateOtherWindow?: boolean) => void | Promise<void>;
   setWorkspaceActionError: (message: string | null) => void;
   allowOpenWorkspace?: boolean;
   isDesktop?: boolean;
   locale: ReturnType<typeof import("@/i18n/IntlProvider.js").useZCodeIntl>["locale"];
+  /** IntlProvider 是否已从持久化设置确定语言；未确定前 locale 只是占位初值。 */
+  localeResolved?: boolean;
   tabs: WindowTabState[];
   activeWorkspacePath?: string | null;
   activeWorkspaceIdentity?: string | null;
   reconnectingRemoteWorkspaceKeys?: string[];
   remoteWorkspaceErrorByWorkspaceKey?: Record<string, string>;
-  totalUnreadTaskCount: number;
   webRemoteControlFeatureEnabled?: boolean;
-  webRemoteControlSessionActive?: boolean;
   hasCompletedFullTabRestore?: boolean;
   intl: ReturnType<typeof import("@/i18n/IntlProvider.js").useZCodeIntl>["intl"];
   isRestoringOAuthSession: boolean;
@@ -92,20 +103,61 @@ export function useRootPlatformEffects({
   const baseServices = useOptionalBaseWorkspaceServices();
   const pendingShareImportRef = useRef<ShareImportIntent | null>(null);
   const [shareImportRevision, setShareImportRevision] = useState(0);
+  const composerClientNamespace = useComposerClientNamespace();
   const activeShareImportRef = useRef<ShareImportIntent | null>(null);
   const importOperationRef = useRef<string | null>(null);
   const lastImportProgressToastRef = useRef<{ phase: string; at: number } | null>(null);
   const importToastIdRef = useRef<number | null>(null);
 
   useEffect(() => {
-    // At startup, decide the OAuth local session first, then restore history/initial workspaces.
-    // Adding the tab here first would show signed-out users the main UI before the login page covers it.
+    // 启动时必须先判断 OAuth 本地会话，再恢复历史/初始 workspace。
+    // 如果这里抢先 addTab，未登录用户会先看到主界面，之后才被登录页覆盖。
     if (!canBootstrapInitialWorkspace || didBootstrapInitialWorkspaceRef.current) {
       return;
     }
 
     didBootstrapInitialWorkspaceRef.current = true;
+    if (
+      isDesktop &&
+      initialWorkspaceAbsPath &&
+      initialWorkspacePurpose === "project" &&
+      clientMode === "desktop-continuous" &&
+      !initialWorkspaceIdentity &&
+      !initialTaskId &&
+      !initialTaskDraft &&
+      !isRendererReloadNavigation()
+    ) {
+      // 冷启动的 project 标记只描述 tab，不能代替草稿 projectId；与运行中系统目录
+      // 入口共用 Host 项目接纳，完成前保留启动屏障，避免空归属草稿先被预热。
+      void Promise.resolve(openWorkspacePath(initialWorkspaceAbsPath)).finally(() => {
+        setIsBootstrappingInitialWorkspace(false);
+      });
+      return;
+    }
     if (initialWorkspaceAbsPath) {
+      const savedScope = readComposerWorkspaceScope(
+        initialWorkspaceAbsPath,
+        initialWorkspaceIdentity,
+        composerClientNamespace,
+      );
+      // 手机重建 Root 时 bridge 只有地址；项目意图随已有浏览器草稿恢复，先于 prewarm。
+      const savedDraft =
+        clientMode === "web-remote-replayable" && !initialTaskId && !initialTaskDraft
+          ? readV4ComposerDraft(
+              initialWorkspaceAbsPath,
+              initialWorkspaceIdentity,
+              V4_DRAFT_SCOPE_ROOT,
+              savedScope,
+            )
+          : null;
+      const draftIntent =
+        initialTaskDraft ??
+        (savedScope
+          ? { projectId: savedScope.projectId, taskGroupId: savedDraft?.taskGroupId }
+          : undefined) ??
+        (savedDraft?.projectId !== undefined
+          ? { projectId: savedDraft.projectId, taskGroupId: savedDraft.taskGroupId }
+          : undefined);
       addTab(
         initialWorkspaceAbsPath,
         initialWorkspaceIdentity || initialWorkspacePurpose
@@ -119,22 +171,27 @@ export function useRootPlatformEffects({
         useZCodeSessionStore
           .getState()
           .setActiveTaskId(initialWorkspaceAbsPath, initialTaskId, initialWorkspaceIdentity);
-      } else if (!isRendererReloadNavigation()) {
-        // An injected initial workspace expresses the entry only; an app cold start without an explicit taskId
-        // must land in a draft, and renderer-local last-session/group/pane state
-        // must not reclaim historical sessions; a renderer reload keeps current-session resume eligibility.
-        startDraftInWorkspace(initialWorkspaceAbsPath, initialWorkspaceIdentity);
+      } else if (draftIntent || !isRendererReloadNavigation()) {
+        // 修复原因：main 注入 initial workspace 只表达工作区入口；没有显式 taskId
+        // 的 app 冷启动必须进入草稿，不能让 renderer-local last-session/group/pane
+        // 抢回历史会话；同一 renderer reload 则保留当前 session 续流资格。
+        startDraftInWorkspace(initialWorkspaceAbsPath, initialWorkspaceIdentity, draftIntent);
       }
     }
-    // Dock recent items reach the workspace directly via initialWorkspaceAbsPath.
-    // Waiting for a first default-empty-tab render would flash the open-workspace intermediate page
-    // and then async-fill the target workspace, reading as opened-the-wrong-page-then-jumped.
-    // Include the initial workspace in the startup guard period; render real content once the first tab is ready.
+    // Dock 最近项目会通过 initialWorkspaceAbsPath 直达工作区。
+    // 如果这里仍然等首屏先按默认空 tab 渲染一次，窗口会先闪出打开工作区中间页，
+    // 再异步补上目标 workspace，视觉上像是“打开错页再跳转”。
+    // 这里把初始工作区注入也纳入启动保护期，等首个 tab 准备好后再渲染正式内容。
     setIsBootstrappingInitialWorkspace(false);
   }, [
     addTab,
+    openWorkspacePath,
+    isDesktop,
     canBootstrapInitialWorkspace,
     initialTaskId,
+    initialTaskDraft,
+    composerClientNamespace,
+    clientMode,
     initialWorkspaceAbsPath,
     initialWorkspaceIdentity,
     initialWorkspacePurpose,
@@ -145,19 +202,17 @@ export function useRootPlatformEffects({
   useEffect(() => {
     const disposeFocusTab = platform.onFocusTab((path: string) => {
       logger.info("[Root] onFocusTab:", path);
-      if (activateTabByPath(path)) {
-        // A system workspace focus is workspace-only navigation; task notifications have their own
-        // explicit taskId path, so never implicitly restore that workspace last session here.
-        startDraftInWorkspace(path);
-      }
+      // 跨窗口打开由目标窗口完成项目接纳，避免只激活目录后留下未归类草稿。
+      void openWorkspacePath(path, false);
     });
     const disposeNewTab = platform.onNewTab(() => {
       logger.info("[Root] onNewTab");
       setWorkspaceActionError(null);
-      // New tab used to open the workspace-picker page, dragging startup and shortcuts into it.
-      // New tab now means the open-workspace action: Root decides between the directory picker and the default-workspace fallback.
+      // 新标签过去会打开工作区中间页，导致启动/快捷键都可能进入中间页。
+      // 现在新标签语义收敛为“打开工作区”动作，由 Root 决定目录选择或默认 workspace 兜底。
       openWorkspace();
     });
+    // 新建回调包含当前语言；同步更新订阅，避免快捷键展示切换语言前的错误提示。
     const disposeNewTask = platform.onNewTask(() => {
       startNewTaskFromActiveWorkspace("onNewTask");
     });
@@ -168,14 +223,14 @@ export function useRootPlatformEffects({
     const disposeOpenWorkspacePath = platform.onOpenWorkspacePath
       ? platform.onOpenWorkspacePath((path: string) => {
           if (!allowOpenWorkspace) {
-            logger.info("[Root] Current mode cannot open folders via deep link; request ignored");
+            logger.info("[Root] 当前模式不支持通过 deep link 打开文件夹，已忽略请求");
             return;
           }
 
           logger.info("[Root] onOpenWorkspacePath:", path);
-          // The system-service deep link maps to the above-input Open folder semantic.
-          // Reuse handleSelectProject instead of attaching the path as chat context, keeping tab dedup,
-          // cross-window activation and recentProjects updates from the manual-open flow.
+          // 系统服务 deep link 对应输入框上方 Open folder 语义。
+          // 这里复用 handleSelectProject，而不是把路径作为聊天附件，才能保留 tab 去重、
+          // 跨窗口激活和 recentProjects 更新这些手动打开文件夹的既有行为。
           openWorkspacePath(path);
         })
       : () => {};
@@ -183,7 +238,7 @@ export function useRootPlatformEffects({
       ? platform.onShareImport((payload) => {
           const current = pendingShareImportRef.current ?? activeShareImportRef.current;
           if (current && isShareImportIntentSame(current, payload)) {
-            logger.info("[Root] Ignoring duplicate share-import deep link", {
+            logger.info("[Root] 忽略重复的 share import deep link", {
               shareCodeLength: payload.shareCode.length,
             });
             return;
@@ -205,14 +260,14 @@ export function useRootPlatformEffects({
               activeTab?.remoteSessionId || activeTab?.remoteTarget ? "remote" : "local",
           });
           setShareImportRevision((revision) => revision + 1);
-          logger.info("[Root] Received share-import deep link", {
+          logger.info("[Root] 收到 share import deep link", {
             shareCodeLength: payload.shareCode.length,
           });
         })
       : () => {};
     const disposeNotificationClick = platform.onTaskNotificationClick((taskId: string) => {
       logger.info("[Root] onTaskNotificationClick:", taskId);
-      // Walk all workspaces to find the one owning taskId, then activate its tab and switch the task.
+      // 遍历所有 workspace 找到 taskId 所属的 workspace，然后激活对应 tab 并切换任务
       const workspaces = useZCodeSessionStore.getState().workspaces;
       for (const [workspacePath, workspaceState] of Object.entries(workspaces)) {
         const taskMeta = workspaceState.taskListCache?.find((task) => task.taskId === taskId);
@@ -220,8 +275,8 @@ export function useRootPlatformEffects({
         if (hasTask) {
           const targetWorkspacePath = taskMeta?.workspacePath ?? workspacePath;
           const targetWorkspaceIdentity = taskMeta?.workspaceIdentity;
-          // Notification clicks look the task up in the global workspace store.
-          // Remote tasks must activate/select via the task meta workspaceIdentity, or they land in the path-only bucket.
+          // 通知点击会从全局 workspace store 反查 task。
+          // 远端任务必须用 task meta 自带的 workspaceIdentity 激活和选中，否则会落到 path-only 桶。
           activateTabByPath(
             targetWorkspacePath,
             targetWorkspaceIdentity ? { workspaceIdentity: targetWorkspaceIdentity } : undefined,
@@ -289,7 +344,13 @@ export function useRootPlatformEffects({
       disposeNotificationClick();
       disposeUpdateCheckResult();
     };
-  }, [activeWorkspaceIdentity, activeWorkspacePath, platform, tabs]);
+  }, [
+    activeWorkspaceIdentity,
+    activeWorkspacePath,
+    platform,
+    startNewTaskFromActiveWorkspace,
+    tabs,
+  ]);
 
   useEffect(() => {
     const pending = pendingShareImportRef.current;
@@ -300,8 +361,8 @@ export function useRootPlatformEffects({
       return;
     }
 
-    // Share-page deep links must not fork on the login state inside Root; signed-in or not,
-    // the same continuation/import flow runs. Public importability is the API own decision.
+    // 分享页 Deep Link 不应在 Root 层按登录态分叉；未登录与已登录都
+    // 走同一份 continuation/import 流程。公开可导入分享由接口自身决定是否可用。
     pending.status = "importing";
     pendingShareImportRef.current = null;
     activeShareImportRef.current = pending;
@@ -325,8 +386,8 @@ export function useRootPlatformEffects({
       ) {
         return;
       }
-      // complete only closes the import transaction; the success result replaces the progress note below, avoiding a flash of
-      // import-finished followed at once by imported-from-share toasts.
+      // complete 只表示导入事务已经收口；成功结果会在下方统一替换进度提示，避免短暂闪过
+      // “导入完成”后又紧接着出现“已从分享导入”的两条成功 Toast。
       if (progress.phase === "complete") {
         return;
       }
@@ -374,8 +435,8 @@ export function useRootPlatformEffects({
       )
       .then((result) => {
         pending.status = "complete";
-        // Prepare a fresh draft in the workspace that will actually receive it, then activate; reuse-import never overrides the session choice.
-        seedImportedSessionDraft(result);
+        // 先准备实际落地工作区的独立草稿，再激活；复用导入不覆盖会话选择。
+        const composerConfig = resolveImportedComposerConfig(result, composerClientNamespace);
         const activated = activateTabByPath(
           result.workspacePath,
           result.workspaceIdentity ? { workspaceIdentity: result.workspaceIdentity } : undefined,
@@ -391,16 +452,17 @@ export function useRootPlatformEffects({
           result.workspacePath,
           result.sessionId,
           result.workspaceIdentity,
+          composerConfig,
         );
-        // The import may reuse an already-open session; setActiveTaskId alone produces no observable switch.
-        // Emit a locate request on every success, consumed once the target pane has the shared content ready.
+        // 导入可能复用当前已打开的 session；仅 setActiveTaskId 不会产生可观察的切换。
+        // 每次成功都显式发出一次定位请求，目标 pane 准备好分享内容后再消费。
         sessionStore.requestTimelineBottom(
           result.workspacePath,
           result.sessionId,
           result.workspaceIdentity,
         );
-        // A fallback import lands in a workspace the user is not looking at; say where it landed and why it fell back,
-        // or the session will just seem to have run away.
+        // 回退过的导入会落在与用户当前所看不同的 workspace，必须讲清落在哪、为何回退，
+        // 否则用户只会看到会话“跑到别处去了”。
         const resultMessage = result.fallbackReason
           ? intl.formatMessage(
               {
@@ -439,7 +501,11 @@ export function useRootPlatformEffects({
           typeof firstIssueRecord?.artifactDisplayName === "string"
             ? firstIssueRecord.artifactDisplayName
             : undefined;
+        const diagnostics = getConversationShareErrorDetails(error);
         logger.warn("[Root] share import failed", {
+          status: diagnostics.status,
+          code: diagnostics.code,
+          requestId: diagnostics.requestId,
           operationId,
           clientRequestId: pending.clientRequestId,
           kind,
@@ -496,6 +562,7 @@ export function useRootPlatformEffects({
     isRestoringOAuthSession,
     locale,
     shareImportRevision,
+    composerClientNamespace,
   ]);
 
   useEffect(() => {
@@ -505,51 +572,23 @@ export function useRootPlatformEffects({
 
     const paths = tabs
       .filter(isWorkspaceTab)
-      // A remote workspace at startup now restores as a disconnected placeholder tab first;
-      // such tabs carry no remoteSessionId yet but are still remote sessions, and must not sync to the main process window list as local paths.
-      // Filter by the full remote identity fields instead, so remote paths never masquerade as local window labels.
+      // 启动期远程 workspace 现在会先以“断开占位 tab”恢复，
+      // 这些 tab 没有 remoteSessionId，但本质仍是远程会话，不能当成本地路径同步给主进程窗口列表。
+      // 这里改成按完整远程身份字段过滤，避免把远程路径误同步到本地窗口标签。
       .filter((tab) => !tab.remoteSessionId && !tab.workspaceIdentity && !tab.remoteTarget)
       .map((tab) => tab.workspacePath);
     platform.syncWindowTabs(paths);
   }, [hasCompletedFullTabRestore, isDesktop, platform, tabs]);
 
-  useEffect(() => {
-    if (
-      !isDesktop ||
-      !shouldPublishCompleteWorkspaceSnapshot(hasCompletedFullTabRestore) ||
-      !platform.syncWebRemoteControlWorkspaces
-    ) {
-      return;
-    }
-
-    const connectedRemoteWorkspaces = buildConnectedRemoteWorkspaceSessionTargets({ tabs });
-    if (connectedRemoteWorkspaces.length > 0) {
-      // Bugfix: the Bot remote-connection check depends on the main-process remoteSessionId -> workspaceIdentity binding.
-      // It reused the web-remote workspace sync and skipped when that was off: UI connected, Bot read disconnected.
-      platform.syncWebRemoteControlWorkspaces(connectedRemoteWorkspaces);
-    }
-
-    if (!webRemoteControlFeatureEnabled || !webRemoteControlSessionActive) {
-      return;
-    }
-
-    const workspaces = buildWebRemoteControlWorkspaceTargets({
-      tabs,
-      reconnectingRemoteWorkspaceKeys,
-      remoteWorkspaceErrorByWorkspaceKey,
-    });
-
-    platform.syncWebRemoteControlWorkspaces(workspaces);
-  }, [
-    hasCompletedFullTabRestore,
-    isDesktop,
+  useWebRemoteControlWorkspaceSync({
     platform,
+    tabs,
+    isDesktop: Boolean(isDesktop),
+    featureEnabled: webRemoteControlFeatureEnabled,
+    hasCompletedFullTabRestore,
     reconnectingRemoteWorkspaceKeys,
     remoteWorkspaceErrorByWorkspaceKey,
-    tabs,
-    webRemoteControlFeatureEnabled,
-    webRemoteControlSessionActive,
-  ]);
+  });
 
   useEffect(() => {
     if (isDesktop) {
@@ -557,8 +596,8 @@ export function useRootPlatformEffects({
     }
 
     function handleWindowKeydown(event: KeyboardEvent) {
-      // Recording owns the keyboard while active. This listener registers before the recording one (same capture phase);
-      // without short-circuiting, Cmd/Ctrl+N/O during recording would really create tasks or open workspaces.
+      // 录制态键盘归录制器独占。本监听先于录制监听注册（同 capture 阶段），
+      // 不短路的话录制期按 Cmd/Ctrl+N、O 预览会真实触发新建任务/打开工作区。
       if (isShortcutRecordingActive()) {
         return;
       }
@@ -569,10 +608,10 @@ export function useRootPlatformEffects({
         return;
       }
 
-      // Web has no host menu; add a best-effort keydown listener mapping the platform modifier to the same root actions.
-      // Coupling: fixed default keys (Ctrl/Cmd+N, +O), paired with menu-channel commands being non-configurable on web
-      // (greyed out in settings); if web menu rebinding ever ships,
-      // this must read the active shortcut map, or web behavior forks from desktop.
+      // Web 端没有宿主菜单，补一层 best-effort 键盘监听，按平台主修饰键落到同一套根级动作。
+      // 耦合说明：这里固定使用默认键位（Ctrl/Cmd+N、+O），与「menu 通道命令在 Web 端不可配置」
+      // （设置页置灰）配套——若未来放开 Web 端 menu 通道改键，
+      // 此处必须改为读快捷键生效表，否则用户改键后 Web 行为会分裂。
       event.preventDefault();
       if (isOpenWorkspaceShortcut) {
         openWorkspace();
@@ -592,29 +631,31 @@ export function useRootPlatformEffects({
     if (!isDesktop) {
       return;
     }
+    // 冷启动竞态修复：IntlProvider 读完 setting.json 之前，locale 只是占位初值（无本地偏好时按
+    // navigator 系统语言，中文系统即 zh-CN）。以前这里一挂载就把占位值推给 Main，Main 再广播给
+    // Host，导致 UI 选 ja/ru/ko 的用户冷启动后几秒内遥测、client/configs、marketing/touch、
+    // getCustomerInfo 等请求带 X-Client-Language=zh-CN。Main 启动时已从 setting.json 同步拿到
+    // 真实语言，所以这里必须等语言确定后再同步，不能用占位值覆盖。
+    if (!localeResolved) {
+      return;
+    }
 
     let disposed = false;
 
-    // Native menu copy used to be hard-coded in the main process; a renderer locale switch updated only the React title bar.
-    // The desktop ended up with two languages at once, and Help feedback/export-logs would not follow the locale.
-    // Push the current locale to main so native and title-bar menus rebuild from one language state.
+    // 原生菜单文案之前在 main 进程里写死，renderer 切换 locale 只会更新 React 标题栏菜单。
+    // 结果就是桌面端会同时出现两套语言，Help 里的反馈/导出日志也无法跟随当前语言切换。
+    // 这里把当前 locale 主动同步给 main，让原生菜单和标题栏菜单都从同一份语言状态重建。
     platform.setApplicationLocale(locale).catch((error) => {
       if (disposed) {
         return;
       }
-      logger.error("[Root] Failed to sync the app-menu language", { locale, error });
+      logger.error("[Root] 同步应用菜单语言失败", { locale, error });
     });
 
     return () => {
       disposed = true;
     };
-  }, [isDesktop, locale, platform]);
-
-  useEffect(() => {
-    // Dock badge phase one counts only tasks finished in the background but not yet opened.
-    // Failure dots and permission tags keep their own UI semantics, so the platform badge never becomes a generic alarm count.
-    platform.syncWindowUnreadCount(totalUnreadTaskCount);
-  }, [platform, totalUnreadTaskCount]);
+  }, [isDesktop, locale, localeResolved, platform]);
 
   const activeTabId = useTabStore((state: TabStoreState) => state.activeTabId);
   const activeTabCandidate = useTabStore((state: TabStoreState) =>

@@ -1,13 +1,13 @@
 // ============================================================
-// GetWorkflowRun 's `<summary>`: the situation in one sentence
+// GetWorkflowRun 的 `<summary>`：情势的一句话
 // ============================================================
 //
-// The sentence is assembled deterministically from structured fields with no model in the loop: the same snapshot always yields the same sentence,
-// so it can be pinned verbatim and never shifts between reads. It answers the three things a reader actually asks —
-// where this run is, whether it is moving, and whether anything waits for me — the blocks below expand those three answers.
+// 这句话**确定性地**从结构化字段拼出，没有任何模型参与：同一份快照永远拼出同一句话，
+// 所以它可以被逐字钉住，也不会在两次读之间自己改口。它回答的是读者真正问的三件事——
+// 这个 run 在哪、它在动吗、有没有事等着我做——而下面各块是这三个答案的展开。
 //
-// One discipline runs throughout: **when unknown, say so**. No timestamp, no age; no phase, no phase position;
-// if the pending table is unreadable, say "unknown" — never pass 0 or "unknown" off as a fact.
+// 一条纪律贯穿全文：**不知道就不说**。没有时间戳就不给年龄，没有阶段就不提阶段位置，
+// 查不到停驻表就明说「不知道」，绝不用 0 或「unknown」冒充一个事实。
 
 import type { GetWorkflowRunOutput } from "@zcode/contracts";
 import { GET_WORKFLOW_RUN_SUMMARY_MAX_CHARS } from "@zcode/contracts";
@@ -17,20 +17,20 @@ import {
   formatWorkflowRunDuration,
 } from "./workflow-run-introspection.js";
 
-/** Facts the summary reads = the whole output minus the summary itself (the handler mints the output first, then composes this sentence from it). */
+/** 摘要要读的事实 = 整份输出减去摘要自己（handler 先铸出输出，再拿它拼这一句）。 */
 export type WorkflowRunSummaryFacts = Omit<GetWorkflowRunOutput, "summary">;
 
-/** Terminal-state words: the run has no next action left (same set as the port terminal test). */
+/** 终态三词：run 已经没有下一步动作了（与端口的终态判定同集）。 */
 const TERMINAL_STATUSES: ReadonlySet<string> = new Set(["completed", "errored", "stopped"]);
 
-/** Over budget, drop whole sentences; hard-truncate only as a last resort — the ellipsis keeps one character. */
+/** 超出字符预算时整句整句地丢，实在丢不动才硬切——省略号留一个字符。 */
 const SUMMARY_ELLIPSIS = "…";
 
 export function buildWorkflowRunSummary(run: WorkflowRunSummaryFacts): string {
   const now = run.generatedAt;
   const terminal = TERMINAL_STATUSES.has(run.status);
 
-  // The first two sentences are the skeleton (where the run is + which step it reached); kept under any budget.
+  // 头两句是骨架（这个 run 在哪 + 走到第几步），任何预算下都不丢。
   const required = [
     `${statusClause(run, now, terminal)}${phaseClause(run)}.`,
     `${stepsClause(run, terminal)}.`,
@@ -56,7 +56,7 @@ export function buildWorkflowRunSummary(run: WorkflowRunSummaryFacts): string {
   return `${text.slice(0, GET_WORKFLOW_RUN_SUMMARY_MAX_CHARS - SUMMARY_ELLIPSIS.length)}${SUMMARY_ELLIPSIS}`;
 }
 
-/** Status + how long it has run / how long since it ended. */
+/** 状态 + 它已经跑了多久 / 结束了多久。 */
 function statusClause(run: WorkflowRunSummaryFacts, now: number, terminal: boolean): string {
   const elapsed = formatWorkflowRunDuration(run.updatedAt - run.createdAt);
   if (!terminal) {
@@ -66,7 +66,7 @@ function statusClause(run: WorkflowRunSummaryFacts, now: number, terminal: boole
   }
   if (run.status === "completed") return `Completed in ${elapsed}`;
   if (run.status === "errored") return `Errored after ${elapsed}`;
-  // stopped: first how long ago it stopped (the reader is judging freshness), then how long it ran in total.
+  // stopped：先说停在多久以前（读者要判断的是「这事还新鲜吗」），再说它一共跑了多久。
   const reason = run.stopReason === undefined ? "stopped" : run.stopReason;
   const endedAge = formatRelativeAge(now, run.updatedAt);
   const ended = endedAge === undefined ? "" : ` ${endedAge}`;
@@ -74,8 +74,8 @@ function statusClause(run: WorkflowRunSummaryFacts, now: number, terminal: boole
 }
 
 /**
- * Phase position. A live run (or terminal with phases still open) reports "n of total"; a fully completed run reports only the total —
- * for a finished run, "in phase 4" carries no information. The whole sentence is omitted when the script has no phases.
+ * 阶段位置。活着的（或终态但还有阶段没收口的）run 说「第几 / 共几」，全部走完的只说共几个——
+ * 对一个已经跑完的 run，「在第 4 个阶段」是句没有信息的话。脚本没有阶段时整句不出现。
  */
 function phaseClause(run: WorkflowRunSummaryFacts): string {
   const phases = run.phases;
@@ -83,19 +83,22 @@ function phaseClause(run: WorkflowRunSummaryFacts): string {
   const index = phases.findIndex(
     (phase) => phase.state === "current" || phase.state === "unfinished",
   );
-  if (index < 0) return `, across ${phases.length} phase${phases.length === 1 ? "" : "s"}`;
+  if (index < 0) {
+    // 只数走过的：`ahead` 的阶段还没发生过，算进去就把没做的事说成做过了。
+    const entered = phases.filter((phase) => phase.state !== "ahead").length;
+    return `, across ${entered} phase${entered === 1 ? "" : "s"}`;
+  }
   return `, in phase ${index + 1} of ${phases.length} (${phases[index]!.name})`;
 }
 
-/** Step count. `nodesObserved` is the number of persisted node rows, never posed as a total — dynamic workflows have no static total. */
+/** 步数。`nodesObserved` 是已落库节点行数，绝不冒充「总步数」——动态工作流没有静态总数。 */
 function stepsClause(run: WorkflowRunSummaryFacts, terminal: boolean): string {
   const settled = run.usage.nodesCompleted + run.usage.nodesFailed;
   const leftover = run.health.leftoverRunning;
   if (terminal && leftover !== undefined && leftover > 0) {
-    // The processes under these steps died: they are not running but markers on a corpse — the reader learns recovery will redispatch them.
     return `${settled} of ${run.usage.nodesObserved} dispatched steps settled; ${leftover} ${
       leftover === 1 ? "was" : "were"
-    } still running when the owning process exited and will be re-dispatched on resume`;
+    } still running ${leftoverEnding(run, leftover)}`;
   }
   if (terminal) {
     const failed = run.usage.nodesFailed > 0 ? `, ${run.usage.nodesFailed} failed` : "";
@@ -109,12 +112,27 @@ function stepsClause(run: WorkflowRunSummaryFacts, terminal: boolean): string {
 }
 
 /**
- * What the in-flight steps are doing (roster phase counts). The whole parenthesis is omitted when the roster is unreadable.
+ * 没结算的步是怎么留下的，由停止原因决定。这里曾一律写「进程退出、恢复时重派」：被修订替代的 run
+ * 进程好好的，恢复还会被拒（同一份输出的 `<superseded>` 就这么说），读者拿到的是两句相反的话。
+ */
+function leftoverEnding(run: WorkflowRunSummaryFacts, leftover: number): string {
+  if (run.stopReason === "superseded") {
+    return `when the run was superseded; the new run owns ${leftover === 1 ? "it" : "them"}`;
+  }
+  if (run.status === "errored") return "when the run ended";
+  if (run.stopReason === undefined || run.stopReason === "interrupted") {
+    return "when the owning process exited and will be re-dispatched on resume";
+  }
+  return "when the run stopped and will be re-dispatched on resume";
+}
+
+/**
+ * 在飞那几步分别在干什么（花名册的相位计数）。花名册读不出时整个括号不出现。
  *
- * **Invariant**: a subagent in a live phase (`executing` / `waiting` / `parked`) has exactly one ask line still marked
- * `running` — `waiting` means that ask is queued or backing off, `parked` means it stopped on a question;
- * neither line has settled. These three counts therefore partition `usage.nodesRunning` and must sum to it.
- * If the numbers inside and outside the parens disagree, a hand-crafted journal that cannot exist is the only cause.
+ * **不变式**：一个处在活相位的子代理（`executing` / `waiting` / `parked`）名下恰有一条还标着
+ * `running` 的 ask 行——`waiting` 是那条 ask 在等槽位或在退避，`parked` 是它停在一个问题上，
+ * 两者的行都还没结算。所以这三个数是 `usage.nodesRunning` 的一个**划分**，加起来必须等于它。
+ * 括号里的数与括号外的数对不上，只可能是造数据的人手搓了一份现实中不存在的 journal。
  */
 function runningBreakdown(run: WorkflowRunSummaryFacts): string {
   const counts = { executing: 0, waiting: 0, parked: 0 };
@@ -130,8 +148,8 @@ function runningBreakdown(run: WorkflowRunSummaryFacts): string {
 }
 
 /**
- * Pending questions. **"Unknown" is a sentence that must be spoken**: when reading a run owned by another process, "nobody is waiting"
- * and "not queryable" look identical, yet they imply completely different next steps for the model.
+ * 待答问题。**「不知道」是一句必须说出口的话**：读另一个进程名下的 run 时，「没有人在等」
+ * 与「查不到」长得一模一样，而这两者对模型是完全不同的下一步。
  */
 function questionsClause(run: WorkflowRunSummaryFacts): string | undefined {
   if (!run.health.pendingQuestionsKnown) return "Pending questions are unknown from this session.";
@@ -140,14 +158,14 @@ function questionsClause(run: WorkflowRunSummaryFacts): string | undefined {
   return `${count} question${count === 1 ? "" : "s"} awaiting your answer.`;
 }
 
-/** Waiting holes (docs/dynamic-workflow/launch.md "The `FillWorkflowHole` tool"): the same "waiting on you" as pending questions. */
+/** 等着的留白（docs/dynamic-workflow/launch.md「The `FillWorkflowHole` tool」）：与待答问题同一种「等你」。 */
 function holesClause(run: WorkflowRunSummaryFacts): string | undefined {
   const count = (run.holes ?? []).filter((hole) => hole.state === "waiting").length;
   if (count === 0) return undefined;
   return `${count} hole${count === 1 ? "" : "s"} awaiting your code.`;
 }
 
-/** When activity was last observed; if stalled, say the word. */
+/** 最后一次被观察到在动是什么时候；停滞了就把这个词说出来。 */
 function progressClause(
   run: WorkflowRunSummaryFacts,
   now: number,
@@ -161,7 +179,7 @@ function progressClause(
     : `Stalled, last progress ${age}.`;
 }
 
-/** Failure code in the summary: the model uses it to tell a dead process from a real script failure, which selects its next route. */
+/** 失败码进摘要：模型据它分辨「进程死了」与「脚本真失败」，而这决定它下一步走哪条路由。 */
 function failureClause(run: WorkflowRunSummaryFacts): string | undefined {
   if (run.error === undefined) return undefined;
   if (run.status !== "errored" && run.stopReason !== "provider") return undefined;
@@ -169,10 +187,10 @@ function failureClause(run: WorkflowRunSummaryFacts): string | undefined {
 }
 
 /**
- * Deliverable (completed only): point the reader at the one thing, not an artifact inventory.
+ * 交付物（completed 才有）：读者要被指向那一件东西，而不是一张产物清单。
  *
- * The title gets **no quotes**: the sentence ends up XML-ish-escaped into `<summary>`, and that table turns `"` into
- * `&quot;` — a pair of quotes added for readability becomes two entities before the model. The kind in parens already brackets the title.
+ * 标题**不加引号**：这一句最终会经 XML-ish 转义进 `<summary>`，而那张转义表把 `"` 换成
+ * `&quot;`——一对为了可读性加的引号会在模型眼前变成两团实体。括号里的 kind 已经把标题括住了。
  */
 function deliverableClause(run: WorkflowRunSummaryFacts): string | undefined {
   if (run.status !== "completed") return undefined;
@@ -181,7 +199,7 @@ function deliverableClause(run: WorkflowRunSummaryFacts): string | undefined {
   return `Deliverable: ${primary.title ?? primary.id} (${primary.kind}, primary).`;
 }
 
-/** Run not owned by this session: no notifications will come and TaskOutput cannot see it — the first summary sentence must state ownership. */
+/** 非本会话拥有的 run：通知不会来，TaskOutput 也看不到它——summary 首句必须写明归属。 */
 function ownershipClause(run: WorkflowRunSummaryFacts): string | undefined {
   return run.ownedByThisSession ? undefined : "Owned by another session.";
 }

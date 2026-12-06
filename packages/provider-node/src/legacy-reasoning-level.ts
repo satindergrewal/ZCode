@@ -9,7 +9,7 @@ import { legacyReasoningLevelRenames as renames } from "./legacy-reasoning-level
 
 const oldRulesCache = new WeakMap<ModelConfigRules, ModelConfigRules>();
 
-/** Restores known legacy Built-in value domains for historical selections only; no Personal migration, no looser execution validation. */
+/** 只为历史 Selection 恢复已知 Built-in 旧值域；不迁移 Personal 配置或在执行层放宽校验。 */
 export function resolveLegacyReasoningLevel(
   snapshot: ProviderRegistryServiceSnapshot,
   selection: ModelSelection,
@@ -34,16 +34,21 @@ export function resolveLegacyReasoningLevel(
   if (!oldRules) {
     oldRules = new ModelConfigRules(
       builtin.rules().map((rule) => {
-        // Only the adjudicated original no-site/no-API restriction qualifies; a new same-name
-        // site rule must not inherit the legacy alias.
+        // matcher 简化会改变字符串身份：同时认旧缓存和新选择器，但恢复范围仍用历史 matcher。
+        // 否则老选择会失效，或把新放宽的后缀误认成曾经支持 off/nothink 的型号。
         const rename =
           rule.type === "model"
-            ? renames.find((entry) => entry.modelMatch === rule.modelMatch)
+            ? renames.find(
+                (entry) =>
+                  entry.modelMatch === rule.modelMatch ||
+                  entry.simplifiedModelMatch === rule.modelMatch,
+              )
             : undefined;
         const values = rule.config.optionSpecs?.reasoningLevel?.values;
         return rename && values?.includes("disabled")
           ? {
               ...rule,
+              modelMatch: rename.modelMatch,
               config: rule.config.overlay(
                 new ModelConfig({
                   optionSpecs: new ModelOptionSpecsConfig({
@@ -61,8 +66,7 @@ export function resolveLegacyReasoningLevel(
     );
     oldRulesCache.set(builtin, oldRules);
   }
-  // Case, affixes, API/site scoping, and later overrides stay in the original rule engine --
-  // no second matcher.
+  // 用原规则引擎处理大小写、前后缀、API/站点与后续覆盖，不复制第二套匹配逻辑。
   const values = oldRules.resolve({
     providerId: selection.providerId,
     modelId: selection.modelId,

@@ -1,77 +1,119 @@
-// sidePaneTerminalSessionRegistry -- module-level singleton keeping side pane terminal sessions
-// alive across workspace switches.
+// sidePaneTerminalSessionRegistry —— side pane terminal 跨 workspace 会话保活的模块级单例。
 //
-// If xterm, the PTY, and subscriptions were owned by the TerminalSession component, the unmount
-// triggered by a workspace switch would kill the process and lose history. Holding those
-// resources in a module-level registry while the component only mounts the display lets the
-// terminal session survive workspace switches.
+// 如果 xterm、PTY 与订阅由 TerminalSession 组件持有，切换 workspace 触发的卸载
+// 就会关闭进程并丢失历史。由模块级 registry 持有这些资源，组件只负责挂载显示，
+// 可以让终端会话跨 workspace 切换继续存活。
 //
-// Fix shape (mirrors the bottom-pane idea, different form): move ownership of the side pane
-// terminal's xterm instance + PTY up into this module-level singleton, out of the
-// TerminalSession effect lifecycle. Any unmount/remount leaves xterm/PTY untouched; on remount
-// the entry is fetched by persistentKey (=tab.id) and hostEl is physically moved back.
+// 修复思路（对称下侧思想，但形态不同）：
+//   把 side pane terminal 的 xterm 实例 + PTY 关联**所有权上移到这个模块级单例**，
+//   脱离 TerminalSession 组件 effect 生命周期。组件任意卸载/重挂都不动 xterm/PTY，
+//   重挂时按 persistentKey(=tab.id) 取回 entry，把 hostEl 物理移回容器即可。
 //
-// The session is not shared with the bottom terminal pane.
-// Only SidePaneTerminalPane hooks in via TerminalSession's persistentKey prop; the bottom pane
-// passes no persistentKey, keeps TerminalSession's original effect path, and never touches the
-// registry.
+// 不与下侧 terminal 共享 session。
+// 仅 SidePaneTerminalPane 通过 TerminalSession 的 persistentKey prop 接入；下侧不传 persistentKey，
+// 走 TerminalSession 原 effect 路径，与 registry 完全无关。
 
 import type { FitAddon } from "@xterm/addon-fit";
 import type { ITheme, Terminal as XTerm } from "@xterm/xterm";
+import type { ITerminalService } from "@zcode/services";
+import type { IDisposable } from "@zcode/rpc";
 import { uiMemoryDiagnosticsRegistry } from "@/lib/memoryDiagnostics.js";
 
+/** 同一 PTY 的连接绑定随保活条目常驻，代理换代不重新创建终端。 */
+export function createSidePaneTerminalConnection(options: {
+  id: string;
+  service: ITerminalService;
+  onData: (data: string) => void;
+  onExit: (exitCode: number) => void;
+}) {
+  let binding: { service: ITerminalService } | undefined;
+  let subscriptions: IDisposable[] = [];
+  let disposed = false;
+  const clearSubscriptions = () => {
+    for (const subscription of subscriptions.splice(0)) subscription.dispose();
+  };
+  const rebind = (service: ITerminalService) => {
+    if (disposed || binding?.service === service) return;
+    // 手机 bridge 换代会释放旧 RPC。先撤销旧回调的代际身份，再解绑，防止迟到输出串入。
+    binding = undefined;
+    clearSubscriptions();
+    const current = { service };
+    binding = current;
+    subscriptions = [
+      service.onDynamicData(options.id)((data) => {
+        if (binding === current) options.onData(data);
+      }),
+      service.onDynamicExit(options.id)((exitCode) => {
+        if (binding === current) options.onExit(exitCode);
+      }),
+    ];
+  };
+  rebind(options.service);
+  return {
+    rebind,
+    write(data: string): Promise<void> {
+      return binding?.service.write({ id: options.id, data }) ?? Promise.resolve();
+    },
+    dispose(): Promise<void> {
+      if (disposed) return Promise.resolve();
+      disposed = true;
+      const current = binding;
+      binding = undefined;
+      clearSubscriptions();
+      return current?.service.dispose({ id: options.id }) ?? Promise.resolve();
+    },
+  };
+}
+
 /**
- * Persistent resources of one side pane terminal session.
+ * 一个 side pane terminal 会话的常驻资源。
  *
- * - term/fitAddon: the xterm instance (with scrollback history) + fit addon; the same instance
- *   is reused across workspace switches.
- * - terminalId: PTY id assigned by terminalService (root-level shared service; local workspaces
- *   share baseServices).
- * - hostEl: the persistent container passed to term.open. It physically moves between stashDiv
- *   (hidden stash) and the real render container; the xterm DOM subtree moves with it while the
- *   term instance and scrollback stay intact.
- * - dispose: real teardown (on tab close) -- kill PTY + destroy xterm + release subscriptions.
- *   Injected by the TerminalSession creator; the registry itself never depends on
- *   terminalService (the service is dependency-injected, not hardcoded here).
+ * - term/fitAddon：xterm 实例（含 scrollback 历史）+ fit 插件，跨 workspace 复用同一实例。
+ * - terminalId：terminalService 分配的 PTY id（根级共享 service，本地 workspace 共用 baseServices）。
+ * - hostEl：term.open 的常驻容器。它在 stashDiv（隐藏暂存）和实际渲染容器之间物理移动，
+ *           xterm DOM 子树随它一起移动，term 实例和 scrollback 不变。
+ * - dispose：真回收（关 tab 时调）——杀 PTY + 销 xterm + 释放订阅。由 TerminalSession 创建方注入，
+ *            registry 本身不依赖 terminalService（service 走依赖注入，不在这里硬编码）。
  */
 export interface SidePaneTerminalSessionEntry {
   key: string;
   term: XTerm;
   fitAddon: FitAddon;
   terminalId: string;
+  /** PTY 创建完成后持有当前连接；输入、订阅和关闭不捕获旧 React effect 的服务代理。 */
+  connection?: ReturnType<typeof createSidePaneTerminalConnection>;
   cwd: string;
   /**
-   * workspaceKey (= workspaceIdentity?.trim() || workspacePath) owning this terminal.
-   * Used only to bulk-reclaim sessions when a workspace tab is actually closed (mirroring the
-   * bottom pane's openWorkspaceKeys reclamation). Switching workspaces never reclaims; only
-   * removing the workspace from openWorkspaceKeys does.
+   * 该 terminal 所属的 workspaceKey（= workspaceIdentity?.trim() || workspacePath）。
+   * 仅用于 workspace tab 真正关闭时按 workspaceKey 批量回收（对称下侧 openWorkspaceKeys 回收）。
+   * 切 workspace 不会触发回收，只有该 workspace 从 openWorkspaceKeys 移除才回收。
    */
   workspaceKey: string;
+  /** 复用既有客户端命名空间，区分手机连接的不同设备上的同名本地目录。 */
+  clientNamespace: string;
+  terminalOwnerId?: string;
   hostEl: HTMLDivElement;
   /**
-   * Terminal profile theme (user's terminal colors) returned by terminalService.create().
-   * Bug background: the original implementation only wrote a component-local
-   * terminalProfileThemeRef; the ref died with the component, and on remount the new component's
-   * ref reset to undefined, so the reused observer merged the base theme with undefined and lost
-   * the profile theme. Ownership moved onto the entry so the profile theme shares one persistent
-   * owner with term/PTY and survives component lifecycles.
+   * terminalService.create() 返回的终端 profile theme（用户终端配置的颜色）。
+   * Bug 背景：原实现只写组件局部 terminalProfileThemeRef，组件卸载后 ref 销毁；
+   * 重挂时新组件 ref 被重置为 undefined，复用 observer 用 undefined 合并出基础主题，丢掉 profile theme。
+   * 所有权上移到 entry，让 profile theme 与 term/PTY 同一常驻所有者，跨组件生命周期复用不丢。
    */
   profileTheme?: ITheme;
-  /** Real dispose: kill PTY + destroy xterm + release subscriptions + remove hostEl. Injected by the creator (TerminalSession persistentKey path). */
+  /** 真 dispose：杀 PTY + 销 xterm + 释放订阅 + 移除 hostEl。由创建方（TerminalSession persistentKey 路径）注入。 */
   dispose: () => void;
 }
 
-// Module-level state: persistent across workspaces and React trees.
+// 模块级状态：跨 workspace、跨 React 组件树常驻。
 const sessions = new Map<string, SidePaneTerminalSessionEntry>();
-// Memory diagnostics counter: persistent xterm instances are unbounded, so log the count.
+// 内存诊断计数器：常驻 xterm 实例数无上限，先落日志。
 uiMemoryDiagnosticsRegistry.register("xterm", () => ({ sessions: sessions.size }));
 
-// Hidden stash container for detached hostEl elements, so React unmounting a render container
-// does not take the xterm DOM down with it.
+// 隐藏暂存容器：存放 detached 的 hostEl，避免被 React 卸载渲染容器时连带销毁 xterm DOM。
 let stashDiv: HTMLDivElement | null = null;
 
 function getStashDiv(): HTMLDivElement | null {
-  // SSR/web test environments may have no document.
+  // 兼容：SSR/web 测试环境可能没有 document。
   if (typeof document === "undefined") return null;
   if (!stashDiv) {
     stashDiv = document.createElement("div");
@@ -89,10 +131,9 @@ function releaseEntry(key: string): void {
   try {
     entry.dispose();
   } catch (error) {
-    // dispose kills the PTY/destroys xterm and should not throw; even if it does, it must not
-    // block tab closing, or one failing terminal release would stall the whole batch
-    // (close-others/close-all). Swallow and log, mirroring the bottom pane's tolerance.
-    // Risk: a leftover PTY is reclaimed by terminalService disposeAll at host shutdown.
+    // Bug 说明：dispose 内部杀 PTY/销 xterm，理论上不应抛；但即使抛也不能阻塞关 tab 流程，
+    // 否则单个 terminal release 异常会卡住整批关闭（关闭其他/全部）。吞掉打日志，对称下侧容错。
+    // 风险：PTY 可能残留，由 terminalService disposeAll 在 host 退出时兜底回收。
     if (typeof console !== "undefined") {
       // eslint-disable-next-line no-console
       console.warn("[sidePaneTerminalSessionRegistry] release dispose failed", error);
@@ -102,30 +143,39 @@ function releaseEntry(key: string): void {
 }
 
 /**
- * Module-level singleton for side pane terminal sessions.
+ * side pane terminal session 模块级单例。
  *
- * Never news up XTerm or calls terminalService directly -- resources are created by
- * TerminalSession's persistentKey path and then registered here. The registry only does
- * store/attach/DOM-move/reclaim, staying decoupled from the service layer.
+ * xterm 与 PTY 由 TerminalSession 创建并登记；条目持有注入的连接绑定。
+ * registry 负责存取、DOM 移动和回收，不创建平台服务或选择 workspace 的执行目标。
  */
 export const sidePaneTerminalSessionRegistry = {
   has(key: string): boolean {
     return sessions.has(key);
   },
 
-  get(key: string): SidePaneTerminalSessionEntry | undefined {
-    return sessions.get(key);
+  get(
+    key: string,
+    scope?: { workspaceKey: string; clientNamespace: string },
+  ): SidePaneTerminalSessionEntry | undefined {
+    const entry = sessions.get(key);
+    if (
+      scope &&
+      (entry?.workspaceKey !== scope.workspaceKey ||
+        entry.clientNamespace !== scope.clientNamespace)
+    ) {
+      return undefined;
+    }
+    return entry;
   },
 
-  /** Persist a newly created entry (TerminalSession persistentKey path, first creation). */
+  /** TerminalSession persistentKey 路径首次创建资源后，把 entry 存入 registry 常驻。 */
   register(key: string, entry: SidePaneTerminalSessionEntry): void {
     sessions.set(key, entry);
   },
 
   /**
-   * Physically move entry.hostEl into the host container (attach).
-   * xterm's .xterm DOM subtree travels with hostEl and the term instance is untouched; the
-   * caller must run fitAddon.fit() afterwards to restore size.
+   * 把 entry.hostEl 物理移动到 host 容器（attach）。
+   * xterm 的 .xterm DOM 子树随 hostEl 一起移动，term 实例不变；移动后调用方负责 fitAddon.fit() 恢复尺寸。
    */
   attachDom(key: string, host: HTMLElement): void {
     const entry = sessions.get(key);
@@ -135,9 +185,8 @@ export const sidePaneTerminalSessionRegistry = {
   },
 
   /**
-   * Move entry.hostEl back into stashDiv (detach).
-   * Called on component unmount -- term/PTY/subscriptions are not disposed; the resources stay
-   * in the registry for the next remount.
+   * 把 entry.hostEl 移回 stashDiv（detach）。
+   * 组件卸载时调——不 dispose term/PTY/订阅，资源留在 registry 供下次重挂复用。
    */
   detachDom(key: string): void {
     const entry = sessions.get(key);
@@ -148,14 +197,14 @@ export const sidePaneTerminalSessionRegistry = {
     stash.appendChild(entry.hostEl);
   },
 
-  /** Explicit side pane tab close: real dispose (kill PTY + destroy xterm + release subscriptions). */
+  /** 显式关闭 side pane terminal tab 时调：真 dispose（杀 PTY + 销 xterm + 释放订阅）。 */
   release(key: string): void {
     releaseEntry(key);
   },
 
   /**
-   * Bulk reclaim, filtered by predicate when a workspace tab closes.
-   * Mirrors the bottom pane Terminal.tsx openWorkspaceKeys reclamation.
+   * 批量回收（workspace tab 关闭时按 workspaceKey 过滤）。
+   * 对称下侧 Terminal.tsx 的 openWorkspaceKeys 回收逻辑。
    */
   releaseByPredicate(pred: (entry: SidePaneTerminalSessionEntry) => boolean): void {
     for (const [key, entry] of sessions) {
@@ -165,7 +214,16 @@ export const sidePaneTerminalSessionRegistry = {
     }
   },
 
-  /** Test-only: release every session and remove stashDiv. */
+  /** Host owner 已结束时清理旧 xterm/id；同页 bridge 换代的 owner 不变，继续保活。 */
+  releaseStaleOwner(clientNamespace: string, terminalOwnerId: string | undefined): void {
+    for (const [key, entry] of sessions) {
+      if (entry.clientNamespace === clientNamespace && entry.terminalOwnerId !== terminalOwnerId) {
+        releaseEntry(key);
+      }
+    }
+  },
+
+  /** 测试专用：清空所有 session 并移除 stashDiv。 */
   clearForTest(): void {
     for (const key of Array.from(sessions.keys())) {
       releaseEntry(key);

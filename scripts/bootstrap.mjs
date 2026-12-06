@@ -6,6 +6,7 @@ import { delimiter, dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { runCommand } from "./spawn-command.mjs";
+import { clearHoistedPatchedDependencyTargets } from "./bootstrap-patched-dependencies.mjs";
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(scriptDir, "..");
@@ -65,18 +66,24 @@ function resolveBootstrapWithRemoteEnv(baseEnv = process.env) {
     return {};
   }
 
+  // 修复原因：默认 dev:desktop 使用生产账号；远程构建若沿用通用 test 默认值，
+  // 会把生产凭据发往测试模型地址并返回 401。入口统一选择环境并传给所有构建子进程。
+  const zcodeEnv = baseEnv.ZCODE_ENV?.trim().toLowerCase() || "production";
+  if (zcodeEnv !== "test" && zcodeEnv !== "production") {
+    throw new Error(`Invalid ZCODE_ENV for bootstrap:with-remote: ${zcodeEnv}`);
+  }
+
   const pathEntries = [resolvePinnedNodeBin(), resolveUserPnpmBin()].filter(Boolean);
 
   return {
-    // bootstrap:with-remote is the manual remote-asset initialization entry; in non-TTY
-    // environments such as automation, pnpm install may prompt to confirm a node_modules purge.
-    // Disable the confirmation for this entry only; CI/production build commands are unchanged.
+    ZCODE_ENV: zcodeEnv,
+    // bootstrap:with-remote 是手动远程资源初始化入口，自动化等非 TTY 环境里
+    // pnpm install 可能要求确认清理 node_modules。只在该入口禁用确认，不改变 CI/生产构建命令。
     HUSKY: "0",
     PNPM_CONFIG_CONFIRM_MODULES_PURGE: "false",
     npm_config_confirm_modules_purge: "false",
-    // The remote assets and bootstrap build rounds trigger many workspace builds.
-    // Peak-shaving is scoped to the bootstrap:with-remote subprocess; build/build:bootstrap
-    // semantics are untouched.
+    // remote assets 和 bootstrap build 同一轮里会触发大量 workspace 构建。
+    // 这里把降峰值限制在 bootstrap:with-remote 子进程，不修改 build/build:bootstrap 的全局语义。
     PNPM_CONFIG_WORKSPACE_CONCURRENCY: "1",
     ZCODE_BOOTSTRAP_WITH_REMOTE: "1",
     ...(pathEntries.length > 0
@@ -111,12 +118,10 @@ function runPnpm(args, options = {}) {
 function runBootstrapServerBuild() {
   const serverDir = resolve(rootDir, "packages/server");
 
-  // bootstrap:with-remote's final build used to reuse build:bootstrap, making @zcode/server build
-  // nest another pnpm run build:remote internally; on low-memory machines the tsx/esbuild children
-  // stall or get killed. Also, do not skip the build just because dist exists: in dev the version
-  // often stays unchanged and a stale entry-http or remote bundle keeps local/remote on the old
-  // protocol. Only the low-memory optimization of running the equivalent entries directly is kept;
-  // CI and production build scripts are untouched.
+  // bootstrap:with-remote 的最终构建过去复用 build:bootstrap，导致 @zcode/server build
+  // 内部再次嵌套 pnpm run build:remote；在本地低内存环境中 tsx/esbuild 子进程容易卡住或被停掉。
+  // 同时不能按 dist 文件存在就跳过构建：开发时 version 经常不变，旧 entry-http 或 remote bundle
+  // 会让本地/远端继续运行旧协议。这里仅保留直接执行等价入口的低内存优化，CI 和生产 build 脚本保持原样。
   runCommand(process.execPath, [resolve(rootDir, "node_modules/tsup/dist/cli-default.js")], {
     cwd: serverDir,
     env: {
@@ -187,10 +192,9 @@ function runBootstrapStreamAnimateBuild() {
 
 function runBootstrapDesktopBuild() {
   const desktopDir = resolve(rootDir, "packages/desktop");
-  // bootstrap:with-remote only needs remote assets and local runtime initialization.
-  // Also triggering the desktop app bundle would enter the production build's tsup/vite path and
-  // get SIGKILLed on low-memory machines. Only build meta runs in the bootstrap runner; the
-  // production/CI build:no-runtime-assets keeps its original semantics.
+  // bootstrap:with-remote 的目标是完成远程资源和本地 runtime 初始化。
+  // 继续触发 desktop app bundle 会进入生产构建脚本里的 tsup/vite 路径，在本地低内存环境中被 SIGKILL。
+  // 这里仅在 bootstrap runner 中保留 build meta，生产/CI 的 build:no-runtime-assets 仍保持原语义。
   runCommand(process.execPath, ["scripts/build-metadata.mjs"], {
     cwd: desktopDir,
     env: {
@@ -203,9 +207,8 @@ function runBootstrapDesktopBuild() {
 
 function runBootstrapWithRemoteBuild() {
   for (const filter of ["@zcode/rpc", "@zcode/web", "@zcode/formal-proof"]) {
-    // pnpm -r starts multiple Vite/esbuild/tsup builds concurrently during bootstrap:with-remote's
-    // final build. Remote assets already consumed one memory peak; build packages serially here,
-    // leaving build:bootstrap/CI commands unchanged.
+    // pnpm -r 会在 bootstrap:with-remote 的最终构建阶段并发启动多个 Vite/esbuild/tsup。
+    // remote assets 已经占过一轮内存峰值，这里显式串行包构建，且不改变 build:bootstrap/CI 命令。
     runPnpm(["--filter", filter, "build"]);
   }
   runBootstrapE2eReportBuild();
@@ -216,22 +219,27 @@ function runBootstrapWithRemoteBuild() {
 
 runGit(["submodule", "update", "--init", "--recursive", "apps/zcode-cli"]);
 
+const clearedPatchedDependencies = await clearHoistedPatchedDependencyTargets({
+  rootDir,
+  packageJsonPath: resolve(rootDir, "package.json"),
+});
+if (clearedPatchedDependencies.length > 0) {
+  console.log(
+    `[bootstrap] refreshed hoisted patched dependencies: ${clearedPatchedDependencies.join(", ")}`,
+  );
+}
+
 runPnpm(withRemoteAssets ? ["install", "--config.confirmModulesPurge=false"] : ["install"]);
 
-runPnpm(["prepare:desktop-runtime"], {
-  env: withRemoteAssets
-    ? {}
-    : {
-        // Local bootstrap used to prepare the remote mock-cdn by default, re-packaging
-        // cross-platform components every run and slowing plain initialization down.
-        // Prepare only the desktop local runtime by default; use bootstrap:with-remote for
-        // remote assets.
-        ZCODE_SKIP_REMOTE_ASSETS: "1",
-      },
-});
+// Desktop runtime 入口只准备本机资源；Source Server archive 由下方显式远程入口负责。
+runPnpm(["prepare:desktop-runtime"]);
 
 if (withRemoteAssets) {
   runBootstrapWithRemoteBuild();
+  // Bug 原因：R3 首装只消费 Source Server archive，旧 bootstrap 只生成 legacy
+  // manifest/components，导致开发态继续命中 gitignore 中的历史 dist-release。
+  // 放在最终 workspace build 之后，确保 archive 收集的是本轮最新编译产物。
+  runPnpm(["--filter", "@zcode/server-cli", "stage:remote-assets"]);
 } else {
   runPnpm(["run", "build:bootstrap"]);
 }

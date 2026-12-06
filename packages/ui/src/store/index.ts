@@ -1,8 +1,8 @@
 /**
- * Zustand store - global state management.
+ * Zustand Store —— 全局状态管理
  *
- * State that must sync across windows is broadcast via BroadcastService.
- * The broadcast channel prefix "state:" marks state-sync messages.
+ * 需要跨窗口同步的状态通过 BroadcastService 广播。
+ * 广播频道前缀 "state:" 表示状态同步类消息。
  */
 import { create } from "zustand";
 import type { IBroadcastService, BroadcastMessage } from "@zcode/services";
@@ -48,8 +48,8 @@ import { logger } from "@/logger.js";
 
 export type LoginEntryPurpose = "app-login";
 
-// v4 refactor: types and defaults moved down into @/lib/codePreviewSettings.ts
-// so pure display components do not depend on the store; this re-export keeps the legacy import path working.
+// v4 重构：类型与默认值下沉到 @/lib/codePreviewSettings.ts，
+// 让纯展示组件不依赖 store；这里保留 re-export 兼容既有 import 路径。
 export type { CodePreviewSettings } from "@/lib/codePreviewSettings.js";
 export { DEFAULT_CODE_PREVIEW_SETTINGS } from "@/lib/codePreviewSettings.js";
 
@@ -68,7 +68,35 @@ export interface LoginEntryAttempt {
 }
 
 const CODE_PREVIEW_SETTINGS_KEY = "zcode-code-preview-settings";
+const FONT_SMOOTHING_STORAGE_KEY = "zcode-macos-font-smoothing";
+
+function applyFontSmoothing(enabled: boolean): void {
+  // 仅设置展示标记；CSS 以本机 macOS desktop 为边界，远端设备与 Web 不受影响。
+  document.documentElement.classList.toggle("font-smoothing-enabled", enabled);
+}
+
 const PERFORMANCE_MODE_STORAGE_KEY = "zcode-performance-mode";
+const HIDE_PROJECT_DEVICE_NAMES_STORAGE_KEY = "zcode-hide-project-device-names";
+export const FILE_MANAGER_NAVIGATION_PREFERENCES_STORAGE_KEY =
+  "zcode-file-manager-navigation-preferences";
+
+function loadFileManagerNavigationPreferences(): Record<string, boolean> {
+  try {
+    const raw = readSafeLocalStorage(FILE_MANAGER_NAVIGATION_PREFERENCES_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+
+    return Object.fromEntries(
+      Object.entries(parsed).filter(
+        (entry): entry is [string, boolean] =>
+          entry[0].trim().length > 0 && typeof entry[1] === "boolean",
+      ),
+    );
+  } catch {
+    return {};
+  }
+}
 
 function loadCodePreviewSettings(): CodePreviewSettings {
   try {
@@ -96,53 +124,64 @@ function loadPerformanceMode(): boolean {
 }
 
 // ============================================================================
-// State shape
+// State 定义
 // ============================================================================
 
 export interface ZCodeState {
-  /** Display-detail preference; does not change agent permissions or execution. */
+  /** 展示详情偏好，不改变 Agent 权限或执行能力。 */
   interfaceMode: InterfaceMode;
   setInterfaceMode: (mode: InterfaceMode) => void;
 
-  /** Current theme */
+  /** 当前主题 */
   theme: Theme;
   setTheme: (theme: Theme) => void;
 
-  /** Current language */
+  /** 当前语言 */
   locale: string;
   setLocale: (locale: string) => void;
 
-  /** Code preview settings */
+  /** 代码预览设置 */
   codePreviewSettings: CodePreviewSettings;
   setCodePreviewSettings: (patch: Partial<CodePreviewSettings>) => void;
 
-  /** UI root rem font size (px) */
+  /** 各 workspace 的文件导航显隐偏好；缺席时默认展开。 */
+  fileManagerNavigationOpenByWorkspace: Record<string, boolean>;
+  setFileManagerNavigationOpen: (workspaceKey: string, open: boolean) => void;
+
+  /** 本机 macOS 灰度字体平滑偏好。 */
+  fontSmoothingEnabled: boolean;
+  setFontSmoothingEnabled: (enabled: boolean) => void;
+  /** UI 字号 token 的基准值（px），不改变根 rem。 */
   uiFontSizePx: number;
   setUiFontSizePx: (fontSizePx: number) => void;
 
-  /** Whether performance mode is on */
+  /** 是否启用性能模式 */
   performanceMode: boolean;
   setPerformanceMode: (enabled: boolean) => void;
 
-  /** Whether task notifications are on (desktop notifications; sound has its own sub-switch) */
+  /** 仅桌面项目行消费；设备身份和其他入口的显示不受影响。 */
+  hideProjectDeviceNames: boolean;
+  setHideProjectDeviceNames: (hidden: boolean) => void;
+
+  /** 是否启用任务通知（桌面通知；提示音由子开关控制） */
   notificationEnabled: boolean;
   setNotificationEnabled: (enabled: boolean) => void;
 
-  /** Whether the task-notification sound is on (bound to the master task-notification switch) */
+  /** 是否启用任务通知声音（依附于任务通知总开关） */
   notificationSoundEnabled: boolean;
   setNotificationSoundEnabled: (enabled: boolean) => void;
 
-  /** Current user info */
+  /** 当前用户信息 */
   user: UserInfo | null;
-  /** Incremented when the user goes from signed-out to signed-in; connecting extra providers does not count as a new sign-in. */
+  /** 用户由未登录进入登录态时递增；连接额外 provider 不会误判为重新登录。 */
   authSessionSeq: number;
   setUser: (user: UserInfo | null) => void;
 
-  /** Whether startup is still restoring the OAuth session */
+  /** 启动阶段是否仍在恢复 OAuth 登录态 */
   isRestoringOAuthSession: boolean;
   setIsRestoringOAuthSession: (restoring: boolean) => void;
 
-  /** OAuth callback error (written by Root, read by the unified login entry) */
+  /** OAuth 回调错误（Root 层写入，统一登录入口读取） */
   oauthError: string | null;
   setOAuthError: (error: string | null) => void;
   oauthPollingActive: boolean;
@@ -153,13 +192,13 @@ export interface ZCodeState {
   apiKeyLoginSuccessSeq: number;
   lastApiKeyLoginModel: string | null;
   markApiKeyLoginSuccess: (preferredModel?: string | null) => void;
-  /** Request to open the unified login entry, optionally carrying providers to auto sign-in/connect. */
+  /** 请求打开统一登录入口，可携带需要自动发起登录/连接的 provider */
   loginEntryRequest: {
     id: number;
     providerId?: OAuthProviderId;
     purpose?: LoginEntryPurpose;
   } | null;
-  /** Current unified-login attempt; later actions such as purchase resume only their own OAuth via the id. */
+  /** 当前统一登录尝试；购买等后续动作通过 id 只续接自己发起的 OAuth。 */
   loginEntryAttempt: LoginEntryAttempt | null;
   requestLoginEntry: (providerId?: OAuthProviderId, purpose?: LoginEntryPurpose) => number;
   clearLoginEntryRequest: (requestId?: number) => void;
@@ -168,64 +207,82 @@ export interface ZCodeState {
     status: Exclude<LoginEntryAttemptStatus, "requested">,
   ) => void;
 
-  /** Coding Plan quota-reset UI state; entry/observation records stay within this window, never persisted. */
+  /** Coding Plan 额度重置 UI 状态；entry/观察记录只在当前窗口内共享，不持久化。 */
   codingPlanQuotaResetUiBySource: Record<string, CodingPlanQuotaResetUiEntries>;
-  /** Auth session under which the auto/ops completion was first observed; separates later same-session mounts from re-login. */
+  /** 自动/运营完成首次被观察时所属的鉴权会话，用于区分同会话后挂载和重新登录。 */
   codingPlanQuotaResetAutomaticObservationsBySource: Record<
     string,
     CodingPlanQuotaResetAutomaticObservations
   >;
-  /** played used_at records behind the once-per-window auto-complete toast; in-memory, mergeable via broadcast. */
+  /** 自动完成提示"多窗口只播一次"的已播 used_at 记录；窗口内存态，可被广播合并。 */
   codingPlanQuotaResetAutoPlayedBySource: Record<string, CodingPlanQuotaResetAutoPlayedSlot>;
-  /** State after the server status write or a manual-use reconciliation; entry=null clears that kind. */
+  /** 写入服务端 status / 手动 use 对账后的状态；entry 为 null 表示清空该类型。 */
   setCodingPlanQuotaResetUiEntry: (
     sourceKey: string,
     resetType: CodingPlanResetType,
     entry: CodingPlanQuotaResetUiEntry | null,
     authSessionSeq: number,
   ) => void;
-  /** The composer requests a transient reservation before display; played is not written at this stage. */
+  /** Composer 展示前申请临时 reservation；此阶段不写 played。 */
   reserveCodingPlanQuotaResetAutoPlay: (
     sourceKey: string,
     resetType: CodingPlanResetType,
     completedAt: number,
   ) => Promise<CodingPlanQuotaResetAutoPlayReservationAttempt>;
-  /** Commit reservation, played and the broadcast while the component is still valid and about to show. */
+  /** 组件仍有效且即将展示时提交 reservation、played 与广播。 */
   commitCodingPlanQuotaResetAutoPlay: (
     reservation: CodingPlanQuotaResetAutoPlayReservation,
   ) => boolean;
-  /** Release an uncommitted reservation when the component goes away. */
+  /** 组件失效时释放尚未 commit 的 reservation。 */
   releaseCodingPlanQuotaResetAutoPlay: (
     reservation: CodingPlanQuotaResetAutoPlayReservation,
   ) => Promise<void>;
 
-  /** Manually request opening the onboarding dialog */
+  /** 手动请求打开 onboarding 弹窗 */
   newUserOnboardingOpen: boolean;
   setNewUserOnboardingOpen: (open: boolean) => void;
-  onboardingDialogRequested: boolean | "migration";
-  requestOnboardingDialog: (entry?: "migration") => void;
+  /** 请求打开迁移向导；所有入口都直接进入第一步「会话」。 */
+  onboardingDialogRequested: boolean;
+  requestOnboardingDialog: () => void;
   clearOnboardingDialogRequest: () => void;
 }
 
 // ============================================================================
-// Broadcast fields - only changes to these fields are sent to other windows
+// 需要广播的字段 —— 只有这些字段的变更会发送给其他窗口
 // ============================================================================
 
-const BROADCAST_FIELDS = new Set(["theme", "locale", "uiFontSizePx", "interfaceMode"]);
+const BROADCAST_FIELDS = new Set([
+  "theme",
+  "locale",
+  "uiFontSizePx",
+  "fontSmoothingEnabled",
+  "interfaceMode",
+  "notificationEnabled",
+  "hideProjectDeviceNames",
+]);
 
-type BroadcastField = "theme" | "locale" | "uiFontSizePx" | "interfaceMode";
+type BroadcastField =
+  | "theme"
+  | "locale"
+  | "uiFontSizePx"
+  | "fontSmoothingEnabled"
+  | "interfaceMode"
+  | "hideProjectDeviceNames"
+  // 任务通知开关跨窗口同步：角标是应用级表面，A 窗口关通知而 B 窗口仍上报未读时，
+  // 主进程 max 聚合会让任务栏/托盘继续亮，设置与提醒状态错位。
+  | "notificationEnabled";
 
-/** Broadcast channel name prefix */
+/** 广播频道名前缀 */
 const STATE_CHANNEL_PREFIX = "state:";
 
 // ============================================================================
-// Store factory
+// Store 创建工厂
 // ============================================================================
 
 /**
- * Creates the Zustand store, wired to the broadcast service for cross-window state sync.
+ * 创建 Zustand store，连接广播服务实现跨窗口状态同步
  *
- * @param broadcastService - broadcast service. Desktop uses RPC; web may pass a no-op implementation
+ * @param broadcastService - 广播服务。Desktop 走 RPC，Web 可传 no-op 实现
  */
 export function createZCodeStore(
   broadcastService: IBroadcastService,
@@ -233,7 +290,7 @@ export function createZCodeStore(
     initialIsRestoringOAuthSession?: boolean;
   } = {},
 ) {
-  /** Flag: a broadcast update is being applied, so it is not rebroadcast (loop guard) */
+  /** 标记：正在应用来自广播的更新，此时不再重复广播（防止循环） */
   let applyingBroadcast = false;
   let loginEntryRequestSeq = 0;
   let cleanupSystemThemeListener: (() => void) | null = null;
@@ -244,7 +301,7 @@ export function createZCodeStore(
     setInterfaceMode: (mode) => {
       const interfaceMode = normalizeInterfaceMode(mode);
       if (get().interfaceMode !== interfaceMode) {
-        logger.debug("[InterfaceMode] Switching interface mode", {
+        logger.debug("[InterfaceMode] 切换界面模式", {
           interfaceMode,
           source: applyingBroadcast ? "broadcast" : "local",
         });
@@ -252,8 +309,8 @@ export function createZCodeStore(
       writeSafeLocalStorage(INTERFACE_MODE_STORAGE_KEY, interfaceMode);
       set({ interfaceMode });
     },
-    // The default theme converges on Zai dark so the first launch matches the other theme entries.
-    // A choice already saved in localStorage still wins; existing preferences are not overwritten.
+    // 默认主题统一收敛到 Zai dark，避免首次启动时 store 与其他主题入口表现不一致。
+    // 仍然优先尊重 localStorage 中已保存的用户选择，不覆盖已有偏好。
     theme: normalizeThemePreference((readSafeLocalStorage("zcode-theme") as Theme) || "zai-dark"),
     setTheme: (theme: Theme) => {
       const normalizedTheme = normalizeThemePreference(theme);
@@ -285,6 +342,30 @@ export function createZCodeStore(
         return { codePreviewSettings: next };
       }),
 
+    fileManagerNavigationOpenByWorkspace: loadFileManagerNavigationPreferences(),
+    setFileManagerNavigationOpen: (workspaceKey, open) => {
+      const normalizedWorkspaceKey = workspaceKey.trim();
+      if (!normalizedWorkspaceKey) return;
+      set((state) => {
+        const next = {
+          ...state.fileManagerNavigationOpenByWorkspace,
+          [normalizedWorkspaceKey]: open,
+        };
+        writeSafeLocalStorage(
+          FILE_MANAGER_NAVIGATION_PREFERENCES_STORAGE_KEY,
+          JSON.stringify(next),
+        );
+        return { fileManagerNavigationOpenByWorkspace: next };
+      });
+    },
+
+    fontSmoothingEnabled: readSafeLocalStorage(FONT_SMOOTHING_STORAGE_KEY) !== "false",
+    setFontSmoothingEnabled: (enabled) => {
+      writeSafeLocalStorage(FONT_SMOOTHING_STORAGE_KEY, String(enabled));
+      applyFontSmoothing(enabled);
+      set({ fontSmoothingEnabled: enabled });
+    },
+
     uiFontSizePx: loadUiFontSizePx(),
     setUiFontSizePx: (fontSizePx: number) => {
       const normalizedFontSizePx = normalizeUiFontSizePx(fontSizePx);
@@ -297,6 +378,12 @@ export function createZCodeStore(
     setPerformanceMode: (enabled: boolean) => {
       writeSafeLocalStorage(PERFORMANCE_MODE_STORAGE_KEY, enabled ? "true" : "false");
       set({ performanceMode: enabled });
+    },
+
+    hideProjectDeviceNames: readSafeLocalStorage(HIDE_PROJECT_DEVICE_NAMES_STORAGE_KEY) === "true",
+    setHideProjectDeviceNames: (hidden) => {
+      writeSafeLocalStorage(HIDE_PROJECT_DEVICE_NAMES_STORAGE_KEY, String(hidden));
+      set({ hideProjectDeviceNames: hidden });
     },
 
     notificationEnabled: isTaskNotificationEnabled(),
@@ -393,7 +480,7 @@ export function createZCodeStore(
     newUserOnboardingOpen: false,
     setNewUserOnboardingOpen: (open) => set({ newUserOnboardingOpen: open }),
     onboardingDialogRequested: false,
-    requestOnboardingDialog: (entry) => set({ onboardingDialogRequested: entry ?? true }),
+    requestOnboardingDialog: () => set({ onboardingDialogRequested: true }),
     clearOnboardingDialogRequest: () => set({ onboardingDialogRequested: false }),
   }));
 
@@ -411,8 +498,8 @@ export function createZCodeStore(
         return;
       }
 
-      // system mode must keep subscribing to light/dark changes, not apply once at switch time,
-      // or the DOM dark class stops following later OS theme changes, looking like broken auto mode.
+      // system 模式需要持续订阅系统亮暗变化，不能只在切换到 system 的瞬间应用一次。
+      // 否则用户后续切系统主题时，DOM 上的 dark class 不会同步更新，看起来就像“跟随系统失效”。
       applyTheme("system");
     };
 
@@ -424,17 +511,17 @@ export function createZCodeStore(
       return;
     }
 
-    // Some Electron/Chromium combos still support only the legacy MediaQueryList listener API.
-    // With addEventListener alone, system mode gets no notification on OS theme changes.
+    // 某些 Electron / Chromium 组合仍然只支持旧版 MediaQueryList listener API。
+    // 如果这里只调用 addEventListener，system 模式切系统主题时会完全收不到通知。
     mediaQuery.addListener(handleSystemThemeChange);
     cleanupSystemThemeListener = () => {
       mediaQuery.removeListener(handleSystemThemeChange);
     };
   };
 
-  // Zustand v5 setState uses different overloads for replace=true/false;
-  // wrapping it and passing replace through used to land on incompatible signature branches under strict types.
-  // Subscribe-then-broadcast instead, comparing only the fields that truly need cross-window sync; simpler and overload-safe.
+  // Zustand v5 的 setState 在 replace=true/false 上使用了不同重载，
+  // 之前直接包一层并透传 replace，会在严格类型下落到互不兼容的签名分支。
+  // 这里改成订阅状态变化后再广播，只比较真正需要跨窗口同步的字段，逻辑更直观，也避免重载冲突。
   useStore.subscribe((state, prevState) => {
     if (applyingBroadcast) {
       return;
@@ -452,10 +539,10 @@ export function createZCodeStore(
     }
   });
 
-  // Listen for broadcasts from other windows
+  // 监听来自其他窗口的广播
   broadcastService.onMessage((msg: BroadcastMessage) => {
-    // Auto-complete is once-per-window: once another window broadcasts a played used_at, this window
-    // merges the played record and dismisses its playing toast of the same used_at; local echoes were ignored at parse time.
+    // 自动完成"多窗口只播一次"。其他窗口广播已播 used_at 后，本窗口合并
+    // played 记录并收起正在播放的同 used_at 提示；本地回声已在解析阶段被忽略。
     const autoPlayed = parseCodingPlanQuotaResetAutoPlayedBroadcastMessage(msg);
     if (autoPlayed) {
       useStore.setState((state) => applyCodingPlanQuotaResetAutoPlayedBroadcast(state, autoPlayed));
@@ -469,7 +556,7 @@ export function createZCodeStore(
 
     applyingBroadcast = true;
     try {
-      // Call the matching setter so its side effects (localStorage, DOM) run too
+      // 调用对应的 setter，确保副作用（localStorage、DOM）也执行
       const state = useStore.getState();
       if (field === "theme" && typeof msg.payload === "string") {
         state.setTheme(msg.payload as Theme);
@@ -480,8 +567,14 @@ export function createZCodeStore(
         (msg.payload === "office" || msg.payload === "coding")
       ) {
         state.setInterfaceMode(normalizeInterfaceMode(msg.payload));
+      } else if (field === "fontSmoothingEnabled" && typeof msg.payload === "boolean") {
+        state.setFontSmoothingEnabled(msg.payload);
       } else if (field === "uiFontSizePx" && typeof msg.payload === "number") {
         state.setUiFontSizePx(msg.payload);
+      } else if (field === "notificationEnabled" && typeof msg.payload === "boolean") {
+        state.setNotificationEnabled(msg.payload);
+      } else if (field === "hideProjectDeviceNames" && typeof msg.payload === "boolean") {
+        state.setHideProjectDeviceNames(msg.payload);
       }
     } finally {
       applyingBroadcast = false;
@@ -491,6 +584,7 @@ export function createZCodeStore(
   syncSystemThemeListener(useStore.getState().theme);
   applyTheme(useStore.getState().theme);
   applyUiFontSizePx(useStore.getState().uiFontSizePx);
+  applyFontSmoothing(useStore.getState().fontSmoothingEnabled);
   document.documentElement.classList.toggle(
     "dark",
     resolveTheme(useStore.getState().theme) === "dark",

@@ -112,10 +112,9 @@ function readLegacyMcpToolPresentation(toolName: string | undefined): McpToolPre
       ? toolTokens.slice(sharedTokenCount).join("_")
       : encodedToolName;
 
-  // MCP history from before display persistence has only the protocol execution name, which
-  // the generic renderer would dump as raw JSON. Split mechanically by protocol envelope and
-  // encoded tokens; new records keep the tools/list discovery display authoritative — the
-  // legacy rule never overrides it.
+  // display 持久化上线前的 MCP 历史记录只剩协议执行名，通用 renderer
+  // 会把内部 raw JSON 整块暴露出来。这里只按协议 envelope 和编码 token 做机械拆分；
+  // 新记录仍以 tools/list 的 discovery display 为权威，不让 legacy 规则覆盖它。
   return { kind: "mcp_tool", serverName, toolName: actionName };
 }
 
@@ -141,9 +140,8 @@ export function formatMcpServerLabel(value: string): string {
     .split(":")
     .map((segment) => segment.trim())
     .filter(Boolean);
-  // Plugin MCP configured server keys carry a plugin:<plugin>:<server> namespace; showing it
-  // verbatim leaks internal routing identifiers. The last segment is the user-configured
-  // server name.
+  // 插件 MCP 的 configured server key 带有 plugin:<plugin>:<server> 命名空间，
+  // 直接作为 UI 文案会暴露内部路由标识。末段才是用户配置的 server 名称。
   const displayIdentifier =
     namespaceSegments[0]?.toLocaleLowerCase() === "plugin" && namespaceSegments.length > 1
       ? namespaceSegments.at(-1)!
@@ -154,9 +152,8 @@ export function formatMcpServerLabel(value: string): string {
 export function formatMcpToolLabel(toolName: string, serverLabel: string): string {
   const formattedToolName = formatMcpIdentifier(toolName);
   const repeatedPrefix = `${serverLabel} `;
-  // Many MCP tools prefix the tool with the server name again; with the server source shown
-  // in the summary you would get "Firebase / Firebase get environment". Case-insensitive
-  // mechanical dedupe only.
+  // 不少 MCP 工具会再次用 server 名作为 tool 前缀；summary 同时展示 server
+  // 来源文字时会出现 Firebase / Firebase get environment。只做大小写无关的机械去重。
   return formattedToolName.toLocaleLowerCase().startsWith(repeatedPrefix.toLocaleLowerCase())
     ? formatMcpIdentifier(formattedToolName.slice(repeatedPrefix.length))
     : formattedToolName;
@@ -184,30 +181,21 @@ export function McpToolCallBlock(context: ToolCallBlockRenderContext) {
     toolCall.status === "failed" ? (toolCall.error ?? context.errorText) : undefined;
   const hasPrimaryResult = Boolean(resultText || visibleError);
   const isSummaryOnlyLifecycle = toolCall.status === "pending" || toolCall.status === "stopped";
-  // R7: while running and the agent projection carries MCP progress, the summary row shows a thin progress bar + message; the terminal state clears it via the projection.
+  // R7：运行中且 agent 投影了 MCP 进度时，摘要行显示细进度条 + message；终态由投影清除。
   const progress = toolCall.status === "in_progress" ? readToolCallProgress(toolCall.raw) : null;
   const stoppedSummaryStatus =
     toolCall.status === "stopped" ? (
-      <span className="inline-flex items-center gap-2">
-        <span className="text-foreground-subtlest">·</span>
-        <span>{context.statusLabel}</span>
-      </span>
+      <span>{context.statusLabel}</span>
     ) : progress ? (
       <ToolCallProgressIndicator progress={progress} />
     ) : undefined;
   const failedSummaryStatus =
-    toolCall.status === "failed" ? (
-      <span className="inline-flex items-center gap-2">
-        <span className="text-foreground-subtlest">·</span>
-        <span>{context.statusLabel}</span>
-      </span>
-    ) : undefined;
+    toolCall.status === "failed" ? <span>{context.statusLabel}</span> : undefined;
   const handleLoadFullToolCallFields = context.onLoadFullToolCallFields;
   const renderContent = useCallback(
     () => (
-      // MCP details used to lead with description and params, reading like an API debugger
-      // even expanded. Following BUA, the result is the primary content; call metadata lives
-      // in a muted secondary collapsible.
+      // MCP 详情之前先展示 description 和参数，用户展开后仍像 API 调试器。
+      // 参考 BUA，把结果作为一级内容；调用元数据收进透明的二级折叠区。
       <div className="mb-2 space-y-3 py-1" data-testid="mcp-expanded-content">
         {visibleError ? (
           <section className="space-y-1.5">
@@ -262,9 +250,8 @@ export function McpToolCallBlock(context: ToolCallBlockRenderContext) {
             {context.statusLabel}
           </p>
         ) : (
-          // Expanding a pending/running/stopped MCP without a result leaves ToolCallBody
-          // empty and the phase unclear; reuse the summary's localized status instead of
-          // inventing lifecycle copy.
+          // 无 result 的 pending/running/stopped MCP 展开后 ToolCallBody 为空，
+          // 用户无法判断当前阶段。这里沿用 summary 的国际化状态，不另造生命周期文案。
           <p className="text-ui-base text-foreground-subtle">{context.statusLabel}</p>
         )}
         {hasCallDetails ? (
@@ -345,9 +332,8 @@ export function McpToolCallBlock(context: ToolCallBlockRenderContext) {
       toolId={toolCall.toolId}
       icon={MCP_TOOL_ICON}
       showIcon={context.showIcon !== false}
-      // Pending/stopped have no consumable result; expanding would only repeat status or
-      // expose diagnostic params. Even an explicit parent forceOpen must respect these two
-      // lifecycles' summary-only semantics.
+      // Pending / stopped 没有可消费结果，展开只会重复状态或暴露诊断参数。
+      // 即使父层请求 forceOpen，也必须遵守这两个生命周期的 summary-only 语义。
       canToggle={!isSummaryOnlyLifecycle && (context.canToggle ?? true)}
       forceOpen={!isSummaryOnlyLifecycle && (context.forceOpen ?? false)}
       kindLabel="MCP"
@@ -355,11 +341,8 @@ export function McpToolCallBlock(context: ToolCallBlockRenderContext) {
         serverLabel ? <span className="text-foreground-subtle">{serverLabel}</span> : undefined
       }
       primaryText={toolLabel}
-      summaryContentSeparator="·"
-      // Pending/Running/Completed are normal lifecycles and never repeat in the summary;
-      // Stopped is an abnormal terminal state, so an explicit separator node keeps the two
-      // text nodes of the non-animated summary from sticking together. Failed uses the
-      // dedicated status slot.
+      // Pending/Running/Completed 都是正常生命周期，不在摘要重复状态；Stopped 是异常终态，
+      // 状态作为独立节点交给公共 gap 分隔；Failed 使用专用错误状态槽位。
       secondaryText={stoppedSummaryStatus}
       statusLabel={failedSummaryStatus}
       statusTooltip={toolCall.status === "failed" ? context.errorText : undefined}

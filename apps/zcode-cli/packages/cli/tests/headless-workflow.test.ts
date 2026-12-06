@@ -15,7 +15,7 @@ import {
   createWorkflowProgressReporter,
   isDynamicWorkflowRunProgressEvent,
   mapWorkflowRunProgressStreamLine,
-  waitForHeadlessWorkflowSettle,
+  waitForHeadlessSettle,
 } from "../src/headless-workflow.js";
 
 const progressEvent = (
@@ -54,7 +54,7 @@ const permissionRequest = (toolName: string) =>
   }) as never;
 
 // —————————————————————————————————————————————————————————————
-// Approval bypass (headless broker)
+// 审批旁路（headless broker）
 // —————————————————————————————————————————————————————————————
 
 test("headless broker allows CreateWorkflow", async () => {
@@ -64,19 +64,21 @@ test("headless broker allows CreateWorkflow", async () => {
 });
 
 test("headless broker leaves every other tool at today's deny semantics", async () => {
-  // Regression pin: the bypass is a per-tool-name hole, not a switch. The copy is pinned too -- it comes from core's
-  // deny broker and the bypass only delegates, never restates, so this assertion also proves there is no second copy.
+  // 回归钉：旁路必须是按工具名的一个洞，不是一把开关。文案也钉住——它来自 core 的
+  // deny broker，旁路只委托、不复写，所以这里的断言同时证明"没有第二份文案"。
   const broker = createHeadlessPermissionBroker();
   for (const toolName of ["Bash", "Write", "Edit", "Agent", "Workflow"]) {
     const result = await broker.requestPermission(permissionRequest(toolName));
     assert.equal(result.decision, "deny", `${toolName} must stay denied`);
-    assert.match(result.reason ?? "", /No permission client configured for/);
-    assert.match(result.reason ?? "", new RegExp(toolName));
+    assert.equal(
+      result.reason,
+      `ZCode requested permissions to use ${toolName}, but you haven't granted it yet.`,
+    );
   }
 });
 
 // —————————————————————————————————————————————————————————————
-// stream-json typed line
+// stream-json 定型行
 // —————————————————————————————————————————————————————————————
 
 test("dwf progress events are recognised, other session events are not", () => {
@@ -93,10 +95,10 @@ test("dwf progress events are recognised, other session events are not", () => {
 });
 
 test("the CLI-private stream type stays out of the v3 protocol enum", () => {
-  // Tripwire: the typed line's type is deliberately not a zcodeSessionEventTypeSchema member. That enum is closed
-  // and feeds a discriminated union in zcodeSessionEventSchema; adding a value would make the v3 app-server declare,
-  // at the type level, an event it never emits (the protocol path already strips it in mapSessionEventForProtocol).
-  // Whoever moves the mapping into the protocol enum sees this fail first.
+  // 绊线：定型行的 type 刻意不是 zcodeSessionEventTypeSchema 的成员。那个 enum 是闭集
+  // 且喂给 zcodeSessionEventSchema 的 discriminated union，加值等于让 v3 app-server 在
+  // 类型面上宣告一个它永不发出的事件（协议路径在 mapSessionEventForProtocol 里就已经
+  // 把这个事件剥掉了）。谁把映射搬进协议枚举，这条先红。
   assert.equal(
     zcodeSessionEventTypeSchema.options.includes(WORKFLOW_RUN_PROGRESS_STREAM_TYPE as never),
     false,
@@ -115,18 +117,18 @@ test("the typed stream-json line carries its own type and the bounded payload ve
 
   const line = mapWorkflowRunProgressStreamLine(event);
 
-  // Typed: its own type, not the catch-all session.updated.
+  // 定型：独立 type，不是 catch-all session.updated。
   assert.equal(line.type, WORKFLOW_RUN_PROGRESS_STREAM_TYPE);
   assert.notEqual(line.type as string, "session.updated");
-  // Envelope matches mapSessionEvent (same String()/getTime() normalization).
+  // 信封与 mapSessionEvent 对齐（同样的 String()/getTime() 规范化）。
   assert.equal(line.eventId, "evt-dwf-1");
   assert.equal(line.sessionId, "session-test");
   assert.equal(line.traceId, "trace-test");
   assert.equal(line.seq, 7);
   assert.equal(line.timestamp, 1_700_000_000_000);
-  // dwf events are out-of-turn: the envelope has no turnId key (not an undefined value).
+  // dwf 事件是出回合的，信封里没有 turnId 键（不是 undefined 值）。
   assert.equal("turnId" in line, false);
-  // payload verbatim: no field renaming; readers interpret via eventType.
+  // payload 原样：不重塑字段名，读端按 eventType 解释。
   assert.deepEqual(line.payload, {
     runId: "dwfrun-abc",
     sequence: 12,
@@ -135,12 +137,12 @@ test("the typed stream-json line carries its own type and the bounded payload ve
     payload: { instance: { siteId: "ask#1", ordinal: 2 }, outcome: "ok" },
     truncated: true,
   });
-  // Each NDJSON line must parse standalone.
+  // 一行 NDJSON 必须能独立 parse。
   assert.doesNotThrow(() => JSON.parse(JSON.stringify(line)));
 });
 
 // —————————————————————————————————————————————————————————————
-// stderr progress in text mode
+// text 模式的 stderr 进度
 // —————————————————————————————————————————————————————————————
 
 const collectProgress = (
@@ -167,7 +169,7 @@ test("run lifecycle and log lines are never throttled away", () => {
       progressEvent({ eventType: "log", payload: { message: "asking reviewer" } }),
       progressEvent({ eventType: "run-settled", payload: { status: "completed" } }),
     ],
-    // Frozen clock: any time-based throttle would eat the last three here -- exactly the regression this case guards.
+    // 时钟不动：任何按时间的节流都会在这里吃掉后三条——这正是这条用例要挡住的退步。
     { clock: [0, 0, 0, 0] },
   );
   assert.deepEqual(lines, [
@@ -211,9 +213,9 @@ test("node phase transitions are throttled but the first one gets through", () =
         ...(eventType === "node-settled" ? { outcome: "ok" } : {}),
       },
     });
-  // The throttle treats every node phase alike; `node-settled` is swallowed too -- deliberate: run
-  // endpoints are guaranteed by run-settled (the case above); per-node completion is not must-arrive, or a
-  // 100-node run would flood text mode.
+  // 节流对**所有**节点相位一视同仁，`node-settled` 也会被吃掉——刻意如此：run 的
+  // 端点由 run-settled 保证（上面那条用例），节点级的完成不是必达面，否则一个
+  // 100 节点的 run 在 text 模式下会刷屏。
   const lines = collectProgress(
     [
       nodeEvent("node-queued", 1),
@@ -244,7 +246,7 @@ test("counting-only and non-transition events produce no progress line", () => {
 });
 
 // —————————————————————————————————————————————————————————————
-// End-to-end wiring through run() (headless prompt path)
+// 经 run() 的端到端接线（headless prompt 路径）
 // —————————————————————————————————————————————————————————————
 
 type CapturedWriteStream = NodeJS.WriteStream & { output: () => string };
@@ -346,7 +348,6 @@ test("headless app creation installs the CreateWorkflow-only broker", async () =
 
   const broker = (deps.appOptions() as { permissionBroker?: { requestPermission: unknown } })
     .permissionBroker;
-  assert.ok(broker, "prompt-command must hand createZCodeApp a permission broker");
   const allowed = await (
     broker as { requestPermission: (r: unknown) => Promise<{ decision: string }> }
   ).requestPermission(permissionRequest("CreateWorkflow"));
@@ -380,12 +381,12 @@ test("stream-json emits the typed workflow line and still terminates with the re
     workflowLines.map((line) => line.payload?.eventType),
     ["run-started", "node-settled"],
   );
-  // Regression pin: these two used to leak through as catch-all session.updated.
+  // 回归钉：这两条今天漏成 catch-all session.updated。
   assert.equal(
     lines.some((line) => line.type === "session.updated"),
     false,
   );
-  // Non-dwf events still go through mapSessionEvent, and the result line remains the stream terminator.
+  // 非 dwf 事件仍走 mapSessionEvent，result 行仍是流的终止符。
   assert.equal(lines.at(-2)?.type, "turn_complete");
   assert.equal(lines.at(-1)?.type, "result");
 });
@@ -429,7 +430,7 @@ test("stream-json does not duplicate progress onto stderr", async () => {
 });
 
 // —————————————————————————————————————————————————————————————
-// Settlement wait (in-flight run plus notification-driven turns)
+// 等待结算（在飞 run + 通知驱动回合）
 // —————————————————————————————————————————————————————————————
 
 const abortedSignal = (): AbortSignal => {
@@ -440,7 +441,7 @@ const abortedSignal = (): AbortSignal => {
 
 test("the wait returns immediately when the runtime reports no work", async () => {
   let polls = 0;
-  await waitForHeadlessWorkflowSettle({
+  await waitForHeadlessSettle({
     runtime: {
       hasActiveOrQueuedTurnWork: () => {
         polls += 1;
@@ -455,12 +456,12 @@ test("the wait returns immediately when the runtime reports no work", async () =
 });
 
 test("the wait polls until both busy facts clear", async () => {
-  // The predicate is an OR: the background task clears first while the notification turn is still queued, so the wait continues.
-  // The two counters stay independent because the predicate short-circuits -- while the task flag is true, turn work is never asked.
+  // 谓词是"或"：后台任务先清空，但通知回合还在队列里，等待必须继续。
+  // 两个计数器各自独立，因为谓词短路——后台任务为真时根本不问回合工作。
   let backgroundCalls = 0;
   let turnWorkCalls = 0;
   let sleeps = 0;
-  await waitForHeadlessWorkflowSettle({
+  await waitForHeadlessSettle({
     runtime: {
       hasActiveOrQueuedTurnWork: () => {
         turnWorkCalls += 1;
@@ -476,13 +477,13 @@ test("the wait polls until both busy facts clear", async () => {
       sleeps += 1;
     },
   });
-  // Two polls for the background task plus one for the notification turn; round four clears both and exits.
+  // 2 轮等后台 + 1 轮等通知回合，第 4 轮两者都清空才退出。
   assert.equal(sleeps, 3);
   assert.equal(backgroundCalls, 4);
 });
 
 test("an already-aborted signal never enters the wait: Ctrl-C is not swallowed", async () => {
-  await waitForHeadlessWorkflowSettle({
+  await waitForHeadlessSettle({
     runtime: {
       hasActiveOrQueuedTurnWork: () => true,
       hasRunningBackgroundTasks: () => true,
@@ -495,7 +496,7 @@ test("an already-aborted signal never enters the wait: Ctrl-C is not swallowed",
 test("aborting mid-wait breaks the loop even while the runtime stays busy", async () => {
   const controller = new AbortController();
   let sleeps = 0;
-  await waitForHeadlessWorkflowSettle({
+  await waitForHeadlessSettle({
     runtime: {
       hasActiveOrQueuedTurnWork: () => true,
       hasRunningBackgroundTasks: () => true,
@@ -510,16 +511,20 @@ test("aborting mid-wait breaks the loop even while the runtime stays busy", asyn
 });
 
 /**
- * An app test double that starts a dwf run, settles it, then runs a notification-driven turn.
+ * 一个会「起 dwf run、结算、再由通知驱动一个回合」的 app 替身。
  *
- * Key point: `submitPrompt` fans each event to both the resident-subscription sink and `options.onEvent` -- the real
- * runtime behaves this way when both are mounted. That makes exactly-once provable in this assembly:
- * if prompt-command mounted both, every event would appear twice.
+ * 关键点：`submitPrompt` 把事件**同时**扇给常驻订阅的 sink 与 `options.onEvent`——真实
+ * runtime 在两者都装上时就是这个行为。于是"恰好一次"这件事在这个装配下是可证的：
+ * 若 prompt-command 两个都装，每条事件就会出现两行。
  */
 const createWaitingRunDeps = (
   script: {
     busyPolls: number;
+    /** 第一个回合的响应文本，缺省是工作流替身的文本。 */
+    firstResponse?: string;
     notificationTurns?: readonly { turnId: string; response: string }[];
+    /** 第一个回合的事件，缺省带 dwf 活动。 */
+    turnEvents?: readonly SessionEvent[];
   } = {
     busyPolls: 2,
   },
@@ -527,6 +532,7 @@ const createWaitingRunDeps = (
   let remainingBusyPolls = script.busyPolls;
   let polls = 0;
   const sinks: ((event: SessionEvent) => void)[] = [];
+  const firstTurnEvents = script.turnEvents ?? turnEvents;
   return {
     pollCount: () => polls,
     createZCodeApp: () =>
@@ -557,8 +563,8 @@ const createWaitingRunDeps = (
             for (const sink of [...sinks]) sink(event);
             void submitOptions?.onEvent?.(event);
           };
-          for (const event of turnEvents) emit(event);
-          // The notification-driven turn lands during the wait: this 0ms timer fires before the sleep(100) elapses.
+          for (const event of firstTurnEvents) emit(event);
+          // 通知驱动的回合在等待期到达：sleep(100) 之前这个 0ms timer 必然先触发。
           setTimeout(() => {
             for (const turn of script.notificationTurns ?? []) {
               emit({
@@ -571,7 +577,7 @@ const createWaitingRunDeps = (
             }
           }, 0);
           return {
-            events: turnEvents,
+            events: firstTurnEvents,
             projection: {
               contextUsed: 12,
               contextWindow: 1000,
@@ -579,7 +585,7 @@ const createWaitingRunDeps = (
               totalTokenCount: 12,
               turnCount: 1,
             } as never,
-            response: "starting the workflow",
+            response: script.firstResponse ?? "starting the workflow",
             traceId: "trace-test" as never,
             turnId: "turn-test" as never,
           };
@@ -606,9 +612,9 @@ test("text mode waits for settle and prints every turn, ending with the post-set
   });
   assert.equal(await run(ctx, deps), 0);
 
-  // The wait really happened (the predicate was polled more than once).
+  // 等待真的发生了（谓词被轮询过不止一次）。
   assert.ok(deps.pollCount() >= 3, `expected repeated polling, got ${deps.pollCount()}`);
-  // Both turns in arrival order; the last segment is the post-settlement summary.
+  // 两个回合按到达序，最后一段是结算后的总结。
   assert.equal(ctx.stdout.output(), "starting the workflow\n\nthe workflow produced 42\n");
 });
 
@@ -636,8 +642,8 @@ test("json mode reports the last turn as response and every turn in turnResponse
 });
 
 test("a late turn_complete for the first turn is not counted twice", async () => {
-  // The first turn's text comes from submitPrompt's return. If its turn_complete lands during the wait,
-  // the turnId must block it -- otherwise response falls back to the first turn's text.
+  // 首个回合的文本来自 submitPrompt 的返回值。它的 turn_complete 若在等待期才到达，
+  // 必须被 turnId 挡住——否则 response 会退回第一个回合的文本。
   const ctx = createContext([
     "--workflow-mode",
     "alwaysOn",
@@ -661,8 +667,8 @@ test("a late turn_complete for the first turn is not counted twice", async () =>
 });
 
 test("every event reaches stdout exactly once even though both sinks are offered", async () => {
-  // This pins duplicated lines: the double fans every event to both the resident sink and options.onEvent.
-  // prompt-command must pick one -- mounting both duplicates every event line.
+  // 这条钉的是重复行：替身把每条事件同时扇给常驻 sink 与 options.onEvent。
+  // prompt-command 必须二选一——两个都装的话每条事件就是两行。
   const ctx = createContext([
     "--workflow-mode",
     "alwaysOn",
@@ -689,7 +695,7 @@ test("every event reaches stdout exactly once even though both sinks are offered
     new Set(eventIds).size,
     `duplicate NDJSON lines for the same event: ${eventIds.join(", ")}`,
   );
-  // Notification-turn events are in the stream too (the resident subscription spans turns), and the result line stays the only terminator.
+  // 通知回合的事件也在流里（常驻订阅跨回合），且 result 行仍是唯一的终止符。
   assert.equal(
     lines.some((line) => line.eventId === "evt-turn-notify"),
     true,
@@ -699,10 +705,10 @@ test("every event reaches stdout exactly once even though both sinks are offered
 });
 
 test("a resolvable custom command waits for settle instead of early-returning", async () => {
-  // Bug regression pin: custom commands resolve to type === "unknown" and used to early-exit into command-center,
-  // exiting after the first turn and orphaning the in-flight run as stopped(interrupted). Now anything resolvable as a real
-  // custom command takes the plain prompt path, so the wait and last-turn semantics apply; the app receives the
-  // raw text (expansion is the facade's job). The sample is a project custom command (`/workflow` is a builtin reserved name, see next case).
+  // Bug 回归钉：自定义命令解析出来是 type === "unknown"，过去因此早退进 command-center，
+  // 第一个回合结束就退出进程，把在飞的 run 孤儿化成 stopped(interrupted)。现在能解析成真实
+  // 自定义命令的走普通 prompt 路径，于是等待与"最后一个回合"语义都生效；提交给 app 的是
+  // 原文（展开由 facade 负责）。示例命令是一个项目自定义命令（`/workflow` 已是内置保留名，见下一条）。
   const ctx = createContext([
     "--workflow-mode",
     "alwaysOn",
@@ -739,10 +745,10 @@ test("a resolvable custom command waits for settle instead of early-returning", 
 });
 
 test("the builtin /workflow command rides the plain prompt path without a custom command lookup", async () => {
-  // `/workflow` is now a CLI builtin prompt command (bootstrap/src/builtin-workflow-command.ts):
-  // resolved known and not expert/goal, it goes straight down the plain prompt path with no custom-command probe; the raw text goes
-  // to the facade for expansion. The dwf settlement wait and last-turn semantics match the custom-command path. The standalone CLI
-  // (launch.md, "The standalone CLI: `--workflow-mode`"); enabled explicitly here.
+  // `/workflow` 现在是 CLI 内置 prompt 命令（bootstrap/src/builtin-workflow-command.ts）：
+  // 解析成 known 且不是 expert/goal，直接进普通 prompt 路径，不再探测自定义命令；原文交给
+  // facade 展开。dwf 结算等待与"最后一个回合"语义与自定义命令一致。独立 CLI 缺省 disabled
+  // （launch.md「The standalone CLI: `--workflow-mode`」），所以这里显式开启。
   const ctx = createContext([
     "--prompt",
     "/workflow build me a plan",
@@ -768,38 +774,32 @@ test("the builtin /workflow command rides the plain prompt path without a custom
   assert.equal(ctx.stdout.output(), "starting the workflow\n\nthe workflow produced 42\n");
 });
 
-test("a run with no workflow activity never polls and stays byte-identical", async () => {
-  const ctx = createContext(["--prompt", "hi"]);
-  const deps = createWaitingRunDeps({ busyPolls: 99 });
-  // Strips dwf activity from the turn events: with no trigger evidence, never enter the wait.
-  const quietDeps = {
-    ...deps,
-    createZCodeApp: ((options?: unknown) => {
-      const app = (deps.createZCodeApp as (o?: unknown) => Record<string, unknown>)(options);
-      return {
-        ...app,
-        submitPrompt: async (
-          _prompt: unknown,
-          submitOptions?: { onEvent?: (event: SessionEvent) => void },
-        ) => {
-          submitOptions?.onEvent?.({
-            ...progressEvent({ eventType: "run-started" }),
-            type: SessionEventType.TurnComplete,
-            payload: { response: "" },
-          } as SessionEvent);
-          return {
-            events: [],
-            projection: { status: "idle", turnCount: 1, totalTokenCount: 1 } as never,
-            response: "the answer",
-            traceId: "trace-test" as never,
-            turnId: "turn-test" as never,
-          };
-        },
-      };
-    }) as never,
-  } as RunDependencies & { pollCount: () => number };
+// 修复回归：等待原来只在观察到 dwf 活动后才开始。Agent 总在后台运行后，模型派出子代理、
+// 第一个回合结束时进程就退出，子代理还没做完，benchmark 的校验随即开始。
+test("a run waits for a background subagent although no workflow ran", async () => {
+  const ctx = createContext(["--output-format", "json", "--prompt", "delegate the review"]);
+  const deps = createWaitingRunDeps({
+    busyPolls: 2,
+    firstResponse: "I started a reviewer agent",
+    notificationTurns: [{ turnId: "turn-notify", response: "the reviewer found 3 issues" }],
+    turnEvents: [],
+  });
+  assert.equal(await run(ctx, deps), 0);
 
-  assert.equal(await run(ctx, quietDeps), 0);
+  assert.ok(deps.pollCount() >= 3, `expected repeated polling, got ${deps.pollCount()}`);
+  const parsed = JSON.parse(ctx.stdout.output()) as { response: string; turnResponses?: string[] };
+  assert.equal(parsed.response, "the reviewer found 3 issues");
+  assert.deepEqual(parsed.turnResponses, [
+    "I started a reviewer agent",
+    "the reviewer found 3 issues",
+  ]);
+});
+
+test("a run with no background work checks the runtime once and keeps its output", async () => {
+  const ctx = createContext(["--prompt", "hi"]);
+  const deps = createWaitingRunDeps({ busyPolls: 0, firstResponse: "the answer", turnEvents: [] });
+
+  assert.equal(await run(ctx, deps), 0);
   assert.equal(ctx.stdout.output(), "the answer\n");
-  assert.equal(deps.pollCount(), 0);
+  assert.equal(deps.pollCount(), 1);
 });

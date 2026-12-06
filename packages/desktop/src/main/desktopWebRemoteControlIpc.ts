@@ -5,6 +5,8 @@ import {
   classifyRemoteUsageError,
   parseRemoteWorkspaceIdentity,
   PlatformChannels,
+  webRemoteControlAuthStateChangeSchema,
+  type WebRemoteControlAuthStateChange,
   type TelemetryEventPayload,
   type WebRemoteControlContext,
   type WebRemoteControlStartResult,
@@ -22,11 +24,7 @@ export interface WebRemoteControlIpcManager {
     context: WebRemoteControlContext,
     authorization: WebRemoteControlStartAuthorization,
   ) => Promise<WebRemoteControlStartResult>;
-  resetPairingAuthorized: (
-    windowId: number,
-    context: WebRemoteControlContext,
-    authorization: WebRemoteControlStartAuthorization,
-  ) => Promise<WebRemoteControlStartResult>;
+  notifyAuthStateChanged(windowId: number, change: WebRemoteControlAuthStateChange): Promise<void>;
   stop(windowId: number): Promise<void>;
   getStatus(windowId: number): WebRemoteControlStatus;
 }
@@ -44,10 +42,8 @@ function reportRemoteUsageEventSafely(
   try {
     reportRemoteUsageEvent(rendererId, event);
   } catch {
-    // Regression root cause: the telemetry callback used to live inside the business operation's
-    // try; a callback throw misjudged an already-successful start as failed and could even
-    // overwrite the real business error. Telemetry is a side-channel — swallow exceptions here
-    // and preserve the operation's original outcome.
+    // Bug 根因：埋点回调原来位于业务 operation 的 try 内，回调抛错会把已成功的启动误判为失败，
+    // 甚至覆盖真正的业务错误。埋点是旁路能力，这里必须吞掉异常并保留 operation 的原始终态。
   }
 }
 
@@ -72,9 +68,8 @@ async function runStartOperation(input: {
     if (!win) {
       throw new Error(input.missingWindowMessage);
     }
-    // Interaction boundary: the remote-control panel and QR refresh are already explicit user
-    // actions; main only validates the window and binds the target, without stacking a native
-    // confirm dialog (which would mean two confirmations per action).
+    // 交互边界：远控面板已有显式用户操作，main 只校验窗口并绑定目标，
+    // 不再叠加原生确认弹窗，避免一次操作出现两层确认。
     const response = await input.operation(win.id);
     reportRemoteUsageEventSafely(
       input.reportRemoteUsageEvent,
@@ -104,34 +99,26 @@ async function runStartOperation(input: {
 export function registerWebRemoteControlIpcHandlers(
   dependencies: WebRemoteControlIpcDependencies,
 ): void {
+  ipcMain.on(PlatformChannels.WebRemoteControlAuthStateChanged, (event, payload: unknown) => {
+    const parsed = webRemoteControlAuthStateChangeSchema.safeParse(payload);
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!parsed.success || !win) return;
+    // 单向通知不把异步异常泄漏到 Electron；下次通知或 workspace sync 可重试恢复。
+    void dependencies.webRemoteControlManager
+      .notifyAuthStateChanged(win.id, parsed.data)
+      .catch(() => {});
+  });
   ipcMain.handle(
     PlatformChannels.StartWebRemoteControl,
     async (event, context: WebRemoteControlContext) =>
       runStartOperation({
         context,
         sender: event.sender,
-        missingWindowMessage: "Current window not found; cannot start web remote control",
+        missingWindowMessage: "未找到当前窗口，无法开启 Web 远程控制",
         operation: (windowId) => {
           const manager = dependencies.webRemoteControlManager;
           const authorization = manager.authorizeStart(windowId, context);
           return manager.startAuthorized(windowId, context, authorization);
-        },
-        reportRemoteUsageEvent: dependencies.reportRemoteUsageEvent,
-      }),
-  );
-
-  ipcMain.handle(
-    PlatformChannels.ResetWebRemoteControlPairing,
-    async (event, context: WebRemoteControlContext) =>
-      runStartOperation({
-        context,
-        sender: event.sender,
-        missingWindowMessage:
-          "Current window not found; cannot refresh the web remote-control QR code",
-        operation: (windowId) => {
-          const manager = dependencies.webRemoteControlManager;
-          const authorization = manager.authorizeStart(windowId, context);
-          return manager.resetPairingAuthorized(windowId, context, authorization);
         },
         reportRemoteUsageEvent: dependencies.reportRemoteUsageEvent,
       }),

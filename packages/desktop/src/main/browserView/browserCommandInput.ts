@@ -1,10 +1,11 @@
 import type { BrowserKeyModifier, BrowserMouseButton } from "@zcode/shared";
 import { RESOLVE_SCRIPT } from "./browserCommandScripts.js";
 import type { BrowserPoint, ControlledView } from "./browserCommandTypes.js";
+import { withFocusedFrameSession } from "./browserVirtualClipboard.js";
 
 /**
- * Keyboard modifiers -> CDP modifiers bitmask (Alt=1, Control=2, Meta=4, Shift=8).
- * click/press/drag share this map and pass it to dispatchMouseEvent/dispatchKeyEvent.
+ * 键盘修饰键 → CDP modifiers 位掩码（Alt=1, Control=2, Meta=4, Shift=8）。
+ * click/press/drag 均复用此映射，透传给 dispatchMouseEvent/dispatchKeyEvent。
  */
 const MODIFIER_BITS: Record<BrowserKeyModifier, number> = {
   Alt: 1,
@@ -15,8 +16,8 @@ const MODIFIER_BITS: Record<BrowserKeyModifier, number> = {
 };
 
 /**
- * Common key names -> CDP Input.dispatchKeyEvent params.
- * Unknown keys pass through bare (key field only) for best-effort kernel interpretation.
+ * 常用键名 → CDP Input.dispatchKeyEvent 参数映射。
+ * 未命中的 key 走裸传（仅带 key 字段），交给内核尽力解释。
  */
 const KEY_MAP: Record<string, { key: string; code: string; windowsVirtualKeyCode: number }> = {
   Enter: { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 },
@@ -105,7 +106,7 @@ export function modifiersBitmask(mods?: readonly BrowserKeyModifier[]): number {
   return bits;
 }
 
-/** Resolves the ref element's center; not found (or malformed) -> null. */
+/** 解析 ref 元素中心坐标；未找到（含返回非法结构）→ null。 */
 export async function resolveRefCenter(
   view: ControlledView,
   ref: string,
@@ -118,7 +119,7 @@ export async function resolveRefCenter(
   return { cx: raw.cx, cy: raw.cy };
 }
 
-/** One real CDP mouse click at the given coordinates (mouseMoved->Pressed->Released). */
+/** 在给定坐标发一次 CDP 真实鼠标点击（mouseMoved→mousePressed→mouseReleased）。 */
 export async function dispatchClickAt(
   view: ControlledView,
   center: BrowserPoint,
@@ -127,7 +128,7 @@ export async function dispatchClickAt(
   modifiers = 0,
 ): Promise<void> {
   const clickCount = doubleClick ? 2 : 1;
-  // Omit the field when modifiers=0, matching existing tests that assert without it.
+  // modifiers=0 时不带该字段，保持与既有单测（不含 modifiers 的断言）一致。
   const mod = modifiers > 0 ? { modifiers } : {};
   await view.cdp.send("Input.dispatchMouseEvent", {
     type: "mouseMoved",
@@ -154,8 +155,8 @@ export async function dispatchClickAt(
 }
 
 /**
- * Drag from->to: mousePressed@from -> interpolated mouseMoved -> mouseReleased@to (with modifiers).
- * In-flight mouseMoved carries buttons:1 (left held) so the kernel reads a drag, not a move.
+ * 从起点拖到终点：mousePressed@from → 多个插值 mouseMoved → mouseReleased@to（带 modifiers）。
+ * 拖拽期间的 mouseMoved 带 buttons:1（左键按住位）以让内核识别为拖拽而非普通移动。
  */
 export async function dispatchDrag(
   view: ControlledView,
@@ -201,7 +202,7 @@ export async function dispatchDrag(
   });
 }
 
-/** Drag input keeps the caller's path point-by-point; freehand/curves never collapse to a chord. */
+/** Drag 输入：逐点保留调用方 path，不把手绘/曲线路径重建为首尾直线。 */
 export async function dispatchDragPath(
   view: ControlledView,
   path: readonly { x: number; y: number }[],
@@ -249,7 +250,7 @@ export async function dispatchDragPath(
   }
 }
 
-/** CUA scroll: move to the anchor, then send real wheel input from there. */
+/** CUA scroll：先移动到锚点，再从该位置发送真实滚轮输入。 */
 export async function dispatchScrollGesture(
   view: ControlledView,
   point: BrowserPoint,
@@ -264,9 +265,9 @@ export async function dispatchScrollGesture(
     y: point.cy,
     ...mod,
   });
-  // On Electron 41/Chromium 146, webview guests make
-  // Input.synthesizeScrollGesture silently no-op -- no wheel events, page never scrolls.
-  // mouseWheel stays trusted input on the anchor and keeps nested scrollers/wheel handlers working.
+  // Electron 41 / Chromium 146 的 <webview> guest 会让
+  // Input.synthesizeScrollGesture 静默成功但不产生 wheel 事件，页面因此完全不滚动。
+  // mouseWheel 仍是命中锚点的 trusted input，可保留嵌套滚动区和 wheel handler 语义。
   await view.cdp.send("Input.dispatchMouseEvent", {
     type: "mouseWheel",
     x: point.cx,
@@ -277,7 +278,61 @@ export async function dispatchScrollGesture(
   });
 }
 
-/** Combo keys: press in order, then release the others in reverse after the last key's down/up. */
+const SEND_INPUT_KEY_CODES: Record<string, string> = {
+  ArrowUp: "Up",
+  ArrowDown: "Down",
+  ArrowLeft: "Left",
+  ArrowRight: "Right",
+};
+
+const SEND_INPUT_MODIFIERS: Array<[number, "alt" | "control" | "meta" | "shift"]> = [
+  [1, "alt"],
+  [2, "control"],
+  [4, "meta"],
+  [8, "shift"],
+];
+
+function keyText(keyName: string, modifiers: number): string | undefined {
+  if (modifiers & 7) return undefined;
+  if (keyName === "Enter") return "\r";
+  if (keyName === "Space") return " ";
+  if ([...keyName].length !== 1) return undefined;
+  if (!(modifiers & 8)) return keyName;
+  return /^[a-z]$/iu.test(keyName) ? keyName.toUpperCase() : undefined;
+}
+
+// guest 主 frame 的 CDP Input.dispatchKeyEvent 按整个窗口的焦点路由：guest 没有焦点时按键会落到
+// ZCode 宿主页面（Esc 触发停止会话，Enter/Backspace 改写输入框）。sendInputEvent 直接投给 guest
+// 自己的 RenderWidgetHost；焦点在跨进程 iframe 时，该 iframe 的 CDP 会话同样不按窗口焦点路由。
+async function dispatchKeyEvent(
+  view: ControlledView,
+  type: "keyDown" | "keyUp",
+  keyName: string,
+  modifiers: number,
+  sessionId: string | undefined,
+): Promise<void> {
+  const text = type === "keyDown" ? keyText(keyName, modifiers) : undefined;
+  if (sessionId != null) {
+    await view.cdp.send(
+      "Input.dispatchKeyEvent",
+      {
+        type,
+        ...keyDefinition(keyName),
+        ...(modifiers > 0 ? { modifiers } : {}),
+        ...(text == null ? {} : { text }),
+      },
+      sessionId,
+    );
+    return;
+  }
+  const keyCode = SEND_INPUT_KEY_CODES[keyName] ?? keyName;
+  const names = SEND_INPUT_MODIFIERS.filter(([bit]) => modifiers & bit).map(([, name]) => name);
+  view.webContents.sendInputEvent({ type, keyCode, modifiers: names });
+  if (text != null)
+    view.webContents.sendInputEvent({ type: "char", keyCode: text, modifiers: names });
+}
+
+/** 组合键输入：逐键按下组合键，末键 down/up 后逆序释放其余按键。 */
 export async function dispatchKeyPress(
   view: ControlledView,
   keys: readonly string[],
@@ -291,42 +346,37 @@ export async function dispatchKeyPress(
   const held = normalized.slice(0, -1);
   const pressedModifiers = new Set<BrowserKeyModifier>();
 
-  const dispatch = async (type: "keyDown" | "keyUp", keyName: string): Promise<void> => {
-    const modifier = asModifier(keyName);
-    if (type === "keyDown" && modifier) pressedModifiers.add(modifier);
-    if (type === "keyUp" && modifier) pressedModifiers.delete(modifier);
-    const definition = keyDefinition(keyName);
-    const modifiers = modifiersBitmask([...pressedModifiers]);
-    await view.cdp.send("Input.dispatchKeyEvent", {
-      type,
-      ...definition,
-      ...(modifiers > 0 ? { modifiers } : {}),
-    });
-  };
-
-  for (const key of held) await dispatch("keyDown", key);
-  await dispatch("keyDown", last);
-  await dispatch("keyUp", last);
-  for (const key of held.toReversed()) await dispatch("keyUp", key);
+  await withFocusedFrameSession(view, async (sessionId) => {
+    const dispatch = async (type: "keyDown" | "keyUp", keyName: string): Promise<void> => {
+      const modifier = asModifier(keyName);
+      if (type === "keyDown" && modifier) pressedModifiers.add(modifier);
+      if (type === "keyUp" && modifier) pressedModifiers.delete(modifier);
+      await dispatchKeyEvent(
+        view,
+        type,
+        keyName,
+        modifiersBitmask([...pressedModifiers]),
+        sessionId,
+      );
+    };
+    for (const key of held) await dispatch("keyDown", key);
+    await dispatch("keyDown", last);
+    await dispatch("keyUp", last);
+    for (const key of held.toReversed()) await dispatch("keyUp", key);
+  });
 }
 
-//** One keypress (keyDown+keyUp); known keys fully mapped, unknown keys bare. modifiers bitmask passthrough. */
+/** 发一次按键（keyDown + keyUp）；modifiers 位掩码可透传，sessionId 指定跨进程 iframe 目标。 */
 export async function dispatchKey(
   view: ControlledView,
   keyName: string,
   modifiers = 0,
   sessionId?: string,
 ): Promise<void> {
-  const def = KEY_MAP[keyName];
-  const base = def
-    ? { key: def.key, code: def.code, windowsVirtualKeyCode: def.windowsVirtualKeyCode }
-    : { key: keyName };
-  // Omit the field when modifiers=0, matching existing tests that assert without it.
-  const mod = modifiers > 0 ? { modifiers } : {};
-  const sendKey = (type: "keyDown" | "keyUp") =>
-    sessionId == null
-      ? view.cdp.send("Input.dispatchKeyEvent", { type, ...base, ...mod })
-      : view.cdp.send("Input.dispatchKeyEvent", { type, ...base, ...mod }, sessionId);
-  await sendKey("keyDown");
-  await sendKey("keyUp");
+  const press = async (target: string | undefined) => {
+    await dispatchKeyEvent(view, "keyDown", keyName, modifiers, target);
+    await dispatchKeyEvent(view, "keyUp", keyName, modifiers, target);
+  };
+  if (sessionId != null) return press(sessionId);
+  await withFocusedFrameSession(view, press);
 }

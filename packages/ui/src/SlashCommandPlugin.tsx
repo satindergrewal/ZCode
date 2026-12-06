@@ -1,17 +1,27 @@
-/* eslint-disable max-lines -- trigger/panel/keyboard nav of the Lexical slash plugin form one protocol state machine; slightly over 400 lines after oxfmt wrapping. */
+/* eslint-disable max-lines -- Lexical slash 插件的 trigger/面板/键盘导航同属一个协议状态机，oxfmt 换行后略超 400 行。 */
 /**
- * SlashCommandPlugin — Lexical trigger panel plugin.
+ * SlashCommandPlugin — Lexical trigger 面板插件
  *
- * Handles slash commands and subagents in the `/` panel:
- * 1. `/` lists the real slash commands broadcast by the ZCode agent, plus available subagents
- * 2. the panel portals into a layer above the input, covering the message area when open
- * 3. Esc closes, Up/Down navigate, Enter/Tab select, fuzzy search follows typing
+ * 处理 `/` 面板里的 slash commands 和 subagents：
+ * 1. `/` 直接展示 ZCode Agent 广播的真实 slash commands，并补充可用 subagents
+ * 2. 面板通过 portal 渲染到输入区上方的独立挂载层，展开时直接覆盖消息区
+ * 3. 支持 Esc 关闭、上下键切换、Enter / Tab 选中，以及跟随输入做模糊搜索
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type Dispatch,
+  type RefObject,
+  type SetStateAction,
+} from "react";
 import type { ZCodeProvider } from "@zcode/shared";
 import { useLexicalComposerContext } from "@lexical/react/LexicalComposerContext";
 import { createPortal } from "react-dom";
 import {
+  type LexicalEditor,
   $createTextNode,
   BLUR_COMMAND,
   COMMAND_PRIORITY_CRITICAL,
@@ -58,127 +68,20 @@ import {
 } from "./mentions/activePromptInputToken.js";
 import { shouldSlashPanelProcessUpdate } from "./lib/slashPanelUpdateFilter.js";
 
-export function SlashCommandPlugin({
-  workspacePath,
-  workspaceIdentity,
-  sessionId,
-  provider,
-  container,
-  disabled = false,
-  excludedCommandNames,
-  appCommands,
-}: SlashCommandPluginProps & { provider: ZCodeProvider }) {
-  const [editor] = useLexicalComposerContext();
-  const { intl, locale } = useZCodeIntl();
-  const [activeTrigger, setActiveTrigger] = useState<ActivePromptInputTrigger | null>(null);
-  // Remote workspaces write slashCommands under their workspaceIdentity bucket. Reading by
-  // workspacePath alone lands in the path bucket: the agent's available_commands_update arrives
-  // but the / panel stays empty.
-  const commands = useSlashCommands(workspacePath, workspaceIdentity);
-  const {
-    agents,
-    loading: subagentsLoading,
-    error: subagentsError,
-  } = useSubagents(workspacePath, provider, workspaceIdentity);
-  const {
-    skills,
-    loading: skillsLoading,
-    error: skillsError,
-  } = useSkills({
-    workspacePath,
-    workspaceIdentity,
-    sessionId: sessionId ?? null,
-    enabled: !disabled && activeTrigger?.trigger === "/",
-  });
-  const [selectedIndex, setSelectedIndex] = useState(0);
-  const dismissedSignatureRef = useRef<string | null>(null);
-  const activeSignatureRef = useRef<string | null>(null);
-  const activeTokenRef = useRef<ActivePromptInputTokenSnapshot | null>(null);
-  const commandSuggestions = useMemo(() => {
-    const excluded = new Set((excludedCommandNames ?? []).map(normalizeSlashCommandValue));
-    const cliSuggestions = buildSlashSuggestions(commands).filter(
-      (item) => !excluded.has(item.value),
-    );
-    // App-level commands append after the CLI catalog; on name clashes the CLI one wins so it is not shadowed.
-    const cliValues = new Set(cliSuggestions.map((item) => item.value));
-    const appSuggestions = buildAppSlashCommandSuggestions(appCommands ?? []).filter(
-      (item) => !cliValues.has(item.value) && !excluded.has(item.value),
-    );
-    return [...cliSuggestions, ...appSuggestions];
-  }, [appCommands, commands, excludedCommandNames]);
-  const subagentSuggestions = useMemo(() => buildSubagentSuggestions(agents), [agents]);
-  const skillSuggestions = useMemo(
-    () =>
-      buildSkillSuggestions(
-        filterSkillsForProvider(skills, provider).filter((skill) => skill.enabled),
-        locale,
-      ),
-    [locale, provider, skills],
-  );
-  const filteredCommandSuggestions = useMemo(
-    () => filterPromptInputSuggestions(commandSuggestions, activeTrigger?.query ?? null),
-    [commandSuggestions, activeTrigger?.query],
-  );
-  const filteredSubagentSuggestions = useMemo(
-    () => filterPromptInputSuggestions(subagentSuggestions, activeTrigger?.query ?? null),
-    [subagentSuggestions, activeTrigger?.query],
-  );
-  const filteredSkillSuggestions = useMemo(
-    () => filterPromptInputSuggestions(skillSuggestions, activeTrigger?.query ?? null),
-    [skillSuggestions, activeTrigger?.query],
-  );
-  const filteredSuggestions = useMemo(
-    () => [
-      ...filteredCommandSuggestions,
-      ...filteredSkillSuggestions,
-      ...filteredSubagentSuggestions,
-    ],
-    [filteredCommandSuggestions, filteredSkillSuggestions, filteredSubagentSuggestions],
-  );
-  const activeSignature = useMemo(
-    () => getPromptInputTriggerSignature(activeTrigger),
-    [activeTrigger],
-  );
-  const isOpen = !disabled && activeTrigger !== null;
-
-  useEffect(() => {
-    activeSignatureRef.current = activeSignature;
-  }, [activeSignature]);
-
-  useEffect(() => {
-    // Display keeps the commands/subagents group order, but the default keyboard selection must
-    // not pin to the first group: for `/rev` a weak match inside command descriptions can sort
-    // before the subagent group and hide the best subagent. Pick the global best by the shared
-    // fuzzy score without changing display order.
-    setSelectedIndex(
-      getBestPromptInputSuggestionIndex(filteredSuggestions, activeTrigger?.query ?? null),
-    );
-  }, [activeSignature, activeTrigger?.query, filteredSuggestions]);
-
-  useEffect(() => {
-    setSelectedIndex((current) => {
-      if (filteredSuggestions.length === 0) {
-        return 0;
-      }
-      return Math.min(current, filteredSuggestions.length - 1);
-    });
-  }, [filteredSuggestions.length]);
-
-  useEffect(() => {
-    if (!disabled) {
-      return;
-    }
-
-    setActiveTrigger(null);
-    setSelectedIndex(0);
-    activeTokenRef.current = null;
-  }, [disabled]);
-
+// Bug 原因：常驻 Lexical listener 与 applySuggestion 共享组件作用域，连带保留旧 appCommands。
+// 触发器监听只接收编辑器与本地 trigger 状态，不持有会话命令回调。
+function useSlashTriggerListener(
+  editor: LexicalEditor,
+  disabled: boolean,
+  activeTokenRef: RefObject<ActivePromptInputTokenSnapshot | null>,
+  dismissedSignatureRef: RefObject<string | null>,
+  setActiveTrigger: Dispatch<SetStateAction<ActivePromptInputTrigger | null>>,
+) {
   useEffect(() => {
     return editor.registerUpdateListener(({ dirtyElements, dirtyLeaves, editorState, tags }) => {
       editorState.read(() => {
-        // Restoring a history entry containing / must not reopen the slash panel, or its
-        // COMMAND_PRIORITY_CRITICAL arrow-key handler eats the subsequent history navigation.
+        // 历史导航回填含 / 的历史条目时，不应重新打开 slash 面板，
+        // 否则面板以 COMMAND_PRIORITY_CRITICAL 注册方向键处理器，吞掉后续历史翻阅按键。
         if (!shouldSlashPanelProcessUpdate(tags)) {
           activeTokenRef.current = null;
           setActiveTrigger(null);
@@ -243,7 +146,133 @@ export function SlashCommandPlugin({
         });
       });
     });
-  }, [disabled, editor]);
+  }, [activeTokenRef, disabled, dismissedSignatureRef, editor, setActiveTrigger]);
+}
+
+export function SlashCommandPlugin({
+  workspacePath,
+  workspaceIdentity,
+  sessionId,
+  provider,
+  container,
+  disabled = false,
+  excludedCommandNames,
+  appCommands,
+}: SlashCommandPluginProps & { provider: ZCodeProvider }) {
+  const [editor] = useLexicalComposerContext();
+  const { intl, locale } = useZCodeIntl();
+  const [activeTrigger, setActiveTrigger] = useState<ActivePromptInputTrigger | null>(null);
+  // 远程 workspace 的 slashCommands 写在 workspaceIdentity 桶。
+  // 这里只按 workspacePath 读取会落到 path 桶，表现为 ZCode Agent 已收到 available_commands_update 但 / 面板为空。
+  const commands = useSlashCommands(workspacePath, workspaceIdentity);
+  const {
+    agents,
+    loading: subagentsLoading,
+    error: subagentsError,
+  } = useSubagents(workspacePath, provider, workspaceIdentity);
+  const {
+    skills,
+    loading: skillsLoading,
+    error: skillsError,
+  } = useSkills({
+    workspacePath,
+    workspaceIdentity,
+    sessionId: sessionId ?? null,
+    enabled: !disabled && activeTrigger?.trigger === "/",
+  });
+  const [selectedIndex, setSelectedIndex] = useState(0);
+  const dismissedSignatureRef = useRef<string | null>(null);
+  const activeSignatureRef = useRef<string | null>(null);
+  const activeTokenRef = useRef<ActivePromptInputTokenSnapshot | null>(null);
+  const commandSuggestions = useMemo(() => {
+    const excluded = new Set((excludedCommandNames ?? []).map(normalizeSlashCommandValue));
+    const recoveryNames = new Set(
+      appCommands?.filter((command) => command.recovery).map((command) => command.value),
+    );
+    const cliSuggestions = buildSlashSuggestions(commands).filter(
+      (item) => !excluded.has(item.value) && !recoveryNames.has(item.value),
+    );
+    // App 层命令追加在 CLI catalog 之后展示；CLI 已提供同名命令时以 CLI 为准，避免遮蔽。
+    const cliValues = new Set(cliSuggestions.map((item) => item.value));
+    const appSuggestions = buildAppSlashCommandSuggestions(appCommands ?? []).filter(
+      (item) => !cliValues.has(item.value) && !excluded.has(item.value),
+    );
+    return [...cliSuggestions, ...appSuggestions];
+  }, [appCommands, commands, excludedCommandNames]);
+  const subagentSuggestions = useMemo(() => buildSubagentSuggestions(agents), [agents]);
+  const skillSuggestions = useMemo(
+    () =>
+      buildSkillSuggestions(
+        filterSkillsForProvider(skills, provider).filter((skill) => skill.enabled),
+        locale,
+      ),
+    [locale, provider, skills],
+  );
+  const filteredCommandSuggestions = useMemo(
+    () => filterPromptInputSuggestions(commandSuggestions, activeTrigger?.query ?? null),
+    [commandSuggestions, activeTrigger?.query],
+  );
+  const filteredSubagentSuggestions = useMemo(
+    () => filterPromptInputSuggestions(subagentSuggestions, activeTrigger?.query ?? null),
+    [subagentSuggestions, activeTrigger?.query],
+  );
+  const filteredSkillSuggestions = useMemo(
+    () => filterPromptInputSuggestions(skillSuggestions, activeTrigger?.query ?? null),
+    [skillSuggestions, activeTrigger?.query],
+  );
+  const filteredSuggestions = useMemo(
+    () => [
+      ...filteredCommandSuggestions,
+      ...filteredSkillSuggestions,
+      ...filteredSubagentSuggestions,
+    ],
+    [filteredCommandSuggestions, filteredSkillSuggestions, filteredSubagentSuggestions],
+  );
+  const activeSignature = useMemo(
+    () => getPromptInputTriggerSignature(activeTrigger),
+    [activeTrigger],
+  );
+  const isOpen = !disabled && activeTrigger !== null;
+
+  useEffect(() => {
+    activeSignatureRef.current = activeSignature;
+  }, [activeSignature]);
+
+  useEffect(() => {
+    // 面板展示需要保留 commands/subagents 分组顺序，但键盘默认选中不能固定落在第一个分组。
+    // 例如 `/rev` 时 command 描述里的弱匹配可能排在 subagent 分组前面，导致无法默认选中最佳 subagent。
+    // 这里按统一的模糊评分选择全局最佳项，同时不改变面板的分组展示顺序。
+    setSelectedIndex(
+      getBestPromptInputSuggestionIndex(filteredSuggestions, activeTrigger?.query ?? null),
+    );
+  }, [activeSignature, activeTrigger?.query, filteredSuggestions]);
+
+  useEffect(() => {
+    setSelectedIndex((current) => {
+      if (filteredSuggestions.length === 0) {
+        return 0;
+      }
+      return Math.min(current, filteredSuggestions.length - 1);
+    });
+  }, [filteredSuggestions.length]);
+
+  useEffect(() => {
+    if (!disabled) {
+      return;
+    }
+
+    setActiveTrigger(null);
+    setSelectedIndex(0);
+    activeTokenRef.current = null;
+  }, [disabled]);
+
+  useSlashTriggerListener(
+    editor,
+    disabled,
+    activeTokenRef,
+    dismissedSignatureRef,
+    setActiveTrigger,
+  );
 
   const applySuggestion = useCallback(
     (suggestion: PromptInputSuggestionItem) => {
@@ -283,7 +312,7 @@ export function SlashCommandPlugin({
         );
 
         if (isAppCommand) {
-          // App-level commands run on select: strip the /xxx token from the input; no mention, no send.
+          // App 层命令"选中即执行"：只移除输入中的 `/xxx` token，不插入 mention、不发送。
           selectionState.selection.removeText();
           return;
         }
@@ -299,6 +328,8 @@ export function SlashCommandPlugin({
       setActiveTrigger(null);
       setSelectedIndex(0);
       if (isAppCommand) {
+        // 本地操作也要保留输入焦点；在执行回调前恢复，避免抢走回调新开的辅助对话焦点。
+        editor.focus();
         appCommands
           ?.find((command) => normalizeSlashCommandValue(command.value) === suggestion.value)
           ?.run();
@@ -393,9 +424,8 @@ export function SlashCommandPlugin({
         event?.preventDefault();
         event?.stopPropagation();
 
-        // If Esc-close remembers only the query, / and @ triggers with the same query suppress
-        // each other's panels. Remember a trigger+query signature and reopen only after the token
-        // really changes, avoiding an instant bounce-back after close.
+        // 如果 Esc 关闭后只记 query，不区分 `/` 和 `@`，两个触发器同名查询会互相把面板压住。
+        // 这里保存 trigger + query 组合签名，只有当前 token 真正变化后才重新打开，避免一关闭就立刻弹回。
         dismissedSignatureRef.current = activeSignatureRef.current;
         setActiveTrigger(null);
         setSelectedIndex(0);
@@ -456,6 +486,7 @@ export function SlashCommandPlugin({
       sections={panelSections}
       emptyText=""
       selectedIndex={selectedIndex}
+      selectionScope={activeSignature}
       hasActiveQuery={hasActiveQuery}
       onSelect={selectSuggestion}
     />,

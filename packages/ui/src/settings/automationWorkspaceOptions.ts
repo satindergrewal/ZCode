@@ -1,7 +1,8 @@
 import { resolveWorkspaceKey, type RemoteTarget, type WorkspacePurpose } from "@zcode/shared";
-import { isWorkspaceTab, isWorkspaceTabReadOnly, type WindowTabState } from "@/store/tabStore.js";
 
 export interface AutomationWorkspaceOption {
+  projectId?: string | null;
+  hostId?: string;
   workspacePath: string;
   workspaceIdentity?: string;
   remoteSessionId?: string;
@@ -11,9 +12,14 @@ export interface AutomationWorkspaceOption {
 }
 
 export function resolveAutomationWorkspaceSelectionKey(
-  workspace: Pick<AutomationWorkspaceOption, "workspacePath" | "workspaceIdentity">,
+  workspace: Pick<
+    AutomationWorkspaceOption,
+    "workspacePath" | "workspaceIdentity" | "projectId" | "hostId"
+  >,
 ): string {
-  return resolveWorkspaceKey(workspace);
+  return workspace.projectId
+    ? JSON.stringify([workspace.hostId ?? "local", workspace.projectId])
+    : resolveWorkspaceKey(workspace);
 }
 
 export function findAutomationWorkspaceOptionByKey(
@@ -24,13 +30,16 @@ export function findAutomationWorkspaceOptionByKey(
 }
 
 /**
- * The create form's project choice may only land on currently valid candidates.
- * Keep a still-valid choice across candidate changes; else fall back to the valid default, first valid, or null.
+ * 新建表单的项目选择只能落在当前有效候选中。
+ * 候选变化时保留仍有效的选择，否则依次回落到有效默认项目、首个有效项目或 null。
  */
 export function reconcileAutomationWorkspaceSelectionKey(
   options: readonly AutomationWorkspaceOption[],
   currentWorkspaceKey: string | null,
-  preferredWorkspace?: Pick<AutomationWorkspaceOption, "workspacePath" | "workspaceIdentity">,
+  preferredWorkspace?: Pick<
+    AutomationWorkspaceOption,
+    "workspacePath" | "workspaceIdentity" | "projectId" | "hostId"
+  >,
 ): string | null {
   const current = findAutomationWorkspaceOptionByKey(options, currentWorkspaceKey);
   if (current) return resolveAutomationWorkspaceSelectionKey(current);
@@ -43,41 +52,4 @@ export function reconcileAutomationWorkspaceSelectionKey(
 
   const first = options[0];
   return first ? resolveAutomationWorkspaceSelectionKey(first) : null;
-}
-
-function workspaceLabelFromPath(path: string): string {
-  return path.replace(/\\/g, "/").split("/").filter(Boolean).pop() ?? path;
-}
-
-/**
- * Build pure project candidates for boundaries that disallow project-less sessions.
- * The single no-project session target shown by the scheduled form is merged in explicitly by useAutomationProjectOptions;
- * recentProjects, conversation backings and dead dirs never mix in here as plain projects.
- */
-export function buildAutomationWorkspaceOptions(
-  tabs: readonly WindowTabState[],
-): AutomationWorkspaceOption[] {
-  const byKey = new Map<string, AutomationWorkspaceOption>();
-  for (const tab of tabs) {
-    if (
-      !isWorkspaceTab(tab) ||
-      tab.workspacePurpose === "conversation" ||
-      isWorkspaceTabReadOnly(tab)
-    ) {
-      continue;
-    }
-    const key = resolveWorkspaceKey({
-      workspacePath: tab.workspacePath,
-      workspaceIdentity: tab.workspaceIdentity,
-    });
-    if (byKey.has(key)) continue;
-    byKey.set(key, {
-      workspacePath: tab.workspacePath,
-      ...(tab.workspaceIdentity ? { workspaceIdentity: tab.workspaceIdentity } : {}),
-      ...(tab.remoteSessionId ? { remoteSessionId: tab.remoteSessionId } : {}),
-      ...(tab.remoteTarget ? { remoteTarget: tab.remoteTarget } : {}),
-      label: tab.label || workspaceLabelFromPath(tab.workspacePath),
-    });
-  }
-  return [...byKey.values()];
 }

@@ -1,17 +1,24 @@
 /**
- * Lightweight toast notifications.
+ * 轻量 toast 提示
  *
- * No third-party dependency: renders through a React portal into body, auto-dismisses
- * after 3s.
- * Usage: `import { toast } from "@/components/ui/toast.js"; toast("message");`
+ * 不引入第三方库，用 React portal 渲染到 body，3 秒自动消失。
+ * 调用方式：`import { toast } from "@/components/ui/toast.js"; toast("message");`
  */
 import { createRoot } from "react-dom/client";
 import { useEffect, useState } from "react";
-import { Info, TriangleAlert, X } from "lucide-react";
+import { CircleCheck, Info, LoaderCircle, TriangleAlert, X } from "lucide-react";
 import { cn } from "@/components/lib/utils.js";
+import { Progress } from "@/components/ui/progress.js";
 
 export type ToastPosition = "top-center" | "top-right" | "bottom-left" | "bottom-center";
-type ToastVariant = "default" | "update" | "info" | "warning";
+type ToastVariant = "default" | "update" | "source-server-update" | "info" | "warning" | "success";
+
+/** 长耗时操作的进度：value 取 0..1，label 为进度条下方的数量说明。只在 notice 样式中渲染。 */
+export interface ToastProgress {
+  value: number;
+  label: string;
+  tone?: "destructive";
+}
 
 export interface ToastOptions {
   durationMs?: number;
@@ -22,8 +29,9 @@ export interface ToastOptions {
   dismissible?: boolean;
   dismissLabel?: string;
   anchorId?: string;
-  /** Stable key per target+action; a new result replaces the old and sinks to the stack bottom. */
+  /** 同一业务目标与动作的稳定键；新结果替换旧结果并移到栈底。 */
   dedupeKey?: string;
+  progress?: ToastProgress;
 }
 
 export interface ToastItem {
@@ -38,6 +46,7 @@ export interface ToastItem {
   dismissLabel?: string;
   anchorId?: string;
   dedupeKey?: string;
+  progress?: ToastProgress;
 }
 
 export function upsertToastItem(items: readonly ToastItem[], item: ToastItem): ToastItem[] {
@@ -95,8 +104,7 @@ function ToastContainer() {
         dismissedBeforeMountToastIds.delete(item.id);
         return;
       }
-      // Pre-mount updates and existing dedupe must land together; a merge into a shared
-      // toast must not stack the same action twice.
+      // 挂载前的进度更新和既有去重必须同时生效，不能合入分享提示后又堆叠同一操作。
       setItems((prev) =>
         upsertToastItem(prev, pendingUpdate ? { ...item, ...pendingUpdate } : item),
       );
@@ -133,25 +141,25 @@ function ToastContainer() {
 
   return (
     <>
-      {/* Top center */}
+      {/* 顶部居中 */}
       <div className={resolveToastStackClassName("top-center")}>
         {topCenterItems.map((item) => (
           <ToastMessage key={item.id} item={item} onDone={handleRemove} />
         ))}
       </div>
-      {/* Top right: actionable notices tied to form state. */}
+      {/* 右上角：与表单状态相关的可操作提示。 */}
       <div className={resolveToastStackClassName("top-right")}>
         {topRightItems.map((item) => (
           <ToastMessage key={item.id} item={item} onDone={handleRemove} />
         ))}
       </div>
-      {/* Bottom left */}
+      {/* 左下角 */}
       <div className={resolveToastStackClassName("bottom-left")}>
         {bottomLeftItems.map((item) => (
           <ToastMessage key={item.id} item={item} onDone={handleRemove} isBottom />
         ))}
       </div>
-      {/* Bottom center: save/connectivity results pin to the window bottom, not scrolling with settings content. */}
+      {/* 底部居中：保存和连通性等操作结果固定在窗口底部，不随设置内容滚动。 */}
       <div className={resolveToastStackClassName("bottom-center")}>
         {bottomCenterItems.map((item) => (
           <ToastMessage key={item.id} item={item} onDone={handleRemove} isBottom />
@@ -243,7 +251,7 @@ function ToastMessage({
   const [visible, setVisible] = useState(false);
 
   useEffect(() => {
-    // Trigger the enter animation
+    // 触发进入动画
     requestAnimationFrame(() => setVisible(true));
 
     if (!Number.isFinite(item.durationMs) || item.durationMs <= 0) {
@@ -252,12 +260,12 @@ function ToastMessage({
 
     const timer = setTimeout(() => {
       setVisible(false);
-      // Remove once the exit animation ends
+      // 等退出动画结束后移除
       setTimeout(() => onDone(item.id), TOAST_TRANSITION_DURATION_MS);
     }, item.durationMs);
 
     return () => clearTimeout(timer);
-    // In-flight toasts use duration=0; on terminal state, update the duration to restart auto-dismiss.
+    // 持续中的 Toast 使用 duration=0；切换到终态时更新 duration，重新启动自动消失计时器。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [item.durationMs]);
 
@@ -304,7 +312,9 @@ export function ToastMessageView({
   onDismiss?: () => void;
 }) {
   const isUpdate = item.variant === "update";
-  const isNotice = item.variant === "info" || item.variant === "warning";
+  const isSourceServerUpdate = item.variant === "source-server-update";
+  const isNotice =
+    item.variant === "info" || item.variant === "warning" || item.variant === "success";
   const isTopRight = item.position === "top-right";
   const [fallbackTitle, ...fallbackBodyLines] = item.message.split("\n");
   const displayTitle = title ?? fallbackTitle;
@@ -314,12 +324,14 @@ export function ToastMessageView({
     <div
       className={cn(
         "rounded-2xl border bg-toast/60 text-ui-base shadow-lg backdrop-blur-xl transition-[transform,opacity] duration-200 ease-[cubic-bezier(0.77,0,0.175,1)] motion-reduce:transform-none motion-reduce:transition-opacity",
-        isUpdate
-          ? "origin-bottom-left w-[min(300px,calc(100vw-1rem))] max-w-[min(300px,calc(100vw-1rem))] border-popover-border text-foreground shadow-lg"
-          : isNotice
-            ? "w-[min(536px,calc(100vw-2rem))] border-border text-foreground"
-            : "border-border px-4 py-3 text-foreground whitespace-pre-line",
-        // Top-right toasts reused the top-center vertical scale, which cannot express entering from the right.
+        isSourceServerUpdate
+          ? "w-[min(480px,calc(100vw-2rem))] border-popover-border text-foreground"
+          : isUpdate
+            ? "origin-bottom-left w-[min(300px,calc(100vw-1rem))] max-w-[min(300px,calc(100vw-1rem))] border-popover-border text-foreground shadow-lg"
+            : isNotice
+              ? "w-[min(536px,calc(100vw-2rem))] border-border text-foreground"
+              : "border-border px-4 py-3 text-foreground whitespace-pre-line",
+        // Bug 原因：右上角 Toast 曾复用顶部居中的纵向缩放动画，无法表达其从右侧进入的空间关系。
         isTopRight
           ? visible
             ? "translate-x-0 opacity-100"
@@ -333,7 +345,43 @@ export function ToastMessageView({
               : "-translate-y-1 scale-[0.98] opacity-0",
       )}
     >
-      {isUpdate ? (
+      {isSourceServerUpdate ? (
+        <div className="flex min-w-0 items-start gap-3 px-4 py-3">
+          <span
+            className="mt-1.5 size-2 shrink-0 rounded-full bg-primary ring-4 ring-accent"
+            aria-hidden="true"
+          />
+          <div className="min-w-0 flex-1">
+            <div className="break-words text-ui-base font-medium leading-5 text-foreground">
+              {displayTitle}
+            </div>
+            {displayBody ? (
+              <div className="mt-1 whitespace-pre-line break-words text-ui-sm leading-5 text-foreground-subtle">
+                {displayBody}
+              </div>
+            ) : null}
+          </div>
+          {item.actionLabel ? (
+            <button
+              type="button"
+              onClick={onAction ?? item.onAction}
+              className="h-8 shrink-0 whitespace-nowrap rounded-md bg-primary px-3 text-ui-base font-medium text-primary-foreground transition-colors hover:bg-primary/90"
+            >
+              {item.actionLabel}
+            </button>
+          ) : null}
+          {item.dismissible ? (
+            <button
+              type="button"
+              onClick={onDismiss}
+              aria-label={item.dismissLabel ?? "Close"}
+              className="flex size-7 shrink-0 items-center justify-center rounded-md text-foreground-subtle hover:bg-hover hover:text-foreground"
+            >
+              <X className="size-3.5" aria-hidden="true" />
+            </button>
+          ) : null}
+        </div>
+      ) : isUpdate ? (
         <div className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 px-2.5 py-2">
           <span
             className="size-2 shrink-0 rounded-full bg-primary/80 ring-4 ring-accent"
@@ -358,34 +406,60 @@ export function ToastMessageView({
           ) : null}
         </div>
       ) : isNotice ? (
-        // A fixed min-height pads beyond the 12px content inset, adding vertical whitespace.
+        // 固定最小高度会在 12px 内容 padding 之外继续补高，产生额外上下留白。
         <div className="flex min-w-0 items-center gap-4 px-4">
-          {item.variant === "warning" ? (
+          {item.progress ? (
+            <LoaderCircle
+              className="size-4 shrink-0 animate-spin text-foreground-subtle"
+              aria-hidden="true"
+            />
+          ) : item.variant === "warning" ? (
             <TriangleAlert className="size-4 shrink-0 text-warning" aria-hidden="true" />
+          ) : item.variant === "success" ? (
+            <CircleCheck className="size-4 shrink-0 text-foreground-subtle" aria-hidden="true" />
           ) : (
             <Info className="size-4 shrink-0 text-foreground-subtle" aria-hidden="true" />
           )}
-          <div className="flex min-w-0 flex-[1_0_0] items-start gap-4 py-3 text-sm">
-            <div className="min-w-0 flex-1 leading-5">
-              <div className="text-foreground">{displayTitle}</div>
-              {displayBody ? (
-                <div className="mt-0.5 whitespace-pre-line text-foreground-subtle">
-                  {displayBody}
-                </div>
+          {item.progress ? (
+            <div
+              data-testid="toast-progress"
+              className="flex min-w-0 flex-[1_0_0] flex-col gap-1.5 py-3 text-sm"
+            >
+              <span className="truncate text-foreground">{displayTitle}</span>
+              <Progress
+                value={Math.round(Math.min(Math.max(item.progress.value, 0), 1) * 100)}
+                className="bg-surface-hover"
+                indicatorClassName={
+                  item.progress.tone === "destructive" ? "bg-destructive" : "bg-foreground-subtle"
+                }
+              />
+              <span className="text-ui-sm tabular-nums text-foreground-subtle">
+                {item.progress.label}
+              </span>
+            </div>
+          ) : (
+            <div className="flex min-w-0 flex-[1_0_0] items-start gap-4 py-3 text-sm">
+              <div className="min-w-0 flex-1 leading-5">
+                <div className="text-foreground">{displayTitle}</div>
+                {displayBody ? (
+                  <div className="mt-0.5 whitespace-pre-line text-foreground-subtle">
+                    {displayBody}
+                  </div>
+                ) : null}
+              </div>
+              {/* Toast 继承可缩放 UI 字号，固定 18px 行高会在大字号下压缩操作文案。*/}
+              {item.actionLabel ? (
+                <button
+                  type="button"
+                  onClick={onAction ?? item.onAction}
+                  // 长团队名等具体目标不能把窄屏 Toast 撑出视口；保留完整名称并允许换行。
+                  className="max-w-1/2 self-center shrink-0 whitespace-normal break-words text-left font-medium leading-snug text-foreground underline underline-offset-2 hover:text-foreground-subtle"
+                >
+                  {item.actionLabel}
+                </button>
               ) : null}
             </div>
-            {/* Toasts inherit scalable UI type; a fixed 18px line-height crushes actions at larger sizes.*/}
-            {item.actionLabel ? (
-              <button
-                type="button"
-                onClick={onAction ?? item.onAction}
-                // Long targets must not push narrow-viewport toasts out of bounds; keep the full name, allow wrapping.
-                className="max-w-1/2 self-center shrink-0 whitespace-normal break-words text-left font-medium leading-snug text-foreground underline underline-offset-2 hover:text-foreground-subtle"
-              >
-                {item.actionLabel}
-              </button>
-            ) : null}
-          </div>
+          )}
           {item.dismissible ? (
             <button
               type="button"
@@ -406,8 +480,8 @@ export function ToastMessageView({
 
 export function toast(message: string, options?: ToastOptions): number {
   ensureHost();
-  // ensureHost is synchronous, but addToast only exists after the next React commit;
-  // requestAnimationFrame guarantees the container is mounted.
+  // ensureHost 是同步的，但 addToast 在下一帧 React 渲染后才可用
+  // 用 requestAnimationFrame 保证 container 已挂载
   const id = nextId++;
   pendingToastIds.add(id);
   const durationMs = options?.durationMs ?? DEFAULT_TOAST_DURATION_MS;
@@ -419,6 +493,7 @@ export function toast(message: string, options?: ToastOptions): number {
   const dismissLabel = options?.dismissLabel;
   const anchorId = options?.anchorId;
   const dedupeKey = options?.dedupeKey;
+  const progress = options?.progress;
   const tryAdd = () => {
     if (addToast) {
       const item: ToastItem = {
@@ -433,6 +508,7 @@ export function toast(message: string, options?: ToastOptions): number {
         dismissLabel,
         anchorId,
         dedupeKey,
+        ...(progress ? { progress } : {}),
       };
       const pendingUpdate = pendingToastUpdates.get(id);
       pendingToastUpdates.delete(id);
@@ -446,7 +522,7 @@ export function toast(message: string, options?: ToastOptions): number {
   return id;
 }
 
-/** Update an existing toast; folds one long operation's phase changes into a single notice. */
+/** 更新已有 Toast，适合把同一长耗时操作的阶段变化收敛到一个提示中。 */
 export function updateToast(id: number, patch: ToastUpdate): void {
   if (pendingToastIds.has(id)) {
     pendingToastUpdates.set(id, {

@@ -77,9 +77,6 @@ describe("Hook runner lifecycle", () => {
     expect(new Set(events.map((event) => lifecyclePayload(event)?.hookInvocationId)).size).toBe(1);
     expect(events.map((event) => lifecyclePayload(event)?.hookCount)).toEqual([2, 2, 2, 2]);
     expect(events.map((event) => lifecyclePayload(event)?.hookIndex)).toEqual([0, 0, 1, 1]);
-    expect(events.filter((event) => event.type === SessionEventType.HookRunBlocked)).toHaveLength(
-      1,
-    );
     expect(
       lifecyclePayload(events.find((event) => event.type === SessionEventType.HookRunBlocked))
         ?.blockReason,
@@ -243,7 +240,8 @@ describe("Hook runner lifecycle", () => {
                 {
                   type: "process",
                   command: "${ZCODE_PLUGIN_ROOT}/hooks/check.mjs",
-                  args: ["--token", "secret-value"],
+                  // 带空格的值：参数先逐个加引号再脱敏，整段遮住，不会只遮第一个词。
+                  args: ["--token", "secret value"],
                   timeoutMs: 5_000,
                   statusMessage: "Checking policy",
                   plugin: {

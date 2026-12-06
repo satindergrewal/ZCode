@@ -1,4 +1,4 @@
-import { BUILTIN_ZCODE_SLASH_COMMAND_HELP_ENTRIES, type ZCodeSlashCommand } from "@zcode/shared";
+import { BUILTIN_ZCODE_SLASH_COMMAND_HELP_ENTRIES } from "@zcode/shared";
 
 /**
  * The app `/` panel and plus menu render in this order (the UI keeps no ordering allowlist). `workflow` follows `goal`: both are
@@ -28,6 +28,8 @@ export const APP_PROTOCOL_APP_ONLY_BUILTIN_SLASH_COMMANDS = [
   },
 ] as const satisfies readonly ZCodeSlashCommand[];
 
+// Plan is handled by a Composer-local operation in v4; the name stays reserved so a custom
+// command cannot take over that entry.
 const EXTRA_RESERVED_SLASH_COMMAND_NAMES = ["compress", "plan"] as const;
 
 const RESERVED_SLASH_COMMAND_NAMES = new Set(

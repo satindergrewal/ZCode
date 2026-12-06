@@ -3,38 +3,34 @@ import {
   TID_V4_PANE_WORKSPACE_BADGE,
   TID_V4_SESSION_TITLE,
   TID_V4_SPLIT_CLOSE,
-} from "@zcode/shared";
+} from "@zcode/shared/test-ids";
 import { XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { runUserAction } from "@/lib/userActionTelemetry.js";
 
-/** Ownership badge across workspace panes (future cross-workspace-session origin badges extend here). */
+/** 跨 workspace pane 的归属徽标（未来跨 workspace session 的多路径徽标在此扩展）。 */
 export interface PaneWorkspaceBadge {
-  /** Display name (workspacePath basename). */
+  /** 展示名（workspacePath basename）。 */
   label: string;
-  /** Full path (tooltip). */
+  /** 完整路径（tooltip）。 */
   workspacePath: string;
-  /** Remote workspace (SSH/WSL/Docker) marker. */
+  /** 远程 workspace（SSH/WSL/Docker）标识。 */
   remote: boolean;
 }
 
 export interface ConversationHeaderProps {
-  /** meta.title; test/observability projection only, never renders a placeholder header. */
+  /** meta.title；仅作为测试/可观测投影，不渲染占位 header。 */
   title: string;
-  /** Split a new draft pane to the right (host withholds at the leaf limit). */
-  onSplitRight?: () => void;
-  /** Split a new draft pane downward. */
-  onSplitDown?: () => void;
-  /** Close this pane (sent for non-primary panes only; closing a pane never stops the session). */
+  /** 关闭本窗格（仅非 primary pane 下发；关 pane ≠ 停 session）。 */
   onClosePane?: () => void;
-  /** Cross-workspace ownership badge (sent when the pane workspace differs from the shell workspace). */
+  /** 跨 workspace pane 的归属徽标（pane workspace ≠ shell 当前 workspace 时下发）。 */
   workspaceBadge?: PaneWorkspaceBadge;
 }
 
 /**
- * Pane chrome: no layout height; the split/close entries float top-right.
- * Keeps the title data node for E2E projection reads, without restoring the old header bar.
+ * pane chrome：不占布局高度，只悬浮 workspace 徽标与关闭入口（拆分入口已下线）。
+ * 保留 title data 节点，供 E2E 读取投影但不恢复旧横条。
  */
 function ConversationHeaderImpl({ title, onClosePane, workspaceBadge }: ConversationHeaderProps) {
   const { intl } = useZCodeIntl();
@@ -61,35 +57,6 @@ function ConversationHeaderImpl({ title, onClosePane, workspaceBadge }: Conversa
               ) : null}
             </span>
           ) : null}
-          {/* 2026-07-13 产品侧暂时下线 pane chrome 拆分入口；保留回调接口与底层能力，便于后续恢复。 */}
-          {/* {onSplitRight ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="icon-md"
-              data-testid={TID_V4_SPLIT_OPEN}
-              onClick={onSplitRight}
-              title={intl.formatMessage({ id: "v4Pane.splitRightTitle" })}
-              aria-label={intl.formatMessage({ id: "v4Pane.splitRight" })}
-              className="pointer-events-auto bg-[var(--color-popover)] shadow-md"
-            >
-              <SquareSplitHorizontalIcon className="size-4" />
-            </Button>
-          ) : null} */}
-          {/* {onSplitDown ? (
-            <Button
-              type="button"
-              variant="outline"
-              size="icon-md"
-              data-testid={TID_V4_SPLIT_DOWN}
-              onClick={onSplitDown}
-              title={intl.formatMessage({ id: "v4Pane.splitDownTitle" })}
-              aria-label={intl.formatMessage({ id: "v4Pane.splitDown" })}
-              className="pointer-events-auto bg-[var(--color-popover)] shadow-md"
-            >
-              <SquareSplitVerticalIcon className="size-4" />
-            </Button>
-          ) : null} */}
           {onClosePane ? (
             <Button
               type="button"

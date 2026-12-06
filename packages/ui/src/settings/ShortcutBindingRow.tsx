@@ -7,46 +7,48 @@ import { formatShortcutBindingLabelParts } from "@/shortcuts/label.js";
 
 export interface RecordingState {
   commandId: ShortcutCommandId;
-  // Recording mode: replace = replace one binding (bindingIndex into existing, null = unassigned records first); add = append.
+  /** 录制模式：replace = 替换某条绑定（bindingIndex 指向现有条，null = 未分配录第一条）；add = 给命令追加一条。 */
   mode: "replace" | "add";
-  // Target index in replace mode; null in add mode.
+  /** replace 模式的目标下标；add 模式为 null。 */
   bindingIndex: number | null;
-  // Live preview label while recording; null until a full chord.
+  /** 录制中的实时预览 label；null 表示尚无完整组合。 */
   preview: string | null;
-  // Conflict/invalid hint (post-i18n), shown in red.
+  /** 冲突 / 无效提示（i18n 后文案），标红展示。 */
   error: string | null;
-  // Pending binding when occupied by another app command; confirmed takeover via bind-anyway (system-reserved keys get no confirm).
+  /** 被其他 app 命令占用时的待确认绑定；「仍要绑定」二次确认后抢绑（系统保留键不给确认入口）。 */
   conflictBinding: string | null;
 }
 
 interface ShortcutBindingRowProps {
   entry: ShortcutCommandEntry;
-  // Localized command name (formatted by the parent).
+  /** i18n 后的命令名（主组件统一格式化后传入）。 */
   commandLabel: string;
   bindings: readonly string[];
-  // Whether a user override exists (true tints keycaps brand-color as customized).
+  /** 该命令是否存在用户覆盖条目（true 时键帽用品牌色标出自定义）。 */
   isOverridden: boolean;
+  saving?: boolean;
   isRecording: boolean;
   recording: RecordingState | null;
-  // Web menu-channel command: recording entry disabled (default key consumed by the root fallback listener).
+  /** Web 端 menu 通道命令：录制入口置灰（默认键被根级回退监听固定消费）。 */
   menuChannelUnavailable: boolean;
-  // Replace one binding (index into the effective list; null = unassigned records first).
+  /** 替换某条绑定（index = 生效列表下标；null = 未分配录第一条）。 */
   onRecord: (bindingIndex: number | null) => void;
   onSteal: (binding: string) => void;
-  // Clear all bindings = unassigned (explicit empty array, no default fallback).
+  /** 清空全部绑定 = 未分配（显式空数组，不回退默认）。 */
   onClearAll: () => void;
 }
 
 /**
- // The shortcuts page's command row: the left column holds the name centered across all bindings, the right column
- // lists them, one per row: per-key keycaps plus a pencil (click to re-record that binding); recording embeds at the
- // binding's position. No add/delete yet (replace only); the action column is the clear-all trash.
+ * 快捷键设置页的命令行：左列命令名跨全部绑定垂直居中，右列是该命令的
+ * 绑定列表——每条一行：逐键键帽 + 铅笔（点击即替换该条录制）；录制态内嵌在对应
+ * 条目位置。暂不支持新增/删除绑定（仅替换），操作列为「清空全部」垃圾桶。
  */
 export function ShortcutBindingRow({
   entry,
   commandLabel,
   bindings,
   isOverridden,
+  saving = false,
   isRecording,
   recording,
   menuChannelUnavailable,
@@ -57,21 +59,21 @@ export function ShortcutBindingRow({
   const { intl } = useZCodeIntl();
   const conflictBinding = isRecording ? recording?.conflictBinding : null;
 
-  // Inline recording block at the replaced/appended slot (the preview kbd takes focus)
+  // 录制内嵌块：出现在被替换条目 / 追加条目的位置（预览 kbd 抢占焦点）
   function renderRecorder() {
     return (
-      <span className="flex min-w-0 flex-col gap-1">
-        <span className="flex items-center gap-2">
+      <span className="flex min-w-0 max-w-full flex-col gap-1 break-words">
+        <span className="flex min-w-0 flex-wrap items-center gap-2">
           <Keyboard className="size-4 text-foreground-subtle" />
           <kbd
             ref={(el) => {
-              // Recording grabs focus at start: pull it out of editable elements (e.g. the search box above),
-              // else IMEs swallow Shift+letter into composition and the recorder gets only
-              // isComposing/229 noise, reading as cannot-recognize-Shift-chords.
+              // 录制开始即抢占焦点：把焦点从可编辑元素（如上方搜索框）里拉出来，
+              // 否则中文 IME 会把 Shift+字母吞成组合输入，录制器只能收到
+              // isComposing/229 噪声事件，看起来就是「识别不了 Shift 组合」。
               el?.focus();
             }}
             tabIndex={-1}
-            className="w-fit rounded-md bg-surface px-2 py-1 font-mono text-ui-sm outline-none"
+            className="max-w-full rounded-md bg-surface px-2 py-1 font-mono text-ui-sm outline-none"
           >
             {recording?.preview ?? intl.formatMessage({ id: "settings.shortcuts.recording" })}
           </kbd>
@@ -90,6 +92,7 @@ export function ShortcutBindingRow({
         )}
         {conflictBinding ? (
           <Button
+            disabled={saving}
             variant="outline"
             size="xs"
             className="w-fit"
@@ -104,18 +107,18 @@ export function ShortcutBindingRow({
   }
 
   /**
-   // One binding row: per-key keycaps (shadcn Kbd style, h-5/min-w-5 centered, symbols and letters sized alike) plus
-   // a pencil (click keycap or pencil to replace). The keycap overrides text color only (custom = brand), never bg:
-   // bg-inherit via cn's tailwind-merge would override Kbd's bg-muted with a transparent ancestor chain,
-   // and the chip's surface vanishes.
+   * 单条绑定行：逐键键帽（复用共享快捷键徽标，h-4/min-w-4 居中，符号与字母尺寸一致）+
+   * 铅笔（点击键帽或铅笔即替换该条）。键帽只覆盖文字色（自定义 = 品牌色），不传 bg：
+   * bg-inherit 会覆盖共享徽标底色，且祖先链全透明，
+   * 芯片底色会消失。
    */
   function renderBinding(binding: string, index: number) {
     return (
-      <span key={binding} className="flex items-center gap-1.5">
+      <span key={binding} className="flex min-w-0 max-w-full items-center gap-1.5">
         <button
           type="button"
-          disabled={menuChannelUnavailable}
-          className="w-fit rounded-lg px-0 py-1 text-left focus-visible:outline-2 focus-visible:outline-offset-4 disabled:cursor-not-allowed disabled:opacity-60"
+          disabled={saving || menuChannelUnavailable}
+          className="min-w-0 rounded-lg px-0 py-1 text-left focus-visible:outline-2 focus-visible:outline-offset-4 disabled:cursor-not-allowed disabled:opacity-60"
           aria-label={intl.formatMessage(
             { id: "settings.shortcuts.rebindAria" },
             { command: commandLabel },
@@ -123,7 +126,7 @@ export function ShortcutBindingRow({
           data-testid={`settings-shortcut-bind-${entry.id}-${index}`}
           onClick={() => onRecord(index)}
         >
-          <KbdGroup>
+          <KbdGroup className="flex-wrap">
             {formatShortcutBindingLabelParts(binding).map((part, partIndex) => (
               <Kbd key={`${part}-${partIndex}`} className={isOverridden ? "text-brand" : undefined}>
                 {part}
@@ -134,7 +137,7 @@ export function ShortcutBindingRow({
         <Button
           variant="ghost"
           size="icon-sm"
-          disabled={menuChannelUnavailable}
+          disabled={saving || menuChannelUnavailable}
           aria-label={intl.formatMessage(
             { id: "settings.shortcuts.rebindAria" },
             { command: commandLabel },
@@ -150,27 +153,28 @@ export function ShortcutBindingRow({
 
   return (
     <div
-      className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_80px_72px] items-center border-t border-border px-4 py-3 text-ui-base"
+      // 原因：固定四列在窄屏挤压键位并裁切操作；窄屏分两行，键帽和提示允许换行。
+      className="grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 gap-y-2 border-t border-border px-4 py-3 text-ui-base first:border-t-0 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_80px_40px] sm:gap-x-0"
       data-testid={`settings-shortcut-row-${entry.id}`}
     >
-      <span className="flex min-w-0 items-center">
-        <span className="truncate">{commandLabel}</span>
+      <span className="order-1 flex min-w-0 items-center">
+        <span className="break-words">{commandLabel}</span>
       </span>
-      <span className="flex min-w-0 flex-col items-start gap-1.5">
+      <span className="order-3 flex min-w-0 flex-col items-start gap-1.5 sm:order-2">
         {bindings.map((binding, index) =>
           isRecording && recording?.mode === "replace" && recording.bindingIndex === index
             ? renderRecorder()
             : renderBinding(binding, index),
         )}
-        {/* Unassigned commands record the first slot: with no bindings the recording state fills the keycap cell */}
+        {/* 未分配命令录第一条：bindings 为空时录制态占满键位单元格 */}
         {isRecording && recording?.mode === "replace" && recording?.bindingIndex === null
           ? renderRecorder()
           : null}
         {bindings.length === 0 && !isRecording ? (
           <button
             type="button"
-            disabled={menuChannelUnavailable}
-            className="w-fit rounded-lg px-0 py-1 text-left focus-visible:outline-2 focus-visible:outline-offset-4 disabled:cursor-not-allowed disabled:opacity-60"
+            disabled={saving || menuChannelUnavailable}
+            className="min-w-0 rounded-lg px-0 py-1 text-left focus-visible:outline-2 focus-visible:outline-offset-4 disabled:cursor-not-allowed disabled:opacity-60"
             aria-label={intl.formatMessage(
               { id: "settings.shortcuts.rebindAria" },
               { command: commandLabel },
@@ -182,9 +186,9 @@ export function ShortcutBindingRow({
           </button>
         ) : null}
       </span>
-      {/* Scope in its own column: global = everywhere; composer = chat input only */}
+      {/* 作用域独立成列：global = 全局生效；composer = 仅聊天输入框内生效 */}
       <span
-        className="text-ui-sm text-foreground-subtle"
+        className="order-2 text-ui-sm text-foreground-subtle sm:order-3"
         data-testid={`settings-shortcut-scope-${entry.id}`}
       >
         {entry.scope === "composer"
@@ -192,19 +196,20 @@ export function ShortcutBindingRow({
           : intl.formatMessage({ id: "settings.shortcuts.scopeGlobal" })}
       </span>
       <Button
+        className="order-4 justify-self-end sm:justify-self-start"
         variant="ghost"
-        size="icon"
+        size="icon-sm"
         aria-label={intl.formatMessage(
           { id: "settings.shortcuts.clearAria" },
           { command: commandLabel },
         )}
-        // Web menu-channel commands disable recording too: the default key is consumed by the root fallback listener,
-        // so clearing to unassigned would not really disable it, a split shows-unassigned-yet-fires state.
-        disabled={menuChannelUnavailable || bindings.length === 0}
+        // Web 端 menu 通道命令与录制入口同置灰：其默认键被根级回退监听固定消费，
+        // 清除成未分配也不会真的失效，放行会产出「显示未分配却仍触发」的分裂状态
+        disabled={saving || menuChannelUnavailable || bindings.length === 0}
         onClick={onClearAll}
         data-testid={`settings-shortcut-clear-${entry.id}`}
       >
-        <Trash2 className="size-4" />
+        <Trash2 className="size-3.5" />
       </Button>
     </div>
   );

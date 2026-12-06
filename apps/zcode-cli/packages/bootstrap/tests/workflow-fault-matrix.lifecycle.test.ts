@@ -94,14 +94,12 @@ describe("fault matrix · B15 flip — provider 停下后 resume 从断点续跑
         ).length;
         const requestsBefore = server.requests.length;
         const asks = FAULT_MATRIX_SHAPES[cell.shape].asks;
-        expect(completedBefore).toBeGreaterThanOrEqual(0);
         expect(completedBefore).toBeLessThan(asks);
 
         // 翻转 → resume。
         server.setProgram(healthy());
         // resume 是端口上的可选能力；本装配的 service 恒有它，缺席即装配错了。
         const resume = harness.service.resume;
-        expect(resume).toBeDefined();
         const resumed = await resume!(runId);
         expect(resumed).toMatchObject({ ok: true, runId });
         await waitFor(
@@ -285,6 +283,17 @@ describe("fault matrix · B18 close — 宿主关闭停下自己拥有的 run，
 
         const settledAt = first.settledAt(runId);
         expect(settledAt).toBeDefined();
+        // 2) close 之后零事件、零新请求。服务端可能在 close 返回后才收到此前已发出且
+        // 已取消的报文；到达计数不是启动计数，不能据此误判仍在重试。
+        const eventsAtClose = first.runEvents.length;
+        const requestsStartedAtClose = statusCount(first.statusEvents, "model_request_started");
+        expect(requestsStartedAtClose).toBeGreaterThan(0);
+        await pause(POST_SETTLE_GRACE_MS);
+        expect(first.runEvents.length).toBe(eventsAtClose);
+        expect(statusCount(first.statusEvents, "model_request_started")).toBe(
+          requestsStartedAtClose,
+        );
+        // 等观察窗口结束再核对迟到请求与取消回声，避免在报文到达前空验不变量。
         assertCommonInvariants(
           {
             runId,
@@ -297,12 +306,6 @@ describe("fault matrix · B18 close — 宿主关闭停下自己拥有的 run，
           { status: "stopped", stopReason: "interrupted", server },
         );
 
-        // 2) 关闭之后零事件、零请求：退避定时器全被撤，没有落后的进度事件。
-        const eventsAtClose = first.runEvents.length;
-        const requestsAtClose = server.requests.length;
-        await pause(POST_SETTLE_GRACE_MS);
-        expect(first.runEvents.length).toBe(eventsAtClose);
-        expect(server.requests.length).toBe(requestsAtClose);
         // 关闭之后的 launch 是接线错误，不是业务拒绝。
         await expect(first.service.resume!(runId)).rejects.toThrow(/service is closed/);
       } finally {
@@ -318,7 +321,6 @@ describe("fault matrix · B18 close — 宿主关闭停下自己拥有的 run，
       });
       try {
         const resume = second.service.resume;
-        expect(resume).toBeDefined();
         expect(await resume!(runId)).toMatchObject({ ok: true, runId });
         await waitFor(
           () => settledEvents(second, runId).length >= 1,

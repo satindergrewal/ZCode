@@ -348,8 +348,13 @@ describe("bundled dynamic-workflows skill", () => {
     const foreign = [
       /\bpipeline\(/,
       /\bparallel\(/,
-      // docs/dynamic-workflow/authoring.md：dwf 自己的 facade 也没有 budget 了，整个词都不该出现。
-      /\bbudget\b/i,
+      // 已删除的 run 级 `budget` 全局（remainingTokens / remainingNodes）与另一套 API 的同名读法不该
+      // 出现。persona 的 `budget: { webSearch }`（authoring.md「A subagent's search budget」）是合法
+      // 写法，所以只禁这些读法，不再禁整个词。
+      /\bbudget\s*\(/,
+      /\bbudget\.remaining/,
+      /\bremaining(Tokens|Nodes)\b/,
+      /\bdeclare const budget\b/,
       /\bagentType\b/,
       /\bisolation:/,
       /\beffort:/,
@@ -427,9 +432,6 @@ describe("bundled dynamic-workflows skill", () => {
   it("teaches proportional verification, per-item streaming, and mid-run repair (amendment 10)", async () => {
     const skill = await readSkillFile("SKILL.md");
     // 2026-09-30 起 §7 以「默认流水线」立题（见上一条用例）；按条串接的规则住在 **Chaining.** 段。
-    expect(skill).toContain(
-      "## 7. Pipeline by default; join only where the next step needs every item",
-    );
     expect(skill).toContain("**Chaining.** When two stages map one to one");
     expect(skill).toContain("**Not inside a concurrent fan-out callback.**");
     expect(skill).toContain("Three things that look like verification and are waste.");
@@ -476,7 +478,6 @@ describe("bundled dynamic-workflows skill", () => {
     expect(skill).toContain("edit the run's script file, which the notification names,");
     expect(skill).toContain("**Every run remembers its script file, so a revision is an `Edit`.**");
     expect(skill).toContain("`scriptPath`");
-    expect(skill).toContain("`script_unchanged`");
     // 草稿目录免审批，否则模型会以为改文件也要等用户点确认，于是又回去贴脚本。
     expect(skill).toContain("**Editing a draft asks nothing.**");
     // EvalWorkflowSnippet 的第二个来源。

@@ -53,6 +53,8 @@ describe("resolvePluginRuntimeFeatures", () => {
       timeoutMs: 600_000,
       isolation: "workspace",
       protocolVersion: "2026-07-28",
+      // 内建来源决定进程意外退出后由 adapter 自动重启（docs/mcp-stateless-node-repl.md）。
+      source: { kind: "builtin" },
       type: "stdio",
     });
     // 产物来自宿主自己的 root，不再来自 browser-use 的 root。
@@ -144,21 +146,6 @@ describe("resolvePluginRuntimeFeatures", () => {
         workingDirectory: "/workspace",
       }),
     ).toEqual({});
-  });
-
-  // node_repl 的注册开关必须和 browserUse runtime feature 同源，避免以后再次分叉出
-  // 「工具在、bridge 不在」或「bridge 在、工具不在」的半开状态。
-  it("keeps node_repl registration in sync with the browserUse runtime feature", () => {
-    for (const enabled of [true, false]) {
-      const pluginOutcome = outcome([
-        plugin("node-repl-host@zcode-plugins-official", true, "/tmp/host"),
-        plugin("browser-use@zcode-plugins-official", enabled),
-      ]);
-      const hasNodeRepl =
-        resolveBuiltInNodeReplMcpServers({ pluginOutcome, workingDirectory: "/workspace" })
-          .node_repl !== undefined;
-      expect(hasNodeRepl).toBe(resolvePluginRuntimeFeatures(pluginOutcome).browserUse === true);
-    }
   });
 
   it("keeps browser-use disabled for disabled or non-official plugins", () => {

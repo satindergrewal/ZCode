@@ -1,15 +1,16 @@
 // ============================================================
 // ListModels Tool Handler
 // ============================================================
-// List the models configured on this host.
+// 列出本宿主已配置的模型。
 //
-// Exactly one reason to exist: the main agent picks a subagent model for a workflow run (`subagent_model`).
-// It is **not a model switch** -- this tool cannot change the session's own model; the description must say
-// so, or the model treats it as "switch me" and reports a switch that never happened.
+// 两个消费方：动态工作流的 `subagent_model`，以及会话控制 `CreateSession` 的 `model`
+// （规格 0.14——那 12 个工具里没有任何一个返回模型列表，缺了它模型只能凭空编 id）。它**不是选模
+// 开关**——本工具改不了会话自己的模型，描述里必须把这句话说穿，否则模型会把它当成
+// 「切换我自己」的入口，然后向用户报告一个没有发生过的切换。
 //
-// Complementary path to the resolver (model-reference.ts): that one is passive (user names a model; on
-// miss the candidates come back with the error), this one active ("which models do we have?"). Both read
-// the same **live** catalog -- the port re-reads the registry view per call, never a frozen construction copy.
+// 与解析器（model-reference.ts）是两条互补的路：那条是被动的（用户说了个名字，解不出来时
+// 连同候选一起退回），这条是主动的（「我们有哪些模型可用？」）。两条读的是同一份**活**目录
+// ——端口每次调用现读注册表视图，绝不返回构造期的冻结拷贝。
 
 import {
   LIST_MODELS_TOOL_NAME,
@@ -24,29 +25,29 @@ import type { ToolEntry, ToolHandler, ToolHandlerFailure } from "../types.js";
 import { formatModelCatalogId } from "./model-reference.js";
 
 const LIST_MODELS_TIMEOUT_MS = 10_000;
-/** Like ListSavedWorkflows: the catalog stays light (one memory read answers); 24k fits dozens of rows. */
+/** 照 ListSavedWorkflows：目录刻意轻（一次内存读可答），24k 足够几十行还留着余量。 */
 const LIST_MODELS_MODEL_BYTES = 24_000;
 
 /**
- * Business-failure codes. The number is a log bit only (executor projects `code: "N"`); the discriminant is
- the message prefix. Numbering from 31 avoids visual collision with workflow introspection (1/2),
-// ResumeWorkflowRun (11-15), and AmendWorkflow (21-23).
+ * 业务失败码。数值只是日志位（executor 投影成 `code: "N"`），判别键在 message 前缀。
+ * 从 31 起编只为与 workflow 内省表（1/2）、ResumeWorkflowRun（11–15）、AmendWorkflow（21–23）
+ * 视觉不撞车。
  */
 const LIST_MODELS_ERROR_CODE = { CATALOG_UNAVAILABLE: 31 } as const;
 
 const LIST_MODELS_DESCRIPTION = [
-  "Lists the models this host has configured, so a dynamic workflow's subagents can be pointed at one.",
+  "Lists the models this host has configured, so another tool can be pointed at one.",
   "",
-  "- Each row's `id` (`providerId/modelId`) pastes verbatim into the `subagent_model` field of CreateWorkflow or AmendWorkflow. Append `$<level>` to pick a reasoning level from that row's `reasoningLevels`.",
-  "- This tool does NOT change the model you are running on. The session model is the user's choice and only the user changes it; `subagent_model` only moves the workflow's subagents.",
-  "- The model the session is on right now is marked `[current]` — setting the subagents to that one is the same as omitting the field.",
+  "- Each row's `id` (`providerId/modelId`) pastes verbatim into the `model` field of CreateSession, or the `subagent_model` field of CreateWorkflow or AmendWorkflow. Append `$<level>` to pick a reasoning level from that row's `reasoningLevels`.",
+  "- This tool does NOT change the model you are running on, and no tool changes an existing session's model. It only picks the model for a session or a workflow subagent you are about to create.",
+  "- The model the session is on right now is marked `[current]`. Omitting the field uses the configured default, which is not necessarily that one.",
   "- A row marked `disabled` cannot be used (no API key, disabled by policy). Resolve that with the user rather than picking around it silently.",
 ].join("\n");
 
 /**
- * "No model catalog in this session". **Never** silently return an empty list: it collapses "no models on
- this machine" and "this session cannot read the catalog" into one conclusion (same reasoning as
-// workflow_introspection_unavailable) -- the model then reports the user has no models while using one.
+ * 「本会话没有模型目录」。**绝不**静默回空列表：那会让模型把「这台机器没配模型」和
+ * 「这个会话读不到目录」混成同一个结论（`workflow_introspection_unavailable` 同款理由），
+ * 然后据此告诉用户他一个模型都没有——而他正在用一个。
  */
 function modelCatalogUnavailableFailure(): ToolHandlerFailure {
   return {
@@ -67,16 +68,16 @@ const listModelsHandler: ToolHandler = async (input, context) => {
   const current = entries.find((entry) => entry.current);
 
   return {
-    // Absent when no catalog entry is current (allowed by the port contract: the session's choice may
-    // reference a removed provider). An empty string would read as "the current model is called ''".
+    // 目录里一条都没标 current 时缺席（端口契约允许：会话的选择可能指向一个已被删掉的
+    // provider）。造一个空字符串会让模型把"没有当前模型"读成"当前模型叫空"。
     ...(current === undefined ? {} : { current: formatModelCatalogId(current) }),
     models: entries.map((entry) => ({
       id: formatModelCatalogId(entry),
       providerId: entry.providerId,
       modelId: entry.modelId,
       ...(entry.providerLabel === undefined ? {} : { providerLabel: entry.providerLabel }),
-      // Tier-less models get [] not absence: readers learn "appending $ is wrong" -- absence reads as
-      // "not said on this row".
+      // 没有档位的模型给空数组而不是缺席：读侧据此知道"接 `$` 是错的"，而缺席读起来像
+      // "这一行没说"。
       reasoningLevels: [...entry.reasoningLevels],
       ...(entry.defaultReasoningLevel === undefined
         ? {}
@@ -88,11 +89,11 @@ const listModelsHandler: ToolHandler = async (input, context) => {
 };
 
 /**
- * Model face: one model per row.
+ * 模型面：一行一个模型。
  *
- * Deliberately unlike ListSavedWorkflows' **multi-line blocks** (those carry description/when-to-use/args):
- catalog rows are high-cardinality, low-information -- dozens look alike, and the model does one thing:
-// copy a row's `id` into `subagent_model`. One line each; the whole catalog fits the 24k budget.
+ * 与 ListSavedWorkflows 的**多行块**式刻意不同（那边一条要带描述、使用时机与参数表）：目录行
+ * 是低信息密度的高基数实体——几十行都长一个样，而模型在这里只做一件事，把某一行的 `id`
+ * 抄进 `subagent_model`。挤成一行正好，也让 24k 预算装得下一整份目录。
  */
 function formatListModelsModelContent(output: unknown): ModelMessageContent {
   const parsed = ListModelsOutputSchema.safeParse(output);
@@ -100,7 +101,7 @@ function formatListModelsModelContent(output: unknown): ModelMessageContent {
   const { current, models } = parsed.data;
 
   if (models.length === 0) {
-    // "None configured" must be one sentence: an empty container reads as tool failure.
+    // 「一个都没配」必须说成一句话：空容器容易被读成「工具没答上来」。
     return [
       '<models count="0">',
       "No models are configured on this host. Omit `subagent_model`: the workflow's subagents run on the session model.",
@@ -119,8 +120,8 @@ function formatListModelsModelContent(output: unknown): ModelMessageContent {
           : ` (default ${model.defaultReasoningLevel})`;
       parts.push(`; levels: ${levels}${fallback}`);
     }
-    // current and disabled sit at row end, each bracketed: the two markers a model uses to **exclude** a
-    // row; mid-row placement gets pushed out of sight by longer tier tables.
+    // current 与 disabled 排在行尾且各用方括号：它们是模型据以**排除**一行的两个标记，
+    // 放在中段会被更长的档位表推出视线。
     if (model.id === current) parts.push(" [current]");
     if (model.disabledReason !== undefined) parts.push(` [disabled: ${model.disabledReason}]`);
     return parts.join("");
@@ -130,8 +131,10 @@ function formatListModelsModelContent(output: unknown): ModelMessageContent {
 }
 
 export const listModelsToolEntry: ToolEntry = {
-  capability: "List the models this host has configured, for choosing a workflow's subagent model",
+  capability:
+    "List the models this host has configured, for choosing a new session or subagent model",
   metadata: {
+    shouldDefer: true,
     name: LIST_MODELS_TOOL_NAME,
     description: LIST_MODELS_DESCRIPTION,
     readOnly: true,
@@ -155,12 +158,12 @@ export const listModelsToolEntry: ToolEntry = {
     riskLevel: "low",
     sideEffectScope: "none",
     needsApproval: false,
-    // Input is the empty object, so the pattern matches by tool name (as in ListSavedWorkflows).
+    // 入参是空对象，所以模式只按工具名匹配（同 ListSavedWorkflows）。
     patternSources: ["toolName"],
     alwaysAllowPatternSources: ["toolName"],
     denyPriority: "beforeAsk",
-    // Deliberately NOT inheriting CreateWorkflow's alwaysAsk: that gate exists for "runs a block of code";
-    // reading a table of configured models is not that.
+    // 刻意**不**继承 CreateWorkflow 的 alwaysAsk：那道门的理由是「执行整块代码」，
+    // 读一张已配置模型的表不属于它。
   },
   resultBudget: {
     maxInlineBytes: LIST_MODELS_MODEL_BYTES,

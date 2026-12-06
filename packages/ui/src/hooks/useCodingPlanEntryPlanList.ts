@@ -18,9 +18,9 @@ export function useCodingPlanEntryPlanList(): CodingPlanEntryInventory {
   const { state, reload } = useProviderSettingsView();
   const providerSettingsView = state.status === "ready" ? state.view : null;
   const loading = state.status === "loading";
-  const { credentialService, codingPlanSubscriptionService } = useServices();
+  const { oauthService, codingPlanSubscriptionService } = useServices();
   const user = useZCodeStore((state) => state.user);
-  // The selected team context is not passed; the four Start/personal entries use their existing entitlement caches.
+  // 不传当前选中的团队上下文，四种 Start/个人连接分别使用已有权益缓存。
   const { entitlements, refresh } = useCodingPlanEntitlements({
     providerSettingsView,
     suppressProviderFingerprintAutoRefresh: true,
@@ -33,29 +33,37 @@ export function useCodingPlanEntryPlanList(): CodingPlanEntryInventory {
   const [teams, setTeams] = useState<{
     user: typeof user;
     view: typeof providerSettingsView;
-    sources: { token: string | null; products: EnterpriseCodingPlanPricingProduct[] | null }[];
+    sources: { identity: string | null; products: EnterpriseCodingPlanPricingProduct[] | null }[];
     generation: number;
   } | null>(null);
   useEffect(() => {
     if (!providerSettingsView) return;
     let cancelled = false;
-    // Team subscriptions trust authenticated pricing; never infer purchased plans from the static product catalog.
+    // 团队订阅以 authenticated pricing 为准，不用静态商品目录推断已购套餐。
     void Promise.all([
       refresh({ force: true, silent: true }),
       Promise.all(
         (["bigmodel", "zai"] as const).map(async (family) => {
-          let token: string | null = null;
+          let identity: string | null = null;
           try {
-            token = (await credentialService.load(`oauth:${family}:access_token`))?.trim() || null;
-            if (!token) return { token, products: [] };
+            const account = await oauthService.getAccountAvailability();
+            if (!account.families.includes(family)) return { identity, products: [] };
+            identity = JSON.stringify([account.userId, account.sessionRevision, family]);
             const result = await codingPlanSubscriptionService.getEnterprisePricing({
               authenticated: true,
               family,
             });
-            return { token, products: result.productList };
+            const current = await oauthService.getAccountAvailability();
+            // 查询期间换号或补关联后，旧套餐结果不能进入新账号的缓存。
+            if (
+              current.userId !== account.userId ||
+              current.sessionRevision !== account.sessionRevision
+            )
+              return { identity: null, products: null };
+            return { identity, products: result.productList };
           } catch (error) {
-            logger.warn("[purchaseTelemetry] failed to load team plans", { family, error });
-            return { token, products: null };
+            logger.warn("[purchaseTelemetry] 读取团队套餐失败", { family, error });
+            return { identity, products: null };
           }
         }),
       ),
@@ -66,12 +74,12 @@ export function useCodingPlanEntryPlanList(): CodingPlanEntryInventory {
           view: providerSettingsView,
           generation,
           sources: sources.map((source, index) => {
-            // A failed refresh is not "not purchased"; reuse the previous success only when account, family, and credential all match.
+            // 刷新失败不等于未购；仅在账号、family 和会话版本一致时复用成功结果。
             const cached = previous?.sources[index];
             return source.products === null &&
-              source.token &&
+              source.identity &&
               previous?.user === user &&
-              cached?.token === source.token
+              cached?.identity === source.identity
               ? { ...source, products: cached.products }
               : source;
           }),
@@ -81,7 +89,7 @@ export function useCodingPlanEntryPlanList(): CodingPlanEntryInventory {
       cancelled = true;
     };
   }, [
-    credentialService,
+    oauthService,
     codingPlanSubscriptionService,
     user,
     providerSettingsView,
@@ -98,13 +106,13 @@ export function useCodingPlanEntryPlanList(): CodingPlanEntryInventory {
     BUILTIN_MODEL_PROVIDER_IDS.bigmodelStartPlan,
     BUILTIN_MODEL_PROVIDER_IDS.zaiStartPlan,
   ];
-  // Account models have no Personal API Key; keep the entitlement hook's read-only access check and do not filter unselected/disabled plans.
+  // 账号模型没有 Personal API Key；沿用权益 hook 的只读 Access 判定，不能过滤未选中/禁用套餐。
   const required = planIds
     .filter((providerId) =>
       resolveAccountProviderInspectionAccess(providerSettingsView, providerId),
     )
     .map((providerId) => entitlements[providerId]);
-  // The error describes this refresh only; it must not invalidate still-usable historical snapshots (including confirmed no-plan).
+  // 错误描述的是本次刷新，不能否定仍可用的历史快照（含成功确认未开通）。
   const missing = required.filter((item) => {
     const snapshot = item?.snapshot;
     return (
@@ -118,7 +126,7 @@ export function useCodingPlanEntryPlanList(): CodingPlanEntryInventory {
   const status =
     state.status === "error" ? "error" : pending ? "loading" : failed ? "error" : "ready";
   useEffect(() => {
-    logger.debug("[purchaseTelemetry] plan entry query status", {
+    logger.debug("[purchaseTelemetry] 套餐入口查询状态", {
       status,
       configuredSources: required.length,
       generation,

@@ -1,17 +1,17 @@
-/* oxlint-disable eslint(max-lines) -- draft-prewarm creation, reuse, disposal, and first-frame ModelSelection must share one owner state machine; splitting files would make the StrictMode/transport-generation cleanup ordering harder to audit. */
-// Draft-state v4 session prewarm.
+/* oxlint-disable eslint(max-lines) -- draft prewarm 的创建、复用、回收和首帧 ModelSelection 必须共享同一 owner 状态机；拆到多文件会让 StrictMode/transport 换代清理时序更难审计。 */
+// 草稿态 v4 draft session 预热。
 //
-// Context: with no session on record in draft state, the config panel falls back to the workspace-default legacy RPC whose
-// buildWorkspaceState reply builds a full app each call (140-798ms), and the first send would createSession inline.
-// The v4 protocol already has the phase=draft session entity (pane-bound draft
-// session = a server-side session); this module creates one in the background while the pane has no session:
-// a draft session as the prewarm carrier -- config writes via v4 CAS straight to the session, first sendText reuses it,
-// unused ones get cleaned. Memory-only, gone on CLI restart; the gateway isDraftSession filter keeps
-// it from leaking into the sessions-index sidebar as a new task.
+// 背景：草稿态没有任何 session 在册时，配置面被迫走 workspace-default 旧 RPC，
+// 其回包 buildWorkspaceState 每次临建完整 app（140-798ms/次）；首发也要现场
+// createSession。v4 协议本就保留 phase=draft 会话实体（「pane 绑 draft
+// session 则服务端已有会话实体」）——本模块在 pane 未绑定会话时后台建一个
+// draft session 作预热载体：配置写走 v4 CAS 命令直达会话、首发 sendText 复用、
+// 未使用则清理。纯内存不落盘，CLI 重启即消失；gateway isDraftSession 过滤保证
+// 它不会以「新任务」漏进 sessions-index 侧栏。
 //
-// Shape: lifecycle converges in the pure controller startDraftSessionPrewarm (unit-testable, React-free);
-// useDraftSessionPrewarm only wires effects and exposes the owner-scoped binding.
-import { useEffect, useLayoutEffect, useMemo, useState } from "react";
+// 结构：生命周期收敛在纯控制器 startDraftSessionPrewarm（可单测，无 React 依赖），
+// useDraftSessionPrewarm 只做 effect 接线与 owner-scoped binding 暴露。
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import type { CommandAck, CommandType, SessionConfigState } from "@zcode/shared/zcode-protocol-v4";
 import { logger } from "@/logger.js";
 
@@ -22,27 +22,27 @@ type DispatchCommand = (
 ) => Promise<CommandAck>;
 
 export interface DraftPrewarmController {
-  /** The first admission command is out, ACK unsettled; dispose must not delete a session with unknown result. */
+  /** 首条 admission 命令已发出、ACK 未收口；dispose 不得删除结果未知的会话。 */
   markPromotionPending(): void;
-  // Set after a successful first send (dispose no longer deletes the promoted session).
+  /** 首发成功后标记（dispose 不再删除已提升的会话）。 */
   markPromoted(): void;
-  // Set after the session goes bad (subscribe error/sendText rejected); dispose sends no deleteSession - the session is likely gone already.
+  /** 会话失效（订阅错误/sendText 被拒）后标记（dispose 不发 deleteSession——会话多半已不存在）。 */
   markDiscarded(): void;
   /**
-   * Lifecycle end (effect cleanup / workspace switch / real session bound):
-   * created, unpromoted, valid -> deleteSession; creation in flight -> delete on ack.
+   * 生命周期终点（effect cleanup / 切 workspace / 绑定真实会话）：
+   * 已建且未提升未失效 → deleteSession 清理；创建仍在飞 → ack 到达时就地删除。
    */
   dispose(): void;
 }
 
-/** Prewarm lifecycle pure controller: create -> onReady -> dispose decides cleanup. */
+/** 预热生命周期纯控制器：创建 → onReady 上抛 → dispose 决策清理。 */
 export function startDraftSessionPrewarm(params: {
   workspaceKey: string;
   dispatchCommand: DispatchCommand;
   onReady: (sessionId: string) => void;
-  /** Single-flight owner awaiting the uncancellable createSession settlement; invoked exactly once, success or failure. */
+  /** single-flight owner 用于等待不可取消的 createSession 收口；无论成功失败都只调用一次。 */
   onSettled?: () => void;
-  /** Prewarm session initial config (the global last-selection, resolved synchronously); the first projection frame is global, no flash. */
+  /** 预热会话初始 config（全局「上次选择」，同步解析）；让投影首帧即全局、不闪。 */
   resolveInitialConfig?: () => Partial<SessionConfigState> | undefined;
 }): DraftPrewarmController {
   const { workspaceKey, dispatchCommand, onReady, onSettled, resolveInitialConfig } = params;
@@ -54,7 +54,7 @@ export function startDraftSessionPrewarm(params: {
     void dispatchCommand("deleteSession", {}, sessionId)
       .then((ack) => {
         if (ack.status !== "accepted" && ack.status !== "noop") {
-          logger.warn("[v4-draft-prewarm] prewarm session cleanup rejected", {
+          logger.warn("[v4-draft-prewarm] 清理预热会话被拒", {
             sessionId,
             status: ack.status,
             reasonCode: ack.reasonCode ?? null,
@@ -62,7 +62,7 @@ export function startDraftSessionPrewarm(params: {
         }
       })
       .catch(() => {
-        // A failed cleanup is harmless: the in-memory session dies with the CLI anyway.
+        // 清理失败无碍：内存会话随 CLI 退出消失。
       });
   };
 
@@ -70,7 +70,7 @@ export function startDraftSessionPrewarm(params: {
     const createPayload: Record<string, unknown> = { workspaceId: workspaceKey };
     const initialConfig = resolveInitialConfig?.();
     if (initialConfig && Object.keys(initialConfig).length > 0) {
-      // The prewarm session uses the global model from frame one (the CLI merges createSession.config); no workspace-default flash.
+      // 预热会话首帧即用全局模型（CLI 归并 createSession.config），不闪 workspace 缺省。
       createPayload.config = initialConfig;
     }
     return createPayload;
@@ -89,7 +89,7 @@ export function startDraftSessionPrewarm(params: {
         return;
       }
       if (ack.status !== "accepted" || ack.result?.type !== "createSession") {
-        logger.warn("[v4-draft-prewarm] createSession rejected; falling back to no-prewarm path", {
+        logger.warn("[v4-draft-prewarm] createSession 被拒", {
           status: ack.status,
           reasonCode: ack.reasonCode ?? null,
           workspaceKey,
@@ -98,18 +98,18 @@ export function startDraftSessionPrewarm(params: {
       }
       createdSessionId = ack.result.sessionId;
       if (disposed) {
-        // Creation cannot be cancelled on a very fast switch away; delete in place once the ACK lands, leaving no stray in-memory session.
+        // 极快切走时创建无法取消：ACK 到达后就地删除，避免遗留内存会话。
         deleteCreatedSession(createdSessionId);
         return;
       }
-      logger.info("[v4-draft-prewarm] draft session prewarm ready", {
+      logger.info("[v4-draft-prewarm] draft session 预热就绪", {
         sessionId: createdSessionId,
         workspaceKey,
       });
       onReady(createdSessionId);
     })
     .catch((error) => {
-      logger.warn("[v4-draft-prewarm] createSession failed; falling back to no-prewarm path", {
+      logger.warn("[v4-draft-prewarm] createSession 失败", {
         error: error instanceof Error ? error.message : String(error),
         workspaceKey,
       });
@@ -135,9 +135,9 @@ export function startDraftSessionPrewarm(params: {
     dispose() {
       if (disposed) return;
       disposed = true;
-      // An agent may admit the first send during MCP init while the renderer still awaits the ACK;
-      // an owner cleanup treating it as a plain draft would kill a running execution adapter.
-      // Only drafts that never started promotion are auto-reclaimable; pending waits for the original command to settle.
+      // Agent 可在 MCP 初始化期间先 admission 首发，而 renderer 仍等待 ACK；
+      // 此时 owner cleanup 若按普通 draft 删除，会关闭已经运行的 execution adapter。
+      // 只有从未开始 promotion 的 draft 才能安全自动回收，pending 必须等待原命令收口。
       if (createdSessionId && promotionState === "draft") {
         deleteCreatedSession(createdSessionId);
       }
@@ -146,52 +146,59 @@ export function startDraftSessionPrewarm(params: {
 }
 
 export interface DraftSessionPrewarm {
-  // The prewarm binding readied for the current workspace/transport generation.
+  /** 当前 workspace/transport generation 已就绪的预热 binding。 */
   binding: DraftPrewarmBinding | null;
+  /** 首发等待本 owner 当前创建任务；失败或换代即拒绝，不在发送路径另建会话。 */
+  waitForSession(): Promise<DraftPrewarmBinding>;
 }
 
 export interface DraftPrewarmBinding {
   workspaceKey: string;
   sessionId: string;
-  // Holds lifecycle synchronously before the first admission command; false once the binding is no longer this owner's.
+  /** 页面保活独立于展示订阅；换代时通知页面撤销，首发提升不撤销。 */
+  retain(onInvalidated: () => void): () => void;
+  /** 首条 admission 命令发出前同步占住生命周期；false 表示 binding 已不是当前 owner。 */
   beginPromotion(): boolean;
-  // Set after a successful first send (stops cleanup from deleteSession-ing the promoted session).
+  /** 首发成功后标记（阻止清理路径 deleteSession 已提升的会话）。 */
   promote(): void;
-  // Dropped on subscribe error / sendText rejection; affects only the controller that created this binding.
+  /** 订阅错误 / sendText 被拒后丢弃；只影响创建本 binding 的 controller。 */
   discard(): void;
 }
 
 interface DraftPrewarmSubscriber {
+  generation: object;
   invalidationVersion: number;
   onBinding: (binding: DraftPrewarmBinding | null) => void;
 }
 
 interface DraftPrewarmCurrent {
+  retainers: Set<() => void>;
   invalidationVersion: number;
   controller: DraftPrewarmController;
   binding: DraftPrewarmBinding | null;
   settled: boolean;
+  completion: Promise<void>;
   retiring: boolean;
-  // Which backoff attempt of this generation produced the binding; 0 = first send.
+  /** 本代是第几次退避重试的产物；0 表示首发。 */
   retryAttempt: number;
 }
 
 /**
- * Backoff-retry schedule after a failed createSession.
+ * createSession 失败后的退避重试节奏。
  *
- * CUA Helper ready triggers a workspace-dispose recycle that interrupts an in-flight
- * createSession with client disposed. Warn-once would mean a permanent no-prewarm fallback:
- // the draft never gets a sessionId and pasted images stick in waitingSession at 0%. The
- // recycle is transient - retrying shortly succeeds - hence bounded backoff, not surrender.
+ * CUA Helper ready 会触发 workspace-dispose 回收，正在飞的 createSession 被
+ * client disposed 打断；只 warn 一次会永久「回落无预热路径」，草稿态从此拿不到
+ * sessionId，粘贴的图片永远停在 waitingSession（进度 0%）。回收是瞬态的，隔一会儿重试即可
+ * 成功，所以这里做有界退避而不是放弃。
  */
 const PREWARM_RETRY_DELAYS_MS = [500, 1000, 2000];
 
 /**
- * Prewarm coordinator per logical draft pane.
+ * 同一逻辑 draft pane 的预热协调器。
  *
- * createSession cannot bind to a React effect instance: cleanup cannot cancel in-flight
- * protocol requests while the new effect fires another createSession, so the agent's global FIFO fills with
- * one draft's slow creations. The coordinator keeps the owner across sync remounts and gates the next generation until the old ack.
+ * createSession 不能直接绑在 React effect 实例上。effect cleanup 无法取消已经
+ * 发出的协议请求，新 effect 却会立刻再发一个 createSession；Agent 的全局 FIFO 因而被同一草稿
+ * 的多个慢创建占满。协调器跨同步重挂保留 owner，并在旧创建 ACK 前阻止下一代创建入队。
  */
 class DraftSessionPrewarmCoordinator {
   private readonly subscribers = new Map<symbol, DraftPrewarmSubscriber>();
@@ -220,7 +227,53 @@ class DraftSessionPrewarmCoordinator {
     this.resolveInitialConfig = resolveInitialConfig;
   }
 
+  async waitForSession(
+    invalidationVersion: number,
+    generation: object,
+  ): Promise<DraftPrewarmBinding> {
+    const assertCurrentSubscriber = () => {
+      if (
+        this.requestedInvalidationVersion() !== invalidationVersion ||
+        !Array.from(this.subscribers.values()).some(
+          (subscriber) => subscriber.generation === generation,
+        )
+      )
+        throw new Error("草稿会话已切换，请重新发送");
+    };
+    assertCurrentSubscriber();
+    // 新草稿已接管时，旧创建仍可能在回收；这是等待窗口，不是用户再次切换。
+    // 资格绑定本次订阅，防止相同版本的离开/重进让旧提交借新草稿继续发送。
+    if (this.current?.retiring) {
+      await this.current.completion;
+      assertCurrentSubscriber();
+    }
+    // 已确定失败/失效后，用户再次点击可以重试；仍由 owner 创建并合并并发等待者，
+    // 不能因后台重试耗尽就让当前草稿永久无法发送。
+    if (this.current?.settled && !this.current.binding) {
+      this.clearRetryTimer();
+      this.blockedInvalidationVersion = null;
+      this.current = null;
+      this.startCurrent(invalidationVersion);
+    }
+    const current = this.current;
+    if (!current) throw new Error("草稿会话尚未开始创建");
+    // Bug 根因：binding=null 同时表示创建在途和失败，首发据此另建会话会与预热并发。
+    // 创建只归此 owner；等待捕获的一代，不能在 await 后悄悄换成另一个会话发送。
+    await current.completion;
+    assertCurrentSubscriber();
+    if (
+      this.current !== current ||
+      current.retiring ||
+      current.invalidationVersion !== invalidationVersion ||
+      this.requestedInvalidationVersion() !== invalidationVersion
+    )
+      throw new Error("草稿会话已切换，请重新发送");
+    if (!current.binding) throw new Error("草稿会话创建失败，请重试");
+    return current.binding;
+  }
+
   acquire(params: {
+    generation: object;
     invalidationVersion: number;
     onBinding: (binding: DraftPrewarmBinding | null) => void;
   }): () => void {
@@ -237,11 +290,11 @@ class DraftSessionPrewarmCoordinator {
       if (!this.subscribers.delete(token) || this.subscribers.size > 0) {
         return;
       }
-      // StrictMode/same-key remounts cleanup then re-run the effect; defer to the next task to confirm
-      // the real departure, avoiding create->cleanup-delete->create protocol churn.
+      // React StrictMode 和同 key 同步重挂会先 cleanup 再重新执行 effect。延迟到下一任务确认
+      // 是否真的离开，避免“create → cleanup delete → create”的协议 churn。
       this.cleanupTimer = setTimeout(() => {
         this.cleanupTimer = null;
-        if (this.subscribers.size > 0) {
+        if (this.subscribers.size > 0 || this.current?.retainers.size) {
           return;
         }
         this.retireCurrent();
@@ -279,7 +332,7 @@ class DraftSessionPrewarmCoordinator {
         return;
       }
       this.retireCurrent();
-      // An issued createSession is uncancellable; onSettled queues the delete after the ACK and starts only the newest generation.
+      // createSession 已经发出时不可取消；onSettled 会在 ACK 后先排 delete，再只启动最新代。
       if (this.current) {
         return;
       }
@@ -297,8 +350,8 @@ class DraftSessionPrewarmCoordinator {
   }
 
   /**
-   * A settled createSession without a binding is a failure (rejected or threw). client-disposed from recycling is
-   * transient -- requeue one creation with backoff; once spent, keep the existing fall back to no-prewarm.
+   * createSession 收口却没拿到 binding = 失败（被拒或异常）。回收导致的 client disposed 是
+   * 瞬态的，按退避重排一次创建；用尽后保留失败态，由下一次生命周期失效重新创建。
    */
   private scheduleRetryAfterFailure(failed: DraftPrewarmCurrent): void {
     const delay = PREWARM_RETRY_DELAYS_MS[failed.retryAttempt];
@@ -310,7 +363,7 @@ class DraftSessionPrewarmCoordinator {
       if (this.subscribers.size === 0) return;
       const requestedVersion = this.requestedInvalidationVersion();
       if (requestedVersion === null || this.blockedInvalidationVersion === requestedVersion) return;
-      // Release the failed generation so the next one passes reconcile's single-flight gate.
+      // 释放失败的一代，让下一代能通过 reconcile 的单飞闸。
       this.current = null;
       this.startCurrent(requestedVersion, failed.retryAttempt + 1);
     }, delay);
@@ -318,6 +371,10 @@ class DraftSessionPrewarmCoordinator {
 
   private startCurrent(invalidationVersion: number, retryAttempt = 0): void {
     let current!: DraftPrewarmCurrent;
+    let complete!: () => void;
+    const completion = new Promise<void>((resolve) => {
+      complete = resolve;
+    });
     const controller = startDraftSessionPrewarm({
       workspaceKey: this.workspaceKey,
       dispatchCommand: (type, payload, targetSessionId) =>
@@ -331,6 +388,24 @@ class DraftSessionPrewarmCoordinator {
         binding = {
           workspaceKey: this.workspaceKey,
           sessionId,
+          retain: (onInvalidated) => {
+            if (this.current !== current || current.retiring || current.binding !== binding)
+              throw new Error("草稿会话已失效");
+            const invalidate = () => onInvalidated();
+            current.retainers.add(invalidate);
+            return () => {
+              if (!current.retainers.delete(invalidate)) return;
+              if (
+                this.current === current &&
+                !current.retiring &&
+                !current.retainers.size &&
+                !this.subscribers.size
+              ) {
+                this.retireCurrent();
+                if (!this.current) this.onEmpty();
+              }
+            };
+          },
           beginPromotion: () => {
             if (this.current !== current || current.binding !== binding) {
               return false;
@@ -343,6 +418,16 @@ class DraftSessionPrewarmCoordinator {
               return;
             }
             current.controller.markPromoted();
+            // 页面可继续持有原 session；草稿槽位必须立即脱离，不能等页面引用释放。
+            current.binding = null;
+            current.retiring = true;
+            this.current = null;
+            // 修复原因：这里原先向订阅者推 null，pane 的预热会话 id 立即清空；正式 sessionId 要等
+            // Shell 提交新任务（任务树刷新 + 导航）后才到达。E2E 日志实测两者之间约 260ms 没有有效会话：
+            // 会话 lease 退回 keep-warm 再重新取回，插件 UI 与扩展的屏幕会话报告在这段时间消失。
+            // 修法：提升时不再通知当前订阅者，它保留已提升的 binding，直到 pane 绑定正式会话
+            // （sessionId 非空 → 预热停用 → generation 换代，binding 随之失效）。
+            // useSessionPaneLease 的「草稿晋升复用预热 lease」由此成立，交接期间有效会话不变。
           },
           discard: () => {
             if (this.current !== current || current.binding !== binding) {
@@ -351,6 +436,9 @@ class DraftSessionPrewarmCoordinator {
             current.controller.markDiscarded();
             current.binding = null;
             this.blockedInvalidationVersion = current.invalidationVersion;
+            const retainers = [...current.retainers];
+            current.retainers.clear();
+            for (const invalidate of retainers) invalidate();
             this.emitBindings();
           },
         };
@@ -359,8 +447,9 @@ class DraftSessionPrewarmCoordinator {
       },
       onSettled: () => {
         current.settled = true;
+        complete();
         if (this.current !== current || !current.retiring) {
-          // Not retired yet no binding = createSession failed; transient recycles may retry via backoff.
+          // 未被 retire 却没拿到 binding = createSession 失败；瞬态回收可退避重试。
           if (this.current === current && !current.retiring && current.binding === null) {
             this.scheduleRetryAfterFailure(current);
           }
@@ -375,10 +464,12 @@ class DraftSessionPrewarmCoordinator {
       },
     });
     current = {
+      retainers: new Set(),
       invalidationVersion,
       controller,
       binding: null,
       settled: false,
+      completion,
       retiring: false,
       retryAttempt,
     };
@@ -393,6 +484,8 @@ class DraftSessionPrewarmCoordinator {
     this.clearRetryTimer();
     current.retiring = true;
     current.binding = null;
+    for (const invalidate of [...current.retainers]) invalidate();
+    current.retainers.clear();
     current.controller.dispose();
     this.emitBindings();
     if (current.settled) {
@@ -459,18 +552,39 @@ function getDraftSessionPrewarmCoordinator(params: {
   return coordinator;
 }
 
+interface AcquiredDraftPrewarm {
+  generation: object;
+  coordinator: DraftSessionPrewarmCoordinator;
+}
+
+// Bug 原因：等待回调与订阅 effect 共享作用域，隐式捕获旧 dispatch，再经 pane 回调串起历次草稿。
+// 工厂只持有等待所需的 ref/代次；过期调用仍按原 generation 拒绝，不把旧请求改投新 owner。
+function createWaitForDraftSession(
+  acquired: RefObject<AcquiredDraftPrewarm | null>,
+  enabled: boolean,
+  generation: object,
+  invalidationVersion: number,
+): DraftSessionPrewarm["waitForSession"] {
+  return async () => {
+    if (!enabled) throw new Error("草稿会话尚未启用");
+    const current = acquired.current;
+    if (current?.generation !== generation) throw new Error("草稿会话已切换，请重新发送");
+    return current.coordinator.waitForSession(invalidationVersion, generation);
+  };
+}
+
 export function useDraftSessionPrewarm(params: {
-  /** Enabled while the pane has no bound session (sessionId===null). */
+  /** pane 未绑定会话（sessionId===null）时启用。 */
   enabled: boolean;
   workspaceKey: string;
-  /** Logical pane identity within the workspace; must stay stable across synchronous remounts. */
+  /** 同一 workspace 内的逻辑 pane 身份；同步重挂必须保持稳定。 */
   paneId: string;
-  /** Bumps on capability changes; only recycles/rebuilds not-yet-promoted draft prewarm sessions. */
+  /** 外部能力变化时递增；仅用于回收并重建尚未提升的草稿预热会话。 */
   invalidationVersion?: number;
-  /** The conversation provider transport identity; stable across same-workspace lease changes. */
+  /** conversation provider 的 transport identity；同 workspace lease 变化时保持不变。 */
   transportIdentity: unknown;
   dispatchCommand: DispatchCommand;
-  /** Prewarm session initial config (the global last-selection, resolved synchronously); the first projection frame is global, no flash. */
+  /** 预热会话初始 config（全局「上次选择」，同步解析）；让投影首帧即全局、不闪。 */
   resolveInitialConfig?: () => Partial<SessionConfigState> | undefined;
 }): DraftSessionPrewarm {
   const {
@@ -482,27 +596,19 @@ export function useDraftSessionPrewarm(params: {
     dispatchCommand,
     resolveInitialConfig,
   } = params;
-  // workspace/pane/transport together define the logical owner: same-owner remounts reuse single-flight, while a transport
-  // generation change mints a new coordinator so old-session cleanup never rides the new transport.
+  // workspace/pane/transport 共同定义逻辑 owner：同 owner 重挂复用 single-flight，transport
+  // 换代仍生成新 coordinator，确保旧 session 的清理不会误走新 transport。
   const owner = useMemo(
     () => ({ workspaceKey, paneId, transportIdentity }),
     [paneId, transportIdentity, workspaceKey],
   );
-  const coordinator = useMemo(
-    () =>
-      getDraftSessionPrewarmCoordinator({
-        workspaceKey,
-        paneId,
-        transportIdentity,
-        dispatchCommand,
-        resolveInitialConfig,
-      }),
-    [owner],
-  );
-  useLayoutEffect(() => {
-    coordinator.update(dispatchCommand, resolveInitialConfig);
-  }, [coordinator, dispatchCommand, resolveInitialConfig]);
   const generation = useMemo(() => ({ owner }), [enabled, invalidationVersion, owner]);
+  const acquired = useRef<AcquiredDraftPrewarm | null>(null);
+  useLayoutEffect(() => {
+    if (acquired.current?.generation === generation) {
+      acquired.current.coordinator.update(dispatchCommand, resolveInitialConfig);
+    }
+  }, [dispatchCommand, generation, resolveInitialConfig]);
   const [ready, setReady] = useState<{
     generation: typeof generation;
     binding: DraftPrewarmBinding;
@@ -510,7 +616,17 @@ export function useDraftSessionPrewarm(params: {
 
   useEffect(() => {
     if (!enabled) return;
-    return coordinator.acquire({
+    // 原先在 render 登记，未启用预热的历史页没有 acquire/release，Map 会永久保留闭包中的
+    // 已关闭 store 和历史。登记与订阅必须同属已提交的 effect，中止 render 也不能留下 owner。
+    const coordinator = getDraftSessionPrewarmCoordinator({
+      ...owner,
+      dispatchCommand,
+      resolveInitialConfig,
+    });
+    coordinator.update(dispatchCommand, resolveInitialConfig);
+    acquired.current = { generation, coordinator };
+    const release = coordinator.acquire({
+      generation,
       invalidationVersion,
       onBinding: (binding) => {
         setReady((current) => {
@@ -521,7 +637,16 @@ export function useDraftSessionPrewarm(params: {
         });
       },
     });
-  }, [coordinator, enabled, generation, invalidationVersion]);
+    return () => {
+      acquired.current = null;
+      release();
+    };
+  }, [enabled, generation, invalidationVersion, owner]);
 
-  return { binding: ready?.generation === generation ? ready.binding : null };
+  const waitForSession = useMemo(
+    () => createWaitForDraftSession(acquired, enabled, generation, invalidationVersion),
+    [enabled, generation, invalidationVersion],
+  );
+
+  return { binding: ready?.generation === generation ? ready.binding : null, waitForSession };
 }

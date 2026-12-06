@@ -113,6 +113,11 @@ export function collectBuildMetadata() {
   return {
     appVersion: resolveForkVersion(baseAppVersion),
     baseVersion: baseAppVersion,
+    // Compatibility is judged against the base release: the fork revision suffix is a commit
+    // count, not a distinct product version, so it must never fail a minimum-version gate.
+    minCompatibleVersion: normalizeVersion(
+      rootPackageJson.zcodeCompatibility?.minCompatibleVersion ?? baseAppVersion,
+    ),
     buildCommitId: resolveCommitId(),
     buildTime: new Date().toISOString(),
     electronBuilderVersion: resolveInstalledPackageVersion(
@@ -128,7 +133,14 @@ export function readBuildMetadata() {
   }
 
   try {
-    return readJson(metadataPath);
+    const metadata = readJson(metadataPath);
+    return {
+      ...metadata,
+      minCompatibleVersion:
+        typeof metadata.minCompatibleVersion === "string" && metadata.minCompatibleVersion.length > 0
+          ? normalizeVersion(metadata.minCompatibleVersion)
+          : normalizeVersion(metadata.appVersion),
+    };
   } catch {
     return null;
   }

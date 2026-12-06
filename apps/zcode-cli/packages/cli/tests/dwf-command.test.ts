@@ -339,7 +339,6 @@ test("/dwf rejects an unknown subcommand with usage", async () => {
 
 test("the slash command registry knows /dwf and /workflow and has dropped /workflows", () => {
   const dwf = parseSlashCommand("/dwf list");
-  assert.equal(dwf?.type, "known");
   assert.equal(dwf?.type === "known" ? dwf.name : undefined, "dwf");
 
   // The legacy `/workflows` namespace was removed wholesale (panel machinery with it). `/workflow` is not a leftover:

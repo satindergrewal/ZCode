@@ -2,7 +2,7 @@ import type { Hook } from "@zcode/shared";
 import { CircleAlert } from "lucide-react";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 
-/** Same verdict as HooksList's inline Trust button, so risk notes never become a second review state. */
+/** 与 HooksList 行内 Trust 按钮保持同一判定，避免风险提示形成第二套审核状态。 */
 export function requiresWorkspaceHookTrust(hook: Hook): boolean {
   return Boolean(hook.workspaceHook) && hook.workspaceHook?.trustState !== "trusted_persistent";
 }
@@ -22,9 +22,9 @@ export function shouldShowWorkspaceHookTrustNotice({
   rpcReady: boolean;
   targetWorkspaceKey: string | null;
 }): boolean {
-  // hooksStore is a singleton; during connect the previous workspace's hooks may linger.
-  // Show the safety notice only when the current target is ready and the snapshot key matches,
-  // never attributing A's risks to the connecting B.
+  // hooksStore 是单例，切换 workspace 后连接阶段仍可能保留上一个
+  // workspace 的 hooks。只有当前 target 已就绪且快照 key 对得上时才允许显示安全提示，
+  // 避免把 A 的风险归因到正在连接的 B。
   return (
     rpcReady &&
     targetWorkspaceKey !== null &&
@@ -33,8 +33,17 @@ export function shouldShowWorkspaceHookTrustNotice({
   );
 }
 
-/*/** Shows the current scope's risk notes only; review, navigation and toggling stay with the existing components. */
-export function WorkspaceHookTrustNotice({ hooks }: { hooks: readonly Hook[] }) {
+/**
+ * 仅展示当前 scope 的风险说明；审核、导航与开关交互仍由既有组件负责。
+ * worktreeSourcePath：设置页按受管 worktree 发现声明时，说明信任记录与源仓库共用（D23）。
+ */
+export function WorkspaceHookTrustNotice({
+  hooks,
+  worktreeSourcePath,
+}: {
+  hooks: readonly Hook[];
+  worktreeSourcePath?: string;
+}) {
   const { intl } = useZCodeIntl();
 
   if (!hasWorkspaceHooksRequiringReview(hooks)) return null;
@@ -46,7 +55,20 @@ export function WorkspaceHookTrustNotice({ hooks }: { hooks: readonly Hook[] }) 
       className="flex w-full items-start gap-3 rounded-lg border border-warning/30 bg-warning/10 px-4 py-3 text-ui-base text-foreground"
     >
       <CircleAlert className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden="true" />
-      <p className="min-w-0">{intl.formatMessage({ id: "settings.hooks.review.notice" })}</p>
+      <div className="flex min-w-0 flex-col gap-1">
+        <p>{intl.formatMessage({ id: "settings.hooks.review.notice" })}</p>
+        {worktreeSourcePath ? (
+          <p
+            data-testid="workspace-hook-worktree-notice"
+            className="break-words text-ui-sm text-foreground-subtle"
+          >
+            {intl.formatMessage(
+              { id: "settings.hooks.review.worktreeNotice" },
+              { path: worktreeSourcePath },
+            )}
+          </p>
+        ) : null}
+      </div>
     </div>
   );
 }

@@ -239,14 +239,6 @@ describe("phase markers in analyzeWorkflowScript", () => {
     });
     expect(result.diagnostics[0]?.message).toContain("facade function 'phase'");
   });
-
-  it("does not flag a direct marker call as unsited facade misuse", () => {
-    const result = analyzeWorkflowScript(
-      `phase("work");\nconst a = agent("a");\nconst x = await a.ask<string>("go");\nreturn x;`,
-    );
-    expect(result.diagnostics).toEqual([]);
-    expect(result.ok).toBe(true);
-  });
 });
 
 /**

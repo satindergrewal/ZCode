@@ -1,4 +1,4 @@
-/** Keep in sync with the anomaly-guard copy in core `model-errors.ts`. */
+/** 与 core `model-errors.ts` 中 anomaly guard 文案保持一致。 */
 export const SUSPICIOUS_EMPTY_MODEL_RESULT_MESSAGE =
   "Model returned no text, no tool calls, and no usage before completing the turn.";
 
@@ -14,21 +14,22 @@ export {
   REQUEST_VERIFICATION_REJECTED_MESSAGE,
 } from "@/request-security-edition/errors.js";
 /**
- * zcode-plan / Coding Plan business error codes and frontend handling.
+ * zcode-plan / Coding Plan 业务错误码与前端处理约定。
  *
- * | Scenario            | Code     | HTTP | Frontend handling                                 |
+ * | 场景           | code | HTTP | 前端处理 |
  * |----------------|------|------|----------|
- * | Missing/invalid JWT | 1006     | 200  | Go to login or re-authorize                       |
- * | Quota exhausted     | 1005     | 200  | Disable entry, refresh quota                      |
- * | Model unavailable   | 3006     | 400  | Switch to another Built-in Provider model         |
- * | Bad parameters      | 3001     | 400  | Check request body                                |
- * | Safety check denied | 3007     | 403  | Client cannot pass check; suggest contacting support |
- * | Model concurrency   | 3010     | 429  | Upgrade banner under Start Plan                   |
- * | Too many requests   | 3002/429 | 429  | Rate-limit notice, retry later                    |
- * | Off-peak ticket N/A | 3102     | 400  | Segment runtime capped; start a new off-peak task |
- * | Upstream HTTP error | 2007     | 500  | Retryable; refresh quota, no local deduction      |
+ * | JWT 缺失/失效  | 1006 | 200  | 跳登录或重新授权 |
+ * | 配额不足       | 1005 | 200  | 禁用入口，刷新配额 |
+ * | 模型不可用     | 3006 | 400  | 切换到 Built-in Provider 中的其他模型 |
+ * | 参数错误       | 3001 | 400  | 检查请求体 |
+ * | 安全校验拒绝   | 3007 | 403  | 客户端无法完成安全校验，提示联系支持 |
+ * | 模型并发上限   | 3010 | 429  | Start Plan 下走升级横幅 |
+ * | 请求过频       | 3002/429 | 429 | 限流提示，稍后重试 |
+ * | 闲时票据过期 | 3102 | 400  | 过号或旧版过期，提示手动新建任务 |
+ * | 闲时运行超时 | 3106 | 400  | 单次运行时间到顶，提示手动新建任务 |
+ * | 上游 HTTP 异常 | 2007 | 500  | 可重试；刷新配额，勿本地扣额度 |
  */
-import { isOffPeakTicketExpiredError } from "@zcode/shared";
+import { isOffPeakTicketExpiredError, OFF_PEAK_TICKET_EXPIRED_MARKER } from "@zcode/shared";
 
 export const PROVIDER_BUSINESS_ERROR_CODES = [
   "1006",
@@ -41,6 +42,7 @@ export const PROVIDER_BUSINESS_ERROR_CODES = [
   "3010",
   "3002",
   "3102",
+  "3106",
   "2007",
   "429",
 ] as const;
@@ -66,6 +68,7 @@ export const PROVIDER_BUSINESS_ERROR_MESSAGE_IDS: Record<ProviderBusinessErrorCo
   "3009": "zcode.error.providerBusiness.3009",
   "3010": "zcode.error.providerBusiness.3010",
   "3102": "zcode.error.providerBusiness.3102",
+  "3106": "zcode.error.providerBusiness.3106",
   "2007": "zcode.error.providerBusiness.2007",
   "429": "zcode.error.providerBusiness.429",
 };
@@ -91,13 +94,14 @@ const PROVIDER_BUSINESS_ERROR_UI_ACTIONS: Record<
   "3006": "switch-model",
   "3001": null,
   "3007": requestVerificationRecoveryAction,
-  // 3008/3009/3010 concurrency cap: upgrade banner under Start Plan, upgrade action otherwise
+  // 3008/3009/3010 并发上限：Start Plan 下走升级横幅，非 Start Plan 走 upgrade 动作
   "3008": "upgrade",
   "3009": "upgrade",
   "3010": "upgrade",
   "3002": "retry-later",
-  // 3102 off-peak ticket unavailable: only a new off-peak task resumes it; banner retry/model-switch will not.
+  // 过号和运行超时都需要新票，横幅重试或切模型不能恢复原票。
   "3102": null,
+  "3106": null,
   "2007": "retry-later",
   "429": "retry-later",
 };
@@ -112,6 +116,9 @@ export function isProviderBusinessErrorCode(
 }
 
 export function getProviderBusinessErrorMessageId(code: string | undefined): string | undefined {
+  if (code === OFF_PEAK_TICKET_EXPIRED_MARKER) {
+    return "zcode.error.offPeakTicketExpired";
+  }
   if (!isProviderBusinessErrorCode(code)) {
     return undefined;
   }
@@ -147,9 +154,9 @@ export function resolveStartPlanQuotaExhaustedBusinessCode(
     return undefined;
   }
 
-  // Legacy running/history tasks keep only the outer error code: the real providerCode=1005 is
+  // 旧版运行中/历史任务只保留外层错误码，真实 providerCode=1005 被压成
   // PROVIDER_BUSINESS_ERROR / SEND_FAILED / unknown_error + "exceed limit/exceed quota limit"。
-  // ChatView calls this only inside the Start Plan provider boundary, so other providers' same-named errors are unaffected.
+  // ChatView 会在 Start Plan provider 边界内调用这里，避免误伤其他 provider 的同名错误。
   if (
     (normalizedMessage.includes("exceed limit") ||
       normalizedMessage.includes("exceed quota limit") ||
@@ -201,8 +208,8 @@ export type GlmQuotaBannerBusinessCode = (typeof GLM_QUOTA_BANNER_BUSINESS_CODES
 const GLM_QUOTA_BANNER_BUSINESS_CODE_SET = new Set<string>(GLM_QUOTA_BANNER_BUSINESS_CODES);
 
 /**
- * Whether this is a concurrency-cap business error (3008/3009/3010).
- * On Start Plan, hit means the concurrency upgrade banner instead of the plain error banner.
+ * 判断是否为并发上限业务错误（3008/3009/3010）。
+ * Start Plan 下命中时走并发限制升级横幅，而非普通错误横幅。
  */
 export function resolveStartPlanConcurrentLimitBusinessCode(
   code: string | undefined,
@@ -224,9 +231,9 @@ export function resolveStartPlanConcurrentLimitBusinessCode(
     return undefined;
   }
 
-  // Fallback: legacy paths may squash 3008/3009/3010 into a wrapper code plus concurrency wording.
-  // Some historical tasks persist only unknown_error + "model concurrency limit exceeded";
-  // those are model-level concurrency and must not degrade to blocking 3008, or the composer stays locked after recovery.
+  // 兜底：旧链路可能把 3008/3009/3010 压成包装码 + 并发相关文案。
+  // 部分历史 task 只持久化 unknown_error + "model concurrency limit exceeded"；
+  // 这类错误是模型级并发，不能退化成阻断型 3008，否则恢复后仍会锁住 composer。
   if (
     CONCURRENT_LIMIT_MESSAGE_PATTERNS.some((pattern) => normalizedMessage.includes(pattern)) &&
     (!normalizedCode || CONCURRENT_LIMIT_WRAPPER_CODES.has(normalizedCode))
@@ -251,8 +258,8 @@ export function resolveGlmQuotaBannerBusinessCode(
 ): GlmQuotaBannerBusinessCode | undefined {
   const normalizedCode = code?.trim();
   if (normalizedCode && GLM_QUOTA_BANNER_BUSINESS_CODE_SET.has(normalizedCode)) {
-    // GLM API 1308/1309/1310/1311/1313-1321 are all quota, plan, or account usage boundaries;
-    // the upgrade entry must not be covered by the plain error banner.
+    // GLM API 1308/1309/1310/1311/1313-1321 都是额度、
+    // 套餐或账号使用边界，不应被普通错误横幅盖住升级入口。
     return normalizedCode as GlmQuotaBannerBusinessCode;
   }
   return undefined;
@@ -272,19 +279,17 @@ export function shouldRefreshQuotaOnProviderBusinessRetry(code: string | undefin
 }
 
 /**
- * Off-peak ticket unavailable (upstream 3102: ticket invalid or expired).
- * The adapter wraps the code as `off-peak-ticket-expired: <upstream message>` inside the turn error;
- * when the outer code is squashed into wrappers like PROVIDER_BUSINESS_ERROR, rely on the stable marker,
- * otherwise the banner surfaces the raw "off peak ticket is invaliad or expired" text.
+ * 只有明确的 3102 才能提示额度返还；历史标记也包含运行超时，不能当成 3102。
  */
 export function resolveOffPeakTicketExpiredBusinessCode(
   code: string | undefined,
   message: string | undefined,
-): "3102" | undefined {
-  if (code?.trim() === "3102") {
-    return "3102";
+): "3102" | "3106" | typeof OFF_PEAK_TICKET_EXPIRED_MARKER | undefined {
+  const normalized = code?.trim();
+  if (normalized === "3102" || normalized === "3106") {
+    return normalized;
   }
-  return isOffPeakTicketExpiredError(message) ? "3102" : undefined;
+  return isOffPeakTicketExpiredError(message) ? OFF_PEAK_TICKET_EXPIRED_MARKER : undefined;
 }
 
 export function isSuspiciousEmptyModelResultMessage(message: string | undefined): boolean {

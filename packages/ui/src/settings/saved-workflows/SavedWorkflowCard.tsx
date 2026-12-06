@@ -1,15 +1,15 @@
 import { memo, type ReactNode } from "react";
-import { Ban, CircleCheck, Loader2, TriangleAlert } from "lucide-react";
+import { Ban, CircleCheck, LoaderCircle, TriangleAlert } from "lucide-react";
 import {
   TID_WORKFLOW_CARD,
   TID_WORKFLOW_CARD_MENU,
   TID_WORKFLOW_CARD_RUN,
   TID_WORKFLOW_ACTION_DELETE,
   TID_WORKFLOW_ACTION_MOVE,
-  testId,
   type ZCodeSavedWorkflowEntry,
   type ZCodeSavedWorkflowRun,
 } from "@zcode/shared";
+import { testId } from "@zcode/shared/test-ids";
 import { Button } from "@/components/ui/button.js";
 import {
   DropdownMenu,
@@ -30,7 +30,7 @@ import { savedWorkflowRunBadgeKind } from "@/settings/saved-workflows/savedWorkf
 
 const MAX_ARG_CHIPS = 3;
 
-/** Last-run badge: four states plus never-run. Same badge shape as the scheduled card (rounded-lg, 20px icon slot). */
+/** 卡片「上次运行」徽标：四态 + 尚未运行。沿用定时任务卡的徽标形状（rounded-lg，20px 图标槽）。 */
 export function SavedWorkflowLastRunBadge({
   run,
   now,
@@ -61,8 +61,8 @@ export function SavedWorkflowLastRunBadge({
       className = "text-destructive";
       break;
     case "running":
-      // running uses the active/warning color (same source as the instance detail status header).
-      icon = <Loader2 className="size-4 animate-spin" strokeWidth={1.33} aria-hidden="true" />;
+      // running 用活动色 warning（与实例详情页状态头同源）。
+      icon = <LoaderCircle className="size-4 animate-spin" strokeWidth={1.33} aria-hidden="true" />;
       className = "rounded-lg bg-warning/10 text-warning";
       break;
     case "stopped":
@@ -94,14 +94,14 @@ interface SavedWorkflowCardProps {
   onRun: (entry: ZCodeSavedWorkflowEntry) => void;
   onRevise: (entry: ZCodeSavedWorkflowEntry) => void;
   onCopyPath: (entry: ZCodeSavedWorkflowEntry) => void;
-  /** Scope actions: project promote-to-global (AI summary) / global move-to-project; only when passed in. */
+  /** 作用域动作：项目档「提升为全局」（AI 概括）/ 全局档「移到项目…」；仅在传入时出现。 */
   onMove?: (entry: ZCodeSavedWorkflowEntry) => void;
   onDelete: (entry: ZCodeSavedWorkflowEntry) => void;
 }
 
 /**
- * Same grid as the scheduled card (132px rows, rounded-xl, p-3): title row = name plus top-right Run and overflow;
- * two description lines; footer left last-run badge, right arg-name chips (max 3 plus a count). The whole card opens detail.
+ * 与定时任务卡同一张网格（132px 行、rounded-xl、p-3）：标题行 = 名字 + 右上「运行」与 ⋯；
+ * 两行说明；底栏左 = 上次运行徽标、右 = 实参名芯片（最多 3 个 + `+N`）。整卡可点进详情。
  */
 export const SavedWorkflowCard = memo(function SavedWorkflowCard({
   entry,
@@ -171,7 +171,7 @@ export const SavedWorkflowCard = memo(function SavedWorkflowCard({
         </div>
       </div>
 
-      {/* Card actions layer above the card click: buttons stopPropagation, and Enter never bubbles into open-detail. */}
+      {/* 卡面动作与整卡点击分层：按钮 stopPropagation，键盘上也不会把 Enter 冒泡成「打开详情」。 */}
       <div
         className="absolute right-3 top-3 flex items-center gap-1"
         onClick={(event) => event.stopPropagation()}

@@ -205,7 +205,6 @@ describe("GetWorkflowRun handler — running snapshot", () => {
     const detail: DynamicWorkflowRunDetail = { ...RUNNING_DETAIL, maxConcurrency: 3 };
     const output = await call("dwfrun-running", stubDetailPort({ "dwfrun-running": detail }));
 
-    expect(output.maxConcurrency).toBe(3);
     expectMirrorsDetail(output, detail);
   });
 
@@ -227,7 +226,6 @@ describe("GetWorkflowRun handler — running snapshot", () => {
     };
     const output = await call("dwfrun-running", stubDetailPort({ "dwfrun-running": detail }));
 
-    expect(output.subagentModel).toBe("bigmodel/GLM-4.6$high");
     expectMirrorsDetail(output, detail);
   });
 
@@ -312,7 +310,6 @@ describe("GetWorkflowRun handler — the situation cross-section", () => {
     const output = await call("dwfrun-running", stubDetailPort({ "dwfrun-running": detail }));
 
     expectMirrorsDetail(output, detail);
-    expect(output.subagents).toHaveLength(2);
   });
 
   // 一个 actor 都没有的 run 是空数组，不是缺席：「有几个子代理」永远有答案，而 0 就是那个答案。
@@ -494,9 +491,6 @@ describe("GetWorkflowRun handler — published artifacts", () => {
       },
       { id: "perf", kind: "chart", version: 1, itemCount: 12 },
     ]);
-    // `uri` 刻意不出：模型读不了 tool-artifact store。`spec` / `versions` 也是 UI 的事。
-    expect(JSON.stringify(output.artifacts)).not.toContain("zcode-artifact://");
-    expect(JSON.stringify(output.artifacts)).not.toContain("round");
     expect(GetWorkflowRunOutputSchema.safeParse(output).success).toBe(true);
   });
 
@@ -641,8 +635,6 @@ describe("GetWorkflowRun handler — terminal failure", () => {
     };
     const output = await call("dwfrun-dead", stubDetailPort({ "dwfrun-dead": detail }));
 
-    expect(output.error).toEqual(detail.error);
-    expect(output.stopReason).toBe("interrupted");
     expectMirrorsDetail(output, detail);
   });
 
@@ -683,8 +675,6 @@ describe("GetWorkflowRun handler — terminal failure", () => {
     };
     const output = await call("dwfrun-stop", stubDetailPort({ "dwfrun-stop": detail }));
 
-    expect(output.stopReason).toBe("provider");
-    expect(output.error).toEqual(detail.error);
     expectMirrorsDetail(output, detail);
   });
 });

@@ -1,88 +1,86 @@
-## English-only policy (mandatory)
+## 核心原则
 
-- **Every artifact in this repository is English. Nothing else.** This binds all code, comments, documentation, specs, commit messages, PR titles and descriptions, and developer/user-facing strings in tooling — for every agent and every model, with no exceptions.
-- Never introduce non-English comments, docs, or messages. When editing a file, convert any legacy non-English comments in the region you touch to English as part of the same change.
-- Exempt from rewriting: third-party/vendored files, generated files (e.g. `THIRD-PARTY-NOTICES.md`), quoted license texts, and product localization resources (`locales`/`i18n` data — UI translations are product content, not engineering prose).
+- 新增或修改行为前，先更新对应 spec；目录不存在时按需创建。先明确产品规则、状态所有者、接口和验收场景，再实现代码。
+- 以当前检出的源码、`package.json` 和架构策略为准。说明中只保留当前仓库提供的功能、命令和文件；删除功能时同步清理指令和技能中的引用。
+- 定位问题时，未明确要求修改代码就先调查原因。结合源码、日志和运行时证据，区分已确认原因与待验证假设。
+- 保留与任务无关的本地改动，不自行恢复已移除的模块或内部依赖。
 
-## Core principles
+## 命令与仓库结构
 
-- Before adding or changing behavior, update the corresponding spec first; create its directory if missing. Pin down product rules, state owners, interfaces, and acceptance scenarios before writing code.
-- Trust the checked-out source, `package.json`, and the architecture policy as the source of truth. Instructions may only reference features, commands, and files that exist in this repo; when removing a feature, clean up references in instructions and skills too.
-- When diagnosing a problem, investigate the cause first unless a code change was explicitly requested. Combine source, logs, and runtime evidence; separate confirmed causes from unverified hypotheses.
-- Preserve local changes unrelated to the task; do not restore removed modules or internal dependencies on your own initiative.
+开工前运行 `node scripts/check-workspace-freshness.mjs` 检查基线。Node 版本以 `mise.toml` 为准。
 
-## Commands and repo layout
+以下命令从仓库根目录执行：
 
-Run `node scripts/check-workspace-freshness.mjs` before starting work to check the baseline. The Node version follows `mise.toml`.
+| 用途             | 命令                                                      |
+| ---------------- | --------------------------------------------------------- |
+| 类型检查         | `pnpm typecheck`                                          |
+| Lint             | `pnpm lint` / `pnpm lint:fix`                             |
+| 格式检查         | `pnpm fmt:check`                                          |
+| 桌面开发         | `pnpm dev:desktop`                                        |
+| Web 开发         | `pnpm dev:web`                                            |
+| 提交前检查       | `pnpm verify:pre-push`（工作区、Lint、schema 与架构检查） |
+| 架构检查         | `pnpm architecture:check --changed`                       |
+| 模块阅读包       | `pnpm architecture:context <module-id>`                   |
+| 未使用依赖与导出 | `pnpm knip`                                               |
+| 导出引用查询     | `pnpm dep:refs --list-exports <file>`                     |
 
-Run from the repo root:
+App 业务单测已退役，不新增或恢复 App 业务单测 test/spec 或 `contract.test.ts`；保留 CLI、CUA、E2E、浏览器验收和工程门禁测试。工程 Vitest 使用 `pnpm test:engineering <文件>`，push 自动运行 `pnpm test:engineering:affected --scope push`，CLI/CUA 使用各包独立入口，不默认全量。范围见 [测试规格](docs/testing/unit-test-quality.md)，推送合同见 [pre-push 说明](docs/testing/pre-push-hook.md)。
 
-| Purpose                 | Command                                      |
-| ----------------------- | -------------------------------------------- |
-| Typecheck               | `pnpm typecheck`                             |
-| Lint                    | `pnpm lint` / `pnpm lint:fix`                |
-| Format check            | `pnpm fmt:check`                             |
-| Desktop dev             | `pnpm dev:desktop`                           |
-| Web dev                 | `pnpm dev:web`                               |
-| Pre-push check          | `pnpm verify:pre-push` (lint + architecture) |
-| Architecture check      | `pnpm architecture:check --changed`          |
-| Module reading bundle   | `pnpm architecture:context <module-id>`      |
-| Unused deps and exports | `pnpm knip`                                  |
-| Export reference lookup | `pnpm dep:refs --list-exports <file>`        |
+测试入口以目标包当前的 `package.json` 和实际测试文件为准，不假定存在统一的单测或 E2E 命令。
 
-Test entry points follow each target package's `package.json` and actual test files; do not assume a unified unit-test or E2E command.
+- `packages/desktop`：Electron main、host、renderer。
+- `packages/web`、`packages/server`：Web 客户端与服务端。
+- `packages/ui`：共享 React 组件、hooks 与 Zustand store。
+- `packages/services`：业务服务；`packages/rpc`：RPC 框架。
+- `packages/shared`：共享协议与类型；`packages/client`：Agent 客户端 SDK。
+- `apps/zcode-cli`：Agent CLI 与运行时。
+- `CONTEXT.md`：插件商店领域词汇；修改相关 UI 前阅读。
+- `DESIGN.md`：UI 设计规范；修改 UI 前阅读。
 
-- `packages/desktop`: Electron main, host, renderer.
-- `packages/web`, `packages/server`: web client and server.
-- `packages/ui`: shared React components, hooks, and the Zustand store.
-- `packages/services`: business services; `packages/rpc`: RPC framework.
-- `packages/shared`: shared protocol and types; `packages/client`: agent client SDK.
-- `apps/zcode-cli`: agent CLI and runtime.
-- `CONTEXT.md`: plugin-store domain glossary; read it before touching related UI.
-- `DESIGN.md`: UI design rules; read it before UI work.
+## 实现与验证
 
-## Implementation and verification
+- 代码改动使用 `.agents/skills/architecture-governance/SKILL.md`，先运行架构检查，再读取目标模块的受控上下文。
+- 避免重复状态和多条写入路径。明确唯一所有者、接口、依赖方向、事件顺序与幂等边界，不能用超时掩盖同步问题。
+- App 行为改动先更新 spec，确定 E2E、浏览器验收或可重复运行时场景；交互改动先维护 E2E 再改实现。工程工具、CLI/CUA 先补其回归测试。实际执行必要验证，未执行或环境受限时如实说明。
+- 修复 bug 时用中文注释说明原因和修复依据。发现设计缺陷时先与用户对齐，不不断增加兜底分支。
+- PR 描述须说明背景、设计意图与修改前后行为；包含 bugfix 时逐项说明触发场景、根因证据、修复机制及回归验证，并尽量关联已有工单链接。未确认的根因或引入提交如实标注，不根据模块或时间接近推断归因。
+- 涉及状态、时序、远端或异步同步的方案，用图展示所有者及事件顺序。
+- 必须执行 `pnpm typecheck` 和 `pnpm lint`，报告真实结果，不将已有失败写成通过。
+- 修改 React 组件或 hooks 后，必须运行 `pnpm lint`（Oxlint），检查 `react/exhaustive-deps` 和 `react/rules-of-hooks`。复核本次改动新增及相关的缺失、多余、不稳定依赖与调用位置诊断，不能因仅告警或退出码为 0 就忽略，也不机械补齐整个对象依赖或禁用规则。被根配置忽略的文件须按 [React Hooks 检查](docs/testing/react-hooks-lint.md) 补做专项扫描；渲染问题仍须运行时验证。
+- 使用异步文件和网络 IO；跨包导入使用公开入口，遵守现有路径别名。
+- 禁止 UI 直接调用 Repo、Service 引用 Runtime 具体实现、跨域导入实现细节及循环依赖。
 
-- For code changes use `.agents/skills/architecture-governance/SKILL.md`: run the architecture check first, then read the target module's governed context.
-- Avoid duplicated state and multiple write paths. Make the single owner, interfaces, dependency direction, event order, and idempotency boundaries explicit; never paper over synchronization issues with timeouts.
-- Add tests for behavior changes; interaction changes need E2E scenarios. Check that tests match the implementation, and actually run the verification that is available. Report honestly when a check was not run or the environment blocks it.
-- When fixing a bug, document the cause and the evidence for the fix in an English comment. When you find a design flaw, align with the user first instead of piling on fallback branches.
-- For designs involving state, timing, remote, or async synchronization, present owners and event order in a diagram.
-- Always run `pnpm typecheck` and `pnpm lint`; report the real results, and never present pre-existing failures as passes.
-- Use async file and network IO. Import across packages through public entry points and respect existing path aliases.
-- No direct UI-to-Repo calls, no Services referencing concrete Runtime implementations, no cross-domain imports of implementation details, no circular dependencies.
+## UI 与平台边界
 
-## UI and platform boundaries
+- 遵守 `DESIGN.md`，复用已有组件，兼顾桌面与手机 Web 的布局、交互、主题和国际化。
+- 组件通过 `packages/ui/src/hooks/` 访问服务；平台操作通过 `IPlatformService`（`packages/shared/src/platform.ts`），不直接调用 `window.zcode`。
+- 通过依赖注入处理 Desktop、Web、本地和远程环境的差异，并兼顾 Windows、macOS 和 Linux。
+- Zustand 状态位于 `packages/ui/src/store/`。广播同步的主题、语言等字段需要防止回环；UI 局部状态不应被误当作服务端事实。
+- hooks 中含 JSX 的文件使用 `.tsx`。
 
-- Follow `DESIGN.md`, reuse existing components, and account for desktop and mobile-web layout, interaction, theming, and internationalization.
-- Components access services through `packages/ui/src/hooks/`; platform operations go through `IPlatformService` (`packages/shared/src/platform.ts`), never `window.zcode` directly.
-- Handle Desktop, Web, local, and remote differences via dependency injection, covering Windows, macOS, and Linux.
-- Zustand state lives in `packages/ui/src/store/`. Broadcast-synced fields such as theme and language need loop protection; UI-local state must not be mistaken for server-side truth.
-- Hook files containing JSX use the `.tsx` extension.
+## 进程、协议与远程控制
 
-## Processes, protocol, and remote control
+- Desktop app 通过 stdio 与 Agent 通信。协议改动同步更新 `packages/shared/src/zcode-protocol/index.ts`，提供严格类型与运行时校验。
+- Main 负责窗口、原生操作、进程调度和消息转发，不承载 task/session 业务状态。
+- 每个窗口使用一个 window-scoped Local Host；本地 workspace 共享该 Host。远程 workspace 由窗口内的连接注册表管理，不另建 Desktop Remote Host。
+- 手机远控连接桌面已有 Host attachment，复用会话运行时；不为手机另起 Agent、Local Host 或远程会话。
+- Desktop 的 `desktop-continuous` 实时链路与手机的 `web-remote-replayable` 恢复链路必须明确区分。修改 stream、snapshot、queue 或重连时，同时验证两种语义。
+- 外部 relay 与 Main 只做鉴权、配对、心跳、转发及 attachment 调度，不保存任务队列、快照等业务状态。
+- 已接受的 busy/running 输入由 CLI/runtime `CommandInbox` 串行 admission；Renderer 只保留未提交草稿与 pending optimistic overlay，Host owner/lease 负责路由。
+- 保留 owner/lease、跨 Host 路由和 stale run 防护，不能仅根据单一路径删除边界判断。
 
-- The desktop app talks to the agent over stdio. Protocol changes must update `packages/shared/src/zcode-protocol/index.ts` with strict types and runtime validation.
-- Main handles windows, native operations, process scheduling, and message forwarding; it carries no task/session business state.
-- One window-scoped Local Host per window; local workspaces share that Host. Remote workspaces are managed by the in-window connection registry; do not create a separate Desktop Remote Host.
-- Phone remote control attaches to the desktop's existing Host and reuses session runtimes; never spin up a separate agent, Local Host, or remote session for the phone.
-- Keep the desktop `desktop-continuous` live link and the phone `web-remote-replayable` resume link clearly distinct. When touching stream, snapshot, queue, or reconnect, verify both semantics.
-- The external relay and Main only do auth, pairing, heartbeat, forwarding, and attachment scheduling; they store no task queues, snapshots, or other business state.
-- Accepted busy/running input is admitted serially by the CLI/runtime `CommandInbox`; the renderer keeps only uncommitted drafts and a pending optimistic overlay; the Host owner/lease is responsible for routing.
-- Keep owner/lease, cross-Host routing, and stale-run guards; never remove a boundary check because one path happens to be safe.
+## Workspace Identity
 
-## Workspace identity
+- `workspaceIdentity` 用于身份隔离，`workspacePath` 用于文件操作、命令 cwd、Git 和路径展示。
+- 身份 key 统一为 `workspaceIdentity?.trim() || workspacePath`，适用于去重、绑定、缓存、队列、持久化和请求关联。
+- 远程链路贯穿传递 `workspaceIdentity` 与 `remoteSessionId`，不得仅按路径匹配。
+- 新接口保留本地路径 fallback；远程 identity 复用现有构造和解析工具，不在业务代码中手写格式。
 
-- `workspaceIdentity` isolates identity; `workspacePath` is for file operations, command cwd, git, and path display.
-- The identity key is always `workspaceIdentity?.trim() || workspacePath` — use it for dedup, binding, caching, queues, persistence, and request correlation.
-- `workspaceIdentity` and `remoteSessionId` must be threaded through the entire remote path; never match by path alone.
-- New interfaces keep the local-path fallback; remote identity reuses the existing construction/parsing utilities — never hand-roll the format in business code.
+## 日志
 
-## Logging
-
-- UI logging goes through `packages/ui/src/logger.ts`, not `console.log` or `window.zcode?.log`.
-- Agent/session/runtime service logs use `createServiceLogger(scope)` (`packages/services/src/logger/serviceLogger.ts`).
-- `debug` is for high-frequency diagnostics — raw protocol data, stream chunks, per-item tool updates — and is not persisted in production.
-- `info` is for production-relevant events: process and session lifecycle, permission outcomes, one-time initialization.
-- `warn` is for recoverable anomalies; `error` is for unrecoverable failures — crashes, handshake failures, lost auth.
-- No credentials, real user data, or internal service addresses in logs, examples, or commits.
+- UI 使用 `packages/ui/src/logger.ts`，不直接使用 `console.log` 或 `window.zcode?.log`。
+- Agent/session/runtime 相关服务日志使用 `createServiceLogger(scope)`（`packages/services/src/logger/serviceLogger.ts`）。
+- `debug` 用于协议原始数据、流式 chunk 和逐条工具更新等高频诊断，生产环境不落盘。
+- `info` 用于进程和会话生命周期、权限结果、一次性初始化等生产可用事件。
+- `warn` 用于可恢复异常；`error` 用于崩溃、握手失败、鉴权丢失等不可恢复错误。
+- 不在日志、示例或提交中写入凭据、真实用户数据和内部服务地址。

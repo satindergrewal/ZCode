@@ -1,8 +1,9 @@
 import type { ResourceUsageCategory, ResourceUsageProcess } from "@zcode/shared";
 
-/** Fixed group order: core services / built-in plugins / community. */
+/** 四组固定顺序：基础服务 / 任务进程 / 内置插件 / 社区插件 */
 export const RESOURCE_USAGE_CATEGORY_ORDER: readonly ResourceUsageCategory[] = [
   "base",
+  "task",
   "builtin-plugin",
   "community-plugin",
 ];
@@ -12,9 +13,9 @@ export interface ResourceUsageGroupView {
   processCount: number;
   cpuPercent: number;
   memoryBytes: number;
-  /** Any process missing samples in this group. */
+  /** 组内是否有指标尚未采到的进程 */
   hasUnsampled: boolean;
-  /** CPU desc, memory desc, pid asc. */
+  /** 按 CPU 降序、内存降序、pid 升序 */
   processes: ResourceUsageProcess[];
 }
 

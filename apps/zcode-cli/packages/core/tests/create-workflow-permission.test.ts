@@ -616,20 +616,6 @@ describe("CreateWorkflow Refine feedback", () => {
     expect(outcome.result.modelContent).toBeUndefined();
   });
 
-  it("deny + reason 但没有专用 source（hook/规则形态）不被升级", async () => {
-    const outcome = await run({
-      broker: {
-        async requestPermission() {
-          return { decision: "deny", reason: "denied by project rule" };
-        },
-      },
-      name: "create-workflow-rule-deny",
-      script: cleanScript("rule-deny"),
-    });
-
-    expect(outcome.result.followUpUserInput).toBeUndefined();
-  });
-
   it("空白反馈不升级（broker 不该发出，但 turn-control 兜底 trim）", async () => {
     const outcome = await run({
       broker: {

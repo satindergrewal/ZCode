@@ -1,5 +1,6 @@
 /* oxlint-disable eslint(max-lines) -- input attachment staging and preview artifact discovery share one immutable snapshot boundary. */
 import { createHash } from "node:crypto";
+import { isWorkflowShareFallbackRow } from "#src/conversation-share/conversationShareWorkflowSnapshot.js";
 
 import {
   buildConversationPreviewArtifactCandidates,
@@ -12,7 +13,7 @@ import {
 import type {
   ArtifactRow,
   ConversationArtifactType,
-  ConversationRow,
+  WireConversationRow,
   TurnHeaderRow,
 } from "@zcode/shared/zcode-protocol-v4";
 import {
@@ -41,11 +42,11 @@ interface DiscoveredShareArtifact extends MaterializedShareArtifact {
 }
 
 export interface ConversationShareArtifactSnapshot {
-  rows: ConversationRow[];
+  rows: WireConversationRow[];
   bytesBySourceRef: Map<string, Uint8Array>;
   additionalArtifacts: ConversationSharePublicArtifact[];
   issues: ConversationShareFailureIssue[];
-  /** Non-blocking: skipped preview artifacts; publishing continues. */
+  /** 非阻断：被跳过的预览结果物，发布照常继续。 */
   warnings: ConversationShareFailureIssue[];
 }
 
@@ -81,34 +82,46 @@ function fileNameOf(path: string): string {
   return path.replace(/\\/gu, "/").split("/").at(-1) ?? path;
 }
 
-function extensionOf(path: string): string | null {
+/**
+ * 选择阶段预检与发布阶段共用的产物类型判定，只此一份。
+ * 修复原因：两处各写一份规则，曾出现预检提示“跳过”、发布却把无扩展名附件当作 txt 上传。
+ */
+export function shareFileExtension(path: string): string | undefined {
   const fileName = fileNameOf(path);
   const dot = fileName.lastIndexOf(".");
-  return dot > 0 && dot < fileName.length - 1 ? fileName.slice(dot + 1).toLowerCase() : null;
+  return dot > 0 && dot < fileName.length - 1 ? fileName.slice(dot + 1).toLowerCase() : undefined;
 }
 
-function matchAllowedArtifact(
+export function normalizeShareMimeType(mime: string): string {
+  return mime.split(";", 1)[0]?.trim().toLowerCase() || "application/octet-stream";
+}
+
+export function matchShareFileArtifact(
+  capabilities: ConversationShareCapabilities,
+  path: string,
+  mime: string,
+): { artifactType: ConversationArtifactType; extension: string; mimeType: string } | undefined {
+  const extension = shareFileExtension(path);
+  if (!extension) return undefined;
+  const mimeType = normalizeShareMimeType(mime);
+  const allowed = capabilities.allowed_artifacts.find(
+    (candidate) =>
+      candidate.extensions.some((value) => value.replace(/^\./u, "").toLowerCase() === extension) &&
+      candidate.mime_types.some((value) => value.toLowerCase() === mimeType),
+  );
+  return allowed ? { artifactType: allowed.type, extension, mimeType } : undefined;
+}
+
+export function matchAllowedArtifact(
   capabilities: ConversationShareCapabilities,
   candidate: Pick<ConversationPreviewArtifactCandidate, "mimeType" | "previewKind" | "sourceRef">,
-): { artifactType: ConversationArtifactType; mimeType: string } | null {
-  // Video/audio are preview-card candidates only; ConversationArtifactType has no media enum, so
-  // even an unexpected media entry in server capabilities must not re-enter the uploadable manifest.
+): ReturnType<typeof matchShareFileArtifact> {
+  // 视频/音频只是预览卡片候选；ConversationArtifactType 没有媒体枚举，即使服务端
+  // 能力列表意外包含媒体类型，也不能把它们重新放进可上传 manifest。
   if (candidate.previewKind === "video" || candidate.previewKind === "audio") {
-    return null;
+    return undefined;
   }
-  const extension = extensionOf(candidate.sourceRef);
-  if (!extension) return null;
-  const allowed = capabilities.allowed_artifacts.find(
-    (allowedCandidate) =>
-      allowedCandidate.extensions.some(
-        (candidateExtension) => candidateExtension.replace(/^\./u, "").toLowerCase() === extension,
-      ) &&
-      allowedCandidate.mime_types.some(
-        (candidateMimeType) => candidateMimeType.toLowerCase() === candidate.mimeType,
-      ),
-  );
-  if (!allowed) return null;
-  return { artifactType: allowed.type, mimeType: candidate.mimeType };
+  return matchShareFileArtifact(capabilities, candidate.sourceRef, candidate.mimeType);
 }
 
 async function materializeRegisteredArtifacts(options: {
@@ -129,9 +142,8 @@ async function materializeRegisteredArtifacts(options: {
           maxBytes: options.maxArtifactBytes,
         });
     const sha256 = createHash("sha256").update(bytes).digest("hex");
-    // Rows are recorded at tool completion and the user may edit the same path before publishing;
-    // re-verify current bytes or the projection/manifest describe the old file while multipart
-    // uploads the new one.
+    // Row 在工具完成时记录，用户可能在发布前修改同一路径；必须复验当前字节，
+    // 否则 projection/manifest 描述的是旧文件而 multipart 上传的是新文件。
     if (
       bytes.byteLength !== artifact.descriptor.size_bytes ||
       sha256 !== artifact.descriptor.sha256
@@ -150,7 +162,7 @@ async function discoverPreviewArtifacts(options: {
   >;
   artifactSource: ConversationShareArtifactSource;
   input: PublishTextConversationInput;
-  selectedRows: ConversationRow[];
+  selectedRows: WireConversationRow[];
   capabilities: ConversationShareCapabilities;
   revision: number;
   logEpoch: string;
@@ -184,7 +196,8 @@ async function discoverPreviewArtifacts(options: {
   }
   const assistantTextByProductTurnId = new Map<string, string[]>();
   for (const row of options.selectedRows) {
-    if (row.kind !== "assistantText" || !row.productTurnId) continue;
+    if (row.kind !== "assistantText" || !row.productTurnId || isWorkflowShareFallbackRow(row))
+      continue;
     const texts = assistantTextByProductTurnId.get(row.productTurnId) ?? [];
     texts.push(row.text);
     assistantTextByProductTurnId.set(row.productTurnId, texts);
@@ -227,9 +240,8 @@ async function discoverPreviewArtifacts(options: {
           baseLogEpoch: options.logEpoch,
         });
       } catch (error) {
-        // rows/range and fileChanges are two read-only RPCs; if the projection advances in between,
-        // continuing stitches together different revisions. Fail explicitly on a stale watermark
-        // before prepare.
+        // rows/range 与 fileChanges 是两次只读 RPC；若中间 projection 已推进，继续发布会
+        // 把不同 revision 的对话和文件拼在一起。陈旧水位必须在 prepare 前显式失败。
         const message = error instanceof Error ? error.message : String(error);
         if (message.includes("proto.staleRevision") || message.includes("proto.staleLogEpoch")) {
           throwDiscoveryError("Conversation changed while preparing share");
@@ -265,9 +277,8 @@ async function discoverPreviewArtifacts(options: {
     const previewCanonicalPaths = new Set<string>();
     const fallbackReadCache = new Map<string, { bytes: Uint8Array; canonicalPath: string }>();
     for (const candidate of candidatesForPublish) {
-      // Mirror the UI preview card: stat first to see if the card still exists, then judge share capability.
-      // Surface a warning when re-confirmation fails at publish time, or the share succeeds while
-      // silently dropping cards visible at selection.
+      // 与 UI 预览卡片保持一致：先 stat 决定卡片是否仍存在，再判断分享能力。
+      // 发布阶段重新确认失败时要回传 warning，避免“分享成功”却悄悄漏掉选择时可见的卡片。
       const visibleCandidateSource = {
         workspacePath: options.input.workspacePath,
         ref: candidate.sourceRef,
@@ -278,9 +289,8 @@ async function discoverPreviewArtifacts(options: {
           if (previewCanonicalPaths.has(stat.canonicalPath)) continue;
           previewCanonicalPaths.add(stat.canonicalPath);
         } else {
-          // artifactSource.stat is optional; not every test double or legacy runtime implements it.
-          // Fall back to read for existence, staying backward compatible: inline references still
-          // discover artifacts.
+          // artifactSource.stat 是可选能力，不是所有测试桩或历史运行时都实现。
+          // 缺省时以 read 做存在性确认，保持向后兼容：仍能从行内引用发现结果物。
           const materialized = await options.artifactSource.read({
             ...visibleCandidateSource,
             maxBytes: options.capabilities.max_artifact_bytes,
@@ -317,9 +327,8 @@ async function discoverPreviewArtifacts(options: {
     for (const candidate of visibleCandidates) {
       const match = matchAllowedArtifact(options.capabilities, candidate);
       if (!match) {
-        // A type missing from capabilities skips only that candidate and shares the rest; selection
-        // preflight and success state share this structured notice, so one unsupported file never
-        // fails the whole publish.
+        // 文件类型不在 capabilities 时只跳过该候选，分享其它消息；选择阶段 preflight 和成功态
+        // 共用这条结构化提示，不能再把单个不支持文件升级成整次发布失败。
         options.warnings.push({
           code: "artifact_type_not_allowed",
           scope: "artifact",
@@ -342,7 +351,7 @@ async function discoverPreviewArtifacts(options: {
         });
         continue;
       }
-      // Read even after stat passes: the file may change or vanish between selection and publish.
+      // stat 通过后仍需 read：文件可能在选择阶段到发布阶段之间被删除或变化。
       let materialized;
       const cached = fallbackReadCache.get(candidate.sourceRef);
       try {
@@ -356,11 +365,36 @@ async function discoverPreviewArtifacts(options: {
           });
         }
       } catch (error) {
+        if (error instanceof ConversationShareServiceError && error.kind === "limit_exceeded") {
+          // 超限仍然阻断，但要指明是哪个文件：此前只抛出无文件信息的 limit_exceeded，
+          // 界面只能提示“超过分享限制”，用户不知道该取消哪一轮。
+          throw new ConversationShareServiceError("limit_exceeded", error.message, {
+            reasonCode: "artifact_size_limit",
+            issues: [
+              {
+                code: "artifact_size_limit",
+                scope: "artifact",
+                rowId: header.rowId,
+                turnOrdinal: turnOrdinalByProductTurnId.get(productTurnId),
+                productTurnId,
+                artifactDisplayName: candidate.displayName,
+                artifactType: candidate.artifactType,
+                extension: candidate.displayName.split(".").at(-1)?.toLowerCase(),
+                mimeType: candidate.mimeType,
+                ...(typeof error.diagnostics?.actualBytes === "number"
+                  ? { actual: error.diagnostics.actualBytes }
+                  : {}),
+                limit: options.capabilities.max_artifact_bytes,
+              },
+            ],
+            cause: error,
+          });
+        }
         if (
           !(error instanceof ConversationShareServiceError) ||
           error.reasonCode !== "artifact_read_failed"
         ) {
-          // limit_exceeded / unsafe_structure still block: real constraints the user must resolve.
+          // unsafe_structure 等仍然阻断：那是需要用户处理的真实约束。
           throw error;
         }
         options.warnings.push({
@@ -409,7 +443,7 @@ async function discoverPreviewArtifacts(options: {
 async function readInputAttachment(options: {
   zcodeAgentService: Pick<IZCodeAgentService, "conversationAttachmentReadV4">;
   input: PublishTextConversationInput;
-  row: Extract<ConversationRow, { kind: "userInput" }>;
+  row: Extract<WireConversationRow, { kind: "userInput" }>;
   attachmentIndex: number;
   maxBytes: number;
 }): Promise<{ bytes: Uint8Array; mediaType: string }> {
@@ -484,12 +518,12 @@ async function readInputAttachment(options: {
 async function discoverInputAttachments(options: {
   zcodeAgentService: Pick<IZCodeAgentService, "conversationAttachmentReadV4">;
   input: PublishTextConversationInput;
-  selectedRows: ConversationRow[];
+  selectedRows: WireConversationRow[];
   capabilities: ConversationShareCapabilities;
   warnings: ConversationShareFailureIssue[];
   turnOrdinalByProductTurnId?: ReadonlyMap<string, number>;
 }): Promise<{
-  rows: ConversationRow[];
+  rows: WireConversationRow[];
   artifacts: ConversationSharePublicArtifact[];
   bytesBySourceRef: Map<string, Uint8Array>;
 }> {
@@ -505,27 +539,25 @@ async function discoverInputAttachments(options: {
     if (row.kind !== "userInput" || !row.attachments || row.attachments.length === 0) continue;
     const nextAttachments = [];
     for (const [attachmentIndex, attachment] of row.attachments.entries()) {
-      const extension = extensionOf(attachment.fileName) ?? "txt";
-      const mimeType = attachment.mime.split(";", 1)[0]?.trim().toLowerCase() || "text/plain";
-      const allowed = options.capabilities.allowed_artifacts.find(
-        (candidate) =>
-          candidate.extensions.some(
-            (value) => value.replace(/^\./u, "").toLowerCase() === extension,
-          ) && candidate.mime_types.some((value) => value.toLowerCase() === mimeType),
+      const allowed = matchShareFileArtifact(
+        options.capabilities,
+        attachment.fileName,
+        attachment.mime,
       );
       const turnOrdinal = row.productTurnId
         ? options.turnOrdinalByProductTurnId?.get(row.productTurnId)
         : undefined;
       if (!allowed) {
+        const extension = shareFileExtension(attachment.fileName);
         options.warnings.push({
           code: "artifact_type_not_allowed",
           scope: "artifact",
           rowId: row.rowId,
           ...(turnOrdinal === undefined ? {} : { turnOrdinal }),
           artifactDisplayName: attachment.fileName,
-          artifactType: extension === "txt" ? "text" : extension,
-          extension,
-          mimeType,
+          artifactType: extension === "txt" ? "text" : (extension ?? "unknown"),
+          ...(extension ? { extension } : {}),
+          mimeType: normalizeShareMimeType(attachment.mime),
           allowedArtifacts: options.capabilities.allowed_artifacts.map((candidate) => ({
             type: candidate.type,
             extensions: candidate.extensions,
@@ -555,10 +587,10 @@ async function discoverInputAttachments(options: {
             artifact_version: 1,
             state: "current",
             ref,
-            artifact_type: allowed.type,
+            artifact_type: allowed.artifactType,
             display_name: attachment.fileName,
-            extension,
-            mime_type: mimeType,
+            extension: allowed.extension,
+            mime_type: allowed.mimeType,
             size_bytes: materialized.bytes.byteLength,
             sha256,
           },
@@ -586,9 +618,8 @@ async function discoverInputAttachments(options: {
           faultCode === ZCODE_ATTACHMENT_FAULT_CODES.previewTooLarge ||
           faultCode === ZCODE_ATTACHMENT_FAULT_CODES.shareStatTooLarge
         ) {
-          // Size overflow is a definite block; never downgrade to an attachment-unavailable warning
-          // and publish silently - receivers get no artifact and sharers cannot see the error class
-          // (same-named preflight classification).
+          // 容量超限是确定阻断，不能降级成「附件不可用」warning 后静默发布——
+          // 那样接收者拿不到附件，分享者也看不出错误类别（见预检同名分类）。
           throw new ConversationShareServiceError(
             "limit_exceeded",
             "Conversation input attachment exceeds the artifact size limit",
@@ -602,9 +633,9 @@ async function discoverInputAttachments(options: {
                   ...(turnOrdinal === undefined ? {} : { turnOrdinal }),
                   ...(row.productTurnId ? { productTurnId: row.productTurnId } : {}),
                   artifactDisplayName: attachment.fileName,
-                  artifactType: allowed.type,
-                  extension,
-                  mimeType,
+                  artifactType: allowed.artifactType,
+                  extension: allowed.extension,
+                  mimeType: allowed.mimeType,
                   limit: options.capabilities.max_artifact_bytes,
                 },
               ],
@@ -618,9 +649,9 @@ async function discoverInputAttachments(options: {
           ...(turnOrdinal === undefined ? {} : { turnOrdinal }),
           ...(row.productTurnId ? { productTurnId: row.productTurnId } : {}),
           artifactDisplayName: attachment.fileName,
-          artifactType: allowed.type,
-          extension,
-          mimeType,
+          artifactType: allowed.artifactType,
+          extension: allowed.extension,
+          mimeType: allowed.mimeType,
           availability:
             faultCode === ZCODE_ATTACHMENT_FAULT_CODES.shareStatNotFound ||
             faultCode === ZCODE_ATTACHMENT_FAULT_CODES.statNotFile ||
@@ -641,9 +672,9 @@ async function discoverInputAttachments(options: {
 }
 
 function insertDiscoveredArtifacts(
-  selectedRows: ConversationRow[],
+  selectedRows: WireConversationRow[],
   artifacts: DiscoveredShareArtifact[],
-): ConversationRow[] {
+): WireConversationRow[] {
   if (artifacts.length === 0) return selectedRows;
   const artifactsByProductTurnId = new Map<string, ArtifactRow[]>();
   for (const artifact of artifacts) {
@@ -671,7 +702,7 @@ export async function buildConversationShareArtifactSnapshot(options: {
   >;
   artifactSource: ConversationShareArtifactSource;
   input: PublishTextConversationInput;
-  selectedRows: ConversationRow[];
+  selectedRows: WireConversationRow[];
   registeredArtifacts: ConversationSharePublicArtifact[];
   inlineBytesBySourceRef?: ReadonlyMap<string, Uint8Array>;
   capabilities: ConversationShareCapabilities;

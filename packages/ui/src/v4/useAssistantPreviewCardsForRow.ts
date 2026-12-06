@@ -10,6 +10,7 @@ import {
   type AssistantPreviewCard,
 } from "@/lib/assistantPreviewCards.js";
 import { logger } from "@/logger.js";
+import { shouldResyncForStaleAuthority } from "@/v4/staleAuthorityRecovery.js";
 import type {
   ConversationFileChangesRequestOptions,
   ConversationFileChangesState,
@@ -35,7 +36,14 @@ interface LoadedChangedPaths {
   paths: readonly string[];
 }
 
+interface StaleRetryState {
+  key: string;
+  attempt: number;
+}
+
 const EMPTY_CHANGED_FILE_PATHS: readonly string[] = [];
+const STALE_FILE_CHANGES_MAX_RETRIES = 3;
+const STALE_FILE_CHANGES_RETRY_BASE_DELAY_MS = 150;
 
 function joinAssistantTurnText(rows: readonly AssistantTextRow[]): string {
   return rows
@@ -88,15 +96,18 @@ export function useAssistantPreviewCardsForAssistantTextRow({
     ? `${target.rowId}:${target.entityId}:${fileChangesState ?? "unknown"}`
     : "";
   const [loadedChangedPaths, setLoadedChangedPaths] = useState<LoadedChangedPaths | null>(null);
+  const [staleRetry, setStaleRetry] = useState<StaleRetryState | null>(null);
+  const staleRetryAttempt = staleRetry?.key === requestKey ? staleRetry.attempt : 0;
 
   useEffect(() => {
     if (!needsFileChanges || !fetchFileChanges || !target) return;
-    // After a rewind, the header reverted state is the authoritative projection; suppress md/html immediately, no details-RPC wait.
+    // rewind 后 header 的 reverted 状态是权威投影；无需等待详情 RPC，立即抑制 md/html。
     if (fileChangesState === "reverted") return;
 
     let disposed = false;
-    // V4 fileChanges accepts turnHeader only; assistantText is for body copy and card anchors only.
-    // Project Office/PDF synchronously under an empty gate; read turn details only once md/html actually appear.
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    // V4 fileChanges 只接受 turnHeader；assistantText 仅用于正文和卡片锚点。
+    // 先用空门控同步投影 Office/PDF；只有确实出现 md/html 时才读取本轮明细。
     void fetchFileChanges(target, {
       cachePolicy: "terminal",
       fileChangesState,
@@ -110,21 +121,35 @@ export function useAssistantPreviewCardsForAssistantTextRow({
       },
       (error: unknown) => {
         if (disposed) return;
-        logger.warn(
-          "[AssistantPreviewCards] failed to load turn file changes; Markdown/HTML cards suppressed",
-          {
-            error: error instanceof Error ? error.message : String(error),
-            rowId: target.rowId,
-          },
-        );
+        // Bug 根因：turn 刚 complete 时 projection revision 仍会被后续事件推进，查询带的
+        // baseRevision 会被 Agent 判为 proto.staleRevision。requestKey 不含 revision，若这里
+        // 记成空列表，本轮 md/html 卡片会一直被抑制；SessionPane 已删除失败缓存并触发
+        // stale recovery，稍后用最新 revision 重查即可。
+        if (
+          shouldResyncForStaleAuthority(error) &&
+          staleRetryAttempt < STALE_FILE_CHANGES_MAX_RETRIES
+        ) {
+          retryTimer = setTimeout(
+            () => {
+              setStaleRetry({ key: requestKey, attempt: staleRetryAttempt + 1 });
+            },
+            STALE_FILE_CHANGES_RETRY_BASE_DELAY_MS * (staleRetryAttempt + 1),
+          );
+          return;
+        }
+        logger.warn("[AssistantPreviewCards] 读取本轮文件变更失败，已抑制 Markdown/HTML 卡片", {
+          error: error instanceof Error ? error.message : String(error),
+          rowId: target.rowId,
+        });
         setLoadedChangedPaths({ key: requestKey, paths: [] });
       },
     );
 
     return () => {
       disposed = true;
+      if (retryTimer !== undefined) clearTimeout(retryTimer);
     };
-  }, [fetchFileChanges, fileChangesState, needsFileChanges, requestKey, target]);
+  }, [fetchFileChanges, fileChangesState, needsFileChanges, requestKey, staleRetryAttempt, target]);
 
   const changedFilePaths =
     needsFileChanges && loadedChangedPaths?.key === requestKey

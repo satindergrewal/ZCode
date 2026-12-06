@@ -1,36 +1,49 @@
-import { sessionCreateTelemetrySchema, type RendererTelemetryEventPayload } from "@zcode/shared";
-/* eslint-disable max-lines -- web remote control bootstrapping, failure screens and the web platform bridge live in this entry for now. */
+// 远控 / 分享网页运行在用户自己的浏览器里，版本不受我们控制。
+// ZCT-2118215639243444224：Chrome 109 没有 Array.prototype.toSorted，Hook 详情组件渲染时抛
+// TypeError，区域错误边界显示“这块界面出了点问题”。Vite 只降级语法、不补运行时 API，
+// 这里只补产物实际用到、且高于构建语法基线的 API；core-js 会先检测原生实现，不覆盖新版浏览器。
+// 必须放在最前面：ES module 按 import 顺序求值，其他模块执行前 API 需已就绪。
+// 范围与新增规则见 docs/web-remote-control/web-browser-support.md。
+import "core-js/stable/array/to-sorted";
+import "core-js/stable/array/to-reversed";
+import "core-js/stable/object/group-by";
+import { createWebPlatform } from "#src/platform/index.js";
+import { mobilePluginDiscoveryTelemetrySchema } from "@zcode/shared";
+import {
+  sessionCreateTelemetrySchema,
+  WEB_REMOTE_CONTROL_WORKSPACE_RECONNECT_TIMEOUT_MS,
+  createWebRemoteControlConnectionRecoveryTimeoutFailure,
+  resolveWebRemoteControlRelayWsUrl,
+  matchesWebRemoteControlRoutePath,
+  resolveWebRemoteControlWorkspaceKey,
+} from "@zcode/shared";
+/* eslint-disable max-lines -- Web 远程控制启动、错误页和 web 平台桥接暂时集中在入口编排。 */
+import type { ComponentProps } from "react";
 import { createRoot } from "react-dom/client";
 import {
   AppErrorBoundary,
+  ensurePendingTaskDraft,
+  readPendingTaskDraft,
+  readComposerWorkspaceScope,
   Root,
   ZCodeIntlProvider,
   generateMobileDeviceFingerprint,
-  installDocumentHiddenMotionPause,
-  playTaskNotificationSound,
   setStreamClientId,
   setWebRemoteControlTerminalTransportState,
   type Theme,
   type WebRemoteControlTerminalTransportState as UiWebRemoteControlTerminalTransportState,
 } from "@zcode/ui";
-import "@zcode/ui/styles.css";
+import "./styles.css";
 import {
   connectViaProtocol,
   connectViaWebSocket,
   createAcknowledgedWebRemoteControlRelayProtocol,
-  type WebSocketConnectionCloseEvent,
 } from "@zcode/client";
-import {
-  WEB_REMOTE_CONTROL_WORKSPACE_RECONNECT_TIMEOUT_MS,
-  resolveWebRemoteControlRelayWsUrl,
-} from "@zcode/shared";
+
 import { WebCallbackPage } from "./auth/WebCallbackPage.js";
-import { WebLoggedInWaitingPage } from "./auth/WebLoggedInWaitingPage.js";
 import { WebLoginPage } from "./auth/WebLoginPage.js";
 import { createWebAuthService } from "./auth/webAuthService.js";
 import { WEB_ZAI_OAUTH_CONFIG, resolveWebAuthDevReturnTo } from "./auth/webZaiOAuthConfig.js";
-import { parseOAuthState, resolveSafeAppReturnTo } from "./auth/oauthStateCodec.js";
-import { resolveWebCommunityUrl, resolveWebHelpConfig } from "./communityUrl.js";
 import {
   ConversationShareLandingLoader,
   ConversationShareLandingStatus,
@@ -44,8 +57,6 @@ import {
   resolveConversationShareCodeFromPath,
 } from "./share/conversationShareRoute.js";
 import type {
-  IPlatformService,
-  WebRemoteControlBootstrapErrorResponse,
   WebRemoteControlFailure,
   WebRemoteControlFailureReason,
   WebRemoteControlPlatformMethod,
@@ -54,56 +65,56 @@ import type {
   WebRemoteControlPlatformRequestPayload,
   WebRemoteControlPlatformResponsePayload,
   WebRemoteControlWindowBootstrapResult,
-  WebRemoteControlWindowControlReadyEvent,
   WebRemoteControlWorkspaceBridge,
   WebRemoteControlWorkspaceListResult,
   WebRemoteControlMobileNavigationIntent,
   WebRemoteControlTaskTarget,
   WebRemoteControlWorkspaceSwitchOptions,
-  WebRemoteControlStatus,
   WebRemoteControlAppPayload,
   WebRemoteControlExternalWorkspaceBridge,
-  RemoteTarget,
   ServerRemoteInfo,
-  UserInfo,
 } from "@zcode/shared";
+
 import {
-  matchesWebRemoteControlRoutePath,
-  parseWebRemoteControlExternalQrParams,
-  resolveWebRemoteControlFailureReasonFromCloseCode,
-  resolveWebRemoteControlInitialWorkspaceSelection,
-  resolveWebRemoteControlWorkspaceKey,
-} from "@zcode/shared";
-import { createBrowserWebRemoteControlRelayAuthProvider } from "./webRemoteControlRelayAuthProvider.js";
-import {
+  WebRemoteControlEntry,
+  isWebRemoteControlOAuthCallback,
+  type WebRemoteControlEntryConnection,
+  createWebRemoteControlV2TokenClient,
+  readKnownDevices,
+  createWebRemoteControlDeviceClient,
+  createWebRemoteControlBridgeRecoveryRunner,
+  acceptWebRemoteControlBridgeInvalidation,
+  resolveWebRemoteControlRecoveryTarget,
+  getWebRemoteControlBridgeRecoveryRetryDelay,
   WebRemoteControlTerminalTransport,
   type WebRemoteControlTerminalTransportDiagnostic,
   type WebRemoteControlTerminalTransportState,
   createWebRemoteControlAppPayloadRequester,
   createWebRemoteControlRelayRequestRecovery,
-} from "./webRemoteControlTransport.js";
-import { createWebRemoteControlLifecycleRecovery } from "./webRemoteControlLifecycle.js";
-import {
+  createWebRemoteControlLifecycleRecovery,
   WEB_REMOTE_CONTROL_DEFAULT_THEME,
   resolveWebRemoteControlInitialTheme,
-  seedWebRemoteControlThemePreference,
-} from "./webRemoteControlThemeSeed.js";
-import {
-  WebRemoteControlFailureScreen,
-  resolveWebRemoteControlScreenLocale,
-} from "./webRemoteControlFailureScreen.js";
-import { collectWebRemoteControlMobileDeviceInfo } from "./webRemoteControlDeviceInfo.js";
-import { createWebRemoteControlVersionGuard } from "./webRemoteControlVersion.js";
-import { showWebRemoteControlVersionNotice } from "./webRemoteControlVersionNotice.js";
-import { resolveWebRemoteControlRoutePath } from "./webRemoteControlRoute.js";
-import {
+  collectWebRemoteControlMobileDeviceInfo,
+  createWebRemoteControlVersionGuard,
+  resolveWebRemoteControlRoutePath,
   registerWebRemoteControlWorkspaceBridgeServices,
+  connectWebRemoteControlWorkspaceBridgeServices,
+  replayWebRemoteControlWorkspaceBridgeFrames,
+  createWebRemoteControlTaskViewPublisher,
   type WebRemoteControlWorkspaceBridgeServiceRegistration,
-} from "./webRemoteControlWorkspaceBridgeSession.js";
-import {
   markWebRemoteControlBridgeTaskRead,
   markWebRemoteControlTaskRead,
-} from "./webRemoteControlTaskRead.js";
+} from "#src/web-remote-control/index.js";
+
+import {
+  WebRemoteControlDeviceListPage,
+  WebRemoteControlLoadingScreen,
+  type WebRemoteControlConnectingDevice,
+  WebRemoteControlFailureScreen,
+  resolveWebRemoteControlScreenLocale,
+  showWebRemoteControlVersionNotice,
+} from "#src/web-remote-control/views.js";
+
 type RootServices = Parameters<typeof Root>[0]["services"];
 type ServiceMethod = (...args: any[]) => unknown;
 
@@ -111,7 +122,7 @@ function logWebRemoteControlTaskReadFailure(
   error: unknown,
   context: { taskId: string; workspaceKey: string },
 ): void {
-  console.warn("[web-remote-control] failed to mark phone task read", {
+  console.warn("[web-remote-control] 标记手机端 task 已读失败", {
     error: error instanceof Error ? error.message : String(error),
     taskId: context.taskId,
     workspaceKey: context.workspaceKey,
@@ -129,8 +140,8 @@ async function markCurrentWebRemoteControlBridgeTaskRead({
 }): Promise<void> {
   const taskWorkspaceKey = resolveWebRemoteControlWorkspaceKey(task);
   if (taskWorkspaceKey !== bridge.workspaceKey) {
-    // Fix: same-path remote workspaces may belong to different identities; never reuse the current bridge to write another connection.
-    console.warn("[web-remote-control] skipping cross-workspace task mark-read", {
+    // 修复原因：同路径 remote workspace 可能属于不同 identity，禁止误用当前 bridge 写另一条连接。
+    console.warn("[web-remote-control] 跳过跨 workspace 的 task 已读写入", {
       taskId: task.taskId,
       taskWorkspaceKey,
       bridgeWorkspaceKey: bridge.workspaceKey,
@@ -185,10 +196,10 @@ function resolveWebThemePreference(defaultTheme: Theme = WEB_REMOTE_CONTROL_DEFA
   return resolveWebRemoteControlInitialTheme({ storedTheme: saved, defaultTheme });
 }
 
-// Theme init: Zai dark default, the useTheme hook owns it from here.
-// system mode queries the OS preference; other modes use the stored value directly.
+// 初始化主题：默认 Zai dark，后续由 useTheme hook 接管
+// system 模式下需要查询系统偏好；非 system 模式直接用存储值
 {
-  // Share pages default light without a stored theme, else keep theirs; other web pages stay dark by default.
+  // 分享页没有本地主题配置时使用浅色，已有配置仍然沿用；其他 Web 页面继续默认深色。
   const saved = resolveWebThemePreference(
     isConversationSharePath(window.location.pathname) ? "zai-light" : undefined,
   );
@@ -215,18 +226,11 @@ function resolveWebThemePreference(defaultTheme: Theme = WEB_REMOTE_CONTROL_DEFA
   document.documentElement.classList.toggle("theme-zai-dark", appliedTheme === "zai-dark");
 }
 
-async function resolveFeedbackUrl(): Promise<string | undefined> {
-  return (await resolveWebHelpConfig()).feedback_url;
-}
-
-// Disable CSS animations while the tab/app is backgrounded so DocumentTimeline never holds detached DOM.
-installDocumentHiddenMotionPause();
 const root = createRoot(document.getElementById("root")!);
 const webAuthService = createWebAuthService();
 let isPageUnloading = false;
-let isSwitchingWebRemoteControlWorkspace = false;
 
-// Init the web streaming clientId so every hook uses a stable id before first render.
+// 初始化 Web 端流式 clientId，确保所有 hook 在首次渲染前就使用稳定 ID
 {
   setStreamClientId(generateMobileDeviceFingerprint());
 }
@@ -234,21 +238,6 @@ let isSwitchingWebRemoteControlWorkspace = false;
 window.addEventListener("beforeunload", () => {
   isPageUnloading = true;
 });
-
-interface WebRemoteControlProxyOptions {
-  token: string;
-  relayOrigin: string;
-  windowControlSessionId: string;
-  mobileConnectionId: string;
-}
-
-interface WebRemoteControlPlatformProxy {
-  reportTelemetryEvent?: (event: RendererTelemetryEventPayload) => void;
-  requestPlatformMethod<K extends WebRemoteControlPlatformMethod>(
-    method: K,
-    args?: WebRemoteControlPlatformMethodArgsMap[K],
-  ): Promise<WebRemoteControlPlatformMethodResultMap[K]>;
-}
 
 interface WebBootstrapResult {
   wsUrl: string;
@@ -268,8 +257,26 @@ function renderWebRemoteControlFailure(failure: WebRemoteControlFailure): void {
     <WebRemoteControlFailureScreen
       failure={failure}
       locale={resolveWebRemoteControlScreenLocale(navigator.language)}
+      primaryActionLabel={
+        failure.reason === "device-not-owned"
+          ? isZhLocale()
+            ? "切换账号"
+            : "Switch account"
+          : undefined
+      }
+      secondaryAction={
+        isWebRemoteControlRoute()
+          ? {
+              label: isZhLocale() ? "选择其他设备" : "Choose another device",
+              onClick: () => {
+                void remoteEntry.chooseOtherDevice();
+              },
+            }
+          : undefined
+      }
       onReload={() => {
-        window.location.reload();
+        if (failure.reason === "device-not-owned") void remoteEntry.switchAccount();
+        else window.location.reload();
       }}
     />,
   );
@@ -277,59 +284,38 @@ function renderWebRemoteControlFailure(failure: WebRemoteControlFailure): void {
 
 function isWebOAuthCallback(params: URLSearchParams): boolean {
   return (
-    ["/web-remote/callback", "/cn/share/callback", "/share/callback"].includes(
-      window.location.pathname,
-    ) &&
-    params.has("state") &&
-    (params.has("code") || params.has("error"))
+    isWebRemoteControlOAuthCallback(new URL(window.location.href)) ||
+    (["/cn/share/callback", "/share/callback"].includes(window.location.pathname) &&
+      params.has("state") &&
+      // BigModel 的 authCode 要先进入回调页，才能由 provider 归一化为 code。
+      (params.has("code") || params.has("authCode") || params.has("error")))
   );
-}
-
-function isWebRemoteRoute(): boolean {
-  return window.location.pathname === "/web-remote" || window.location.pathname === "/web-remote/";
-}
-
-function shouldUseWebRemoteAuth(params: URLSearchParams): boolean {
-  void params;
-  return isWebRemoteRoute();
-}
-
-function resolveWebRemoteAppReturnTo(params: URLSearchParams): string {
-  if (isWebRemoteRoute() || !params.has("remoteControlToken")) {
-    return window.location.href;
-  }
-
-  const appReturnTo = new URL(window.location.href);
-  appReturnTo.pathname = "/web-remote";
-  return appReturnTo.toString();
 }
 
 function renderWebAuthCallbackPage(): void {
   document.title = "ZCode - Web Remote Control Sign In";
-  const callbackState = parseOAuthState(
-    new URLSearchParams(window.location.search).get("state") ?? "",
-  );
-  const safeRetryTarget = resolveSafeAppReturnTo(callbackState?.app_return_to);
+  // 区域登录的 state 来自服务端，回跳地址只记在 pending 里；必须在 handleCallback 取出前读取。
+  const safeRetryTarget = webAuthService.resolveCallbackReturnTo(window.location.href);
   root.render(
     <WebCallbackPage
       authService={webAuthService}
       onSuccess={({ appReturnTo }) => {
-        window.location.replace(appReturnTo ?? "/web-remote");
+        window.location.replace(appReturnTo ?? "/remote/v4");
       }}
       onRetry={() => {
-        window.location.replace(safeRetryTarget ?? "/web-remote");
+        window.location.replace(safeRetryTarget ?? "/remote/v4");
       }}
     />,
   );
 }
 
 async function renderConversationSharePage(): Promise<void> {
-  // Page language follows the path prefix: /cn/share zh, bare /share en.
+  // 页面语言跟随路径前缀：/cn/share 中文，裸 /share 英文。
   const routeLocale = resolveConversationShareRouteLocale(window.location.pathname);
-  // index.html pins lang="en"; without syncing, the zh share page misreports its language to a11y and translators.
+  // index.html 固定 lang="en"；不同步会让中文分享页对无障碍与浏览器翻译都报错语言。
   document.documentElement.lang = routeLocale;
-  // Share pages must set title or the tab shows index.html's generic one.
-  // The conversation title arrives with the preview; set a correctly-localized fallback first.
+  // 分享页必须设置 title：否则浏览器标签只显示 index.html 的通用标题。
+  // 会话标题要等 preview 加载完，先给一个语言正确的兜底。
   document.title = routeLocale === "zh-CN" ? "ZCode 会话分享" : "ZCode Conversation Share";
   const shareCode = resolveConversationShareCodeFromPath(window.location.pathname);
   if (!shareCode) {
@@ -346,8 +332,8 @@ async function renderConversationSharePage(): Promise<void> {
     import.meta.env.VITE_ZCODE_BASE_URL?.trim().replace(/\/+$/u, "") || window.location.origin;
   const mockMode =
     import.meta.env.DEV && import.meta.env.VITE_CONVERSATION_SHARE_PREVIEW_MOCK === "true";
-  // A share load failure needs more than a generic network line: distinguish mock, endpoint config or cross-origin fetch.
-  // Log only the runtime route and endpoint, never the full pathname, keeping share codes out of logs.
+  // Share 加载失败不能只有通用 network 文案：需要区分 mock、endpoint 配置或跨域 fetch。
+  // 这里只记录运行时路由与 endpoint，不记录完整 pathname，避免把 share code 写入日志。
   console.info("[conversation-share-web]", "preview_runtime_initialized", {
     browserOrigin: window.location.origin,
     routeKind: "canonical",
@@ -376,13 +362,14 @@ async function renderConversationSharePage(): Promise<void> {
       shareCode={shareCode}
       client={client}
       getAccessToken={() => getMockToken() ?? webAuthService.getZCodeJwtToken()}
-      onLogin={(provider) => {
+      onLogin={(provider, signal) => {
         if (mockMode) {
           window.sessionStorage.setItem("zcode:share:mock-auth", "owner");
           window.location.reload();
           return;
         }
-        webAuthService.startLogin({
+        return webAuthService.startLogin({
+          signal,
           provider,
           appReturnTo: window.location.href,
           redirectUri: WEB_ZAI_OAUTH_CONFIG.shareRedirectUri,
@@ -399,470 +386,62 @@ async function renderConversationSharePage(): Promise<void> {
 function renderWebLoginPage(): void {
   document.title = "ZCode - Web Remote Control Sign In";
   root.render(
-    <WebLoginPage
-      onLogin={() => {
-        const params = new URLSearchParams(window.location.search);
-        webAuthService.startLogin({
-          devReturnTo: resolveWebAuthDevReturnTo(WEB_ZAI_OAUTH_CONFIG),
-          appReturnTo: resolveWebRemoteAppReturnTo(params),
-        });
-      }}
-    />,
+    <WebLoginPage onLogin={(provider, signal) => remoteEntry.startLogin(provider, signal)} />,
   );
 }
 
-function renderWebLoggedInWaitingPage(user: UserInfo): void {
-  document.title = "ZCode - Web Remote Control";
-  root.render(
-    <WebLoggedInWaitingPage
-      user={user}
-      onLogout={async () => {
-        await webAuthService.logout();
-        window.location.replace("/web-remote");
-      }}
-    />,
-  );
-}
+// 访问 window.localStorage 本身在部分浏览器会抛错，统一包在方法里交给调用方兜底。
+const webRemoteControlStorage: Pick<Storage, "getItem" | "setItem"> = {
+  getItem: (key) => window.localStorage.getItem(key),
+  setItem: (key, value) => window.localStorage.setItem(key, value),
+};
+
+const remoteEntry = new WebRemoteControlEntry({
+  auth: webAuthService,
+  getHref: () => window.location.href,
+  replaceHref: (href) => window.history.replaceState(window.history.state, "", href),
+  storage: webRemoteControlStorage,
+  locale: resolveWebRemoteControlScreenLocale(navigator.language),
+  devices: createWebRemoteControlDeviceClient(window.location.origin),
+  subscribeVisible: (listener) => {
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") listener();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => document.removeEventListener("visibilitychange", onVisibilityChange);
+  },
+  loginOptions: { devReturnTo: resolveWebAuthDevReturnTo(WEB_ZAI_OAUTH_CONFIG) },
+  token: createWebRemoteControlV2TokenClient(window.location.origin),
+  connect: (connection) => {
+    void bootstrapExternalRelayWebRemoteControl(connection);
+  },
+  onView: (view) => {
+    if (view.kind === "callback") renderWebAuthCallbackPage();
+    else if (view.kind === "login") renderWebLoginPage();
+    else if (view.kind === "devices") {
+      document.title = "ZCode - Web Remote Control";
+      root.render(
+        <WebRemoteControlDeviceListPage
+          view={view}
+          onSelect={(sid) => remoteEntry.selectDevice(sid)}
+          onRefresh={() => {
+            void remoteEntry.refreshDevices();
+          }}
+          onSwitchAccount={() => {
+            void remoteEntry.switchAccount();
+          }}
+          locale={resolveWebRemoteControlScreenLocale(navigator.language)}
+        />,
+      );
+    } else if (view.kind === "failure") renderWebRemoteControlFailure(view.failure);
+  },
+});
 
 function toWebRemoteControlFailure(
   reason: WebRemoteControlFailureReason,
   message?: string,
 ): WebRemoteControlFailure {
   return { reason, message };
-}
-
-function parseWebRemoteControlBootstrapError(payload: unknown): WebRemoteControlFailure | null {
-  if (typeof payload !== "object" || payload == null) {
-    return null;
-  }
-
-  const record = payload as Partial<WebRemoteControlBootstrapErrorResponse>;
-  if (typeof record.reason !== "string") {
-    return null;
-  }
-
-  return toWebRemoteControlFailure(
-    record.reason as WebRemoteControlFailureReason,
-    typeof record.error === "string" ? record.error : undefined,
-  );
-}
-
-function mapWebRemoteControlSocketCloseToFailure(event: {
-  code: number;
-  reason: string;
-}): WebRemoteControlFailure {
-  const resolvedReason =
-    resolveWebRemoteControlFailureReasonFromCloseCode(event.code) ??
-    (event.reason as WebRemoteControlFailureReason | "");
-
-  switch (resolvedReason) {
-    case "session-not-found":
-    case "session-expired":
-    case "session-conflict":
-    case "workspace-closed":
-    case "desktop-disconnected":
-    case "invalid-mobile-connection":
-    case "desktop-bootstrap-timeout":
-    case "connection-recovery-timeout":
-      return toWebRemoteControlFailure(resolvedReason, event.reason || undefined);
-    default:
-      return toWebRemoteControlFailure(
-        "relay-unavailable",
-        event.reason || "Web remote control connection closed unexpectedly.",
-      );
-  }
-}
-
-async function requestWebRemoteControlPlatformMethod<K extends WebRemoteControlPlatformMethod>(
-  proxy: WebRemoteControlProxyOptions,
-  method: K,
-  args?: WebRemoteControlPlatformMethodArgsMap[K],
-): Promise<WebRemoteControlPlatformMethodResultMap[K]> {
-  const response = await fetch(
-    `${proxy.relayOrigin.replace(/\/$/, "")}/api/remote-control/platform/${proxy.token}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ method, args }),
-    },
-  );
-  const payload = (await response.json()) as
-    | { result: WebRemoteControlPlatformMethodResultMap[K] }
-    | { error?: string };
-
-  if (!response.ok) {
-    const errorMessage = "error" in payload ? payload.error : undefined;
-    throw new Error(
-      errorMessage || `Failed to invoke Web remote control platform method: ${method}`,
-    );
-  }
-
-  if (!("result" in payload)) {
-    throw new Error(`Missing Web remote control platform result: ${method}`);
-  }
-
-  return payload.result;
-}
-
-async function requestWebRemoteControlWorkspaces(
-  proxy: WebRemoteControlProxyOptions,
-): Promise<WebRemoteControlWorkspaceListResult> {
-  const response = await fetch(
-    `${proxy.relayOrigin.replace(/\/$/, "")}/api/remote-control/windows/bootstrap/${proxy.token}`,
-  );
-  const payload = (await response.json()) as
-    | WebRemoteControlWindowBootstrapResult
-    | { error?: string };
-
-  if (!response.ok) {
-    const errorMessage = "error" in payload ? payload.error : undefined;
-    throw new Error(errorMessage || "Failed to list Web remote control workspaces");
-  }
-
-  if (!("workspaces" in payload)) {
-    throw new Error("Missing Web remote control workspace list");
-  }
-
-  return {
-    workspaces: payload.workspaces,
-    tasks: payload.tasks,
-    activeWorkspaceKey:
-      payload.mobileViewState?.activeWorkspaceKey ?? payload.initialViewState?.activeWorkspaceKey,
-    activeTaskId: payload.mobileViewState?.activeTaskId ?? payload.initialViewState?.activeTaskId,
-  };
-}
-
-async function requestWebRemoteControlWorkspaceBridge(
-  proxy: WebRemoteControlProxyOptions,
-  workspaceKey: string,
-  options?: WebRemoteControlWorkspaceSwitchOptions,
-): Promise<WebRemoteControlWorkspaceBridge> {
-  const response = await fetch(
-    `${proxy.relayOrigin.replace(/\/$/, "")}/api/remote-control/windows/${proxy.token}/workspace-bridge`,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-ZCode-Mobile-Connection-Id": proxy.mobileConnectionId,
-      },
-      body: JSON.stringify({
-        workspaceKey,
-        ...(options?.taskId ? { taskId: options.taskId } : {}),
-      }),
-    },
-  );
-  const payload = (await response.json()) as
-    | WebRemoteControlWorkspaceBridge
-    | WebRemoteControlBootstrapErrorResponse
-    | { error?: string };
-
-  if (!response.ok) {
-    const parsedFailure = parseWebRemoteControlBootstrapError(payload);
-    if (parsedFailure) {
-      throw parsedFailure;
-    }
-    const errorMessage = "error" in payload ? payload.error : undefined;
-    throw new Error(errorMessage || "Failed to switch Web remote control workspace");
-  }
-  if (!("wsUrl" in payload)) {
-    throw new Error("Missing Web remote control bridge wsUrl");
-  }
-
-  return payload;
-}
-
-async function updateWebRemoteControlMobileViewState(
-  proxy: WebRemoteControlProxyOptions,
-  workspaceKey: string,
-  taskId?: string,
-): Promise<void> {
-  const deviceInfo = collectWebRemoteControlMobileDeviceInfo();
-  const response = await fetch(
-    `${proxy.relayOrigin.replace(/\/$/, "")}/api/remote-control/windows/${proxy.token}/mobile-view-state`,
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-ZCode-Mobile-Connection-Id": proxy.mobileConnectionId,
-      },
-      body: JSON.stringify({
-        activeWorkspaceKey: workspaceKey,
-        ...(taskId ? { activeTaskId: taskId } : {}),
-        updatedAt: Date.now(),
-        deviceInfo,
-      }),
-    },
-  );
-  const payload = (await response.json().catch(() => null)) as
-    | WebRemoteControlBootstrapErrorResponse
-    | { error?: string }
-    | null;
-
-  if (!response.ok) {
-    const parsedFailure = parseWebRemoteControlBootstrapError(payload);
-    if (parsedFailure) {
-      throw parsedFailure;
-    }
-    const errorMessage = payload && "error" in payload ? payload.error : undefined;
-    throw new Error(errorMessage || "Failed to update Web remote control mobile view state");
-  }
-}
-
-function createWebPlatform(options?: {
-  webRemoteControlProxy?: WebRemoteControlProxyOptions;
-  externalWebRemoteControlProxy?: WebRemoteControlPlatformProxy;
-}): IPlatformService {
-  const webRemoteControlProxy = options?.webRemoteControlProxy;
-  const platformProxy = options?.externalWebRemoteControlProxy;
-
-  return {
-    canSelectFilePath: false,
-    // Web cannot open the system directory picker
-    selectDirectory: () => Promise.resolve(null),
-    // Web cannot open the system file picker
-    selectFile: () => Promise.resolve(null),
-    selectFiles: () => Promise.resolve([]),
-    getPathForFile: () => null,
-    createTempTextAttachment: (payload) =>
-      platformProxy
-        ? platformProxy.requestPlatformMethod("createTempTextAttachment", payload)
-        : webRemoteControlProxy
-          ? requestWebRemoteControlPlatformMethod(
-              webRemoteControlProxy,
-              "createTempTextAttachment",
-              payload,
-            )
-          : Promise.reject(new Error("Temporary text attachments require a desktop host")),
-    onRemoteConnectionLog: () => () => {},
-    onRemoteSessionClosed: () => () => {},
-    onBotRemoteWorkspaceReconnected: () => () => {},
-    // Web has no multi-window management
-    activateOrSetWorkspace: () => Promise.resolve({ activated: false }),
-    // Bugfix: web remote control reuses the web UI but is backed by desktop.
-    // This used to call the plain-web `/api/connect-remote`, which never reaches desktop main
-    // nor grabs the remote session MessagePort; it looked supported and always failed.
-    // Reject explicitly so users stop down a broken path; real support needs a dedicated remote-session injection protocol.
-    async connectRemote(
-      options: RemoteTarget,
-      _requestId?: string,
-      _context?: {
-        workspacePath: string;
-        workspaceIdentity?: string;
-        connectTrigger?: import("@zcode/shared").RemoteWorkspaceConnectTrigger;
-      },
-    ) {
-      if (webRemoteControlProxy || platformProxy) {
-        return {
-          success: false,
-          error: `Remote connect is not supported in Web remote control mode yet: ${options.kind}`,
-        };
-      }
-
-      // TODO(web-remote-workspace): plain web mode guarantees server-local workspaces only for now.
-      // Opening ?remote=<id> in a new tab used to work, but the remote WebSocket exposed only some services,
-      // missing accessors Root/RemoteServiceAccess need, stalling the project wizard or first paint.
-      return {
-        success: false,
-        error: `Remote connect is not supported in Web mode yet: ${options.kind}`,
-      };
-    },
-    cancelPendingRemoteConnection: (_requestId?: string) => Promise.resolve(),
-    // Web never initiates Web remote control; keep empty impls for interface parity.
-    startWebRemoteControl: () =>
-      Promise.reject(new Error("Web remote control can only be started from desktop")),
-    refreshWebRemoteControlPairing: () =>
-      Promise.reject(new Error("Web remote control pairing can only be refreshed from desktop")),
-    stopWebRemoteControl: () => Promise.resolve(),
-    getWebRemoteControlStatus: () =>
-      Promise.resolve<WebRemoteControlStatus>({
-        status: "idle",
-      }),
-    disposeRemoteSession: () => Promise.resolve(),
-    isDockerAvailable: () =>
-      platformProxy
-        ? platformProxy.requestPlatformMethod("isDockerAvailable")
-        : webRemoteControlProxy
-          ? requestWebRemoteControlPlatformMethod(webRemoteControlProxy, "isDockerAvailable")
-          : Promise.resolve(false),
-    listWSLDistros: () =>
-      platformProxy
-        ? platformProxy.requestPlatformMethod("listWSLDistros")
-        : webRemoteControlProxy
-          ? requestWebRemoteControlPlatformMethod(webRemoteControlProxy, "listWSLDistros")
-          : Promise.resolve([]),
-    listDockerContainers: () =>
-      platformProxy
-        ? platformProxy.requestPlatformMethod("listDockerContainers")
-        : webRemoteControlProxy
-          ? requestWebRemoteControlPlatformMethod(webRemoteControlProxy, "listDockerContainers")
-          : Promise.resolve([]),
-    listSSHConfigAliases: () =>
-      platformProxy
-        ? platformProxy.requestPlatformMethod("listSSHConfigAliases")
-        : webRemoteControlProxy
-          ? requestWebRemoteControlPlatformMethod(webRemoteControlProxy, "listSSHConfigAliases")
-          : Promise.resolve([]),
-    loadMcpFromUserDirectory: (payload) =>
-      platformProxy
-        ? platformProxy.requestPlatformMethod("loadMcpFromUserDirectory", payload)
-        : webRemoteControlProxy
-          ? requestWebRemoteControlPlatformMethod(
-              webRemoteControlProxy,
-              "loadMcpFromUserDirectory",
-              payload,
-            )
-          : Promise.resolve({ servers: [] }),
-    saveMcpToUserDirectory: (payload) =>
-      platformProxy
-        ? platformProxy.requestPlatformMethod("saveMcpToUserDirectory", payload)
-        : webRemoteControlProxy
-          ? requestWebRemoteControlPlatformMethod(
-              webRemoteControlProxy,
-              "saveMcpToUserDirectory",
-              payload,
-            )
-          : Promise.resolve({
-              success: false,
-              error: "MCP native directory management requires a desktop attachment",
-            }),
-    migrateLegacyCommonMcp: (payload) =>
-      platformProxy
-        ? platformProxy.requestPlatformMethod("migrateLegacyCommonMcp", payload)
-        : webRemoteControlProxy
-          ? requestWebRemoteControlPlatformMethod(
-              webRemoteControlProxy,
-              "migrateLegacyCommonMcp",
-              payload,
-            )
-          : Promise.resolve({
-              servers: {},
-              totalCount: 0,
-              importedCount: 0,
-              skippedCount: 0,
-            }),
-    openExternal: (url) => {
-      window.open(url, "_blank", "noopener,noreferrer");
-    },
-    openFeedback: async () => {
-      const feedbackUrl = await resolveFeedbackUrl();
-      if (!feedbackUrl) {
-        return;
-      }
-      window.open(feedbackUrl, "_blank", "noopener,noreferrer");
-    },
-    openCommunity: async () => {
-      const locale = document.documentElement.lang === "en-US" ? "en-US" : "zh-CN";
-      const communityUrl = await resolveWebCommunityUrl(locale);
-      if (!communityUrl) {
-        return;
-      }
-      window.open(communityUrl, "_blank", "noopener,noreferrer");
-    },
-    canOpenCommunity: async (locale) => {
-      const communityUrl = await resolveWebCommunityUrl(locale);
-      return typeof communityUrl === "string" && communityUrl.length > 0;
-    },
-    openInFileManager: () =>
-      Promise.resolve({ success: false, error: "Not supported in web mode" }),
-    openExternalFile: () => Promise.resolve({ success: false, error: "Not supported in web mode" }),
-    registerOAuthState: (_payload) => {},
-    onOAuthCallback: () => () => {},
-    onPaymentCallback: () => () => {},
-    onShareImport: () => () => {},
-    notifyRendererReady: () => {},
-    reportTelemetryEvent: async (event) => {
-      // Phones expose session_create only; do not enable the desktop conversation events too.
-      const parsed = sessionCreateTelemetrySchema.safeParse(event);
-      if (parsed.success) platformProxy?.reportTelemetryEvent?.(parsed.data);
-    },
-    reportArmsCustomEvent: () => Promise.resolve(),
-    showTaskNotification: (payload) => {
-      if (document.hasFocus()) {
-        return;
-      }
-
-      if (
-        typeof window.Notification === "undefined" ||
-        window.Notification.permission !== "granted"
-      ) {
-        return;
-      }
-
-      try {
-        new window.Notification(payload.title, {
-          body: payload.body,
-          silent: true,
-        });
-        void playTaskNotificationSound();
-      } catch {
-        // Ignore unavailable browser notifications silently; never break the main flow
-      }
-    },
-    // Web needs no cross-window tab management
-    syncWindowTabs: () => {},
-    // Web has no host Dock/taskbar badge; keep empty impls for interface parity
-    syncWindowUnreadCount: () => {},
-    syncActiveTaskSession: () => {},
-    onFocusTab: () => () => {},
-    onNewTab: () => () => {},
-    onCloseActiveContextRequest: () => () => {},
-    onOpenBrowserUrl: () => () => {},
-    onNewTask: () => () => {},
-    onOpenWorkspace: () => () => {},
-    onWindowFullscreenChanged: () => () => {},
-    onTaskNotificationClick: () => () => {},
-    exportLogs: () => Promise.resolve({ success: false, error: "Not supported in web mode" }),
-    captureWindowScreenshot: () => Promise.resolve(null),
-    importChromeBrowserData: (_options) =>
-      Promise.resolve({
-        success: false,
-        cookies: { imported: 0, skipped: 0, failed: 0 },
-        localStorage: {
-          originsImported: 0,
-          entriesImported: 0,
-          originsSkipped: 0,
-          originsFailed: 0,
-        },
-        error: "chrome_import_not_supported" as const,
-      }),
-    clearEmbeddedBrowserData: () =>
-      Promise.resolve({ success: false, error: "Not supported in web mode" }),
-    // When IPlatformService grew update prompting, the web fallback missed its no-op impls and
-    // root typecheck broke, blocking even desktop-unrelated changes.
-    // Web has no desktop updater; keep an explicit no-op so the interface stays whole and behavior unchanged.
-    onUpdateReady: () => () => {},
-    onUpdateCheckResult: () => () => {},
-    onUpdateStateChanged: () => () => {},
-    getUpdateState: () => Promise.resolve({ kind: "idle", enabled: true }),
-    downloadUpdate: () => Promise.resolve(),
-    cancelUpdateDownload: () => Promise.resolve(),
-    getDesktopSessionActivity: () => Promise.resolve({ runningAgentSessionCount: 0 }),
-    getDesktopZoomLevel: () => Promise.resolve({ zoomLevel: 0 }),
-    onDesktopZoomLevelChanged: () => () => {},
-    onPostUpdateReleaseNotes: () => () => {},
-    acknowledgePostUpdateReleaseNotes: () => Promise.resolve(),
-    skipUpdateVersion: () => Promise.resolve(),
-    quitAndInstallUpdate: () => Promise.resolve(),
-    getInstalledEditors: () => Promise.resolve([]),
-    openInEditor: () => Promise.resolve({ success: false, error: "Not supported in web mode" }),
-    executeDesktopCommand: () => Promise.resolve(),
-    setApplicationLocale: (_locale) => Promise.resolve(),
-    setTitleBarTheme: () => Promise.resolve(),
-    getDeviceId: () => {
-      const nav = globalThis.navigator as Navigator & { platform?: string };
-      const platform = nav?.platform ?? "";
-      const screenWidth = globalThis.screen?.width;
-      const screenHeight = globalThis.screen?.height;
-      const colorDepth = globalThis.screen?.colorDepth;
-      const parts = [
-        platform,
-        screenWidth !== undefined ? String(screenWidth) : "",
-        screenHeight !== undefined ? String(screenHeight) : "",
-        colorDepth !== undefined ? String(colorDepth) : "",
-      ];
-      return parts.filter(Boolean).join("|");
-    },
-  };
 }
 
 function resolveDefaultWsOrigin(): string {
@@ -901,132 +480,13 @@ async function resolveWebBootstrap(): Promise<WebBootstrapResult> {
   }
 }
 
-async function requestWebRemoteControlWindowBootstrap(
-  proxy: Pick<WebRemoteControlProxyOptions, "token" | "relayOrigin">,
-): Promise<WebRemoteControlWindowBootstrapResult> {
-  const response = await fetch(
-    `${proxy.relayOrigin.replace(/\/$/, "")}/api/remote-control/windows/bootstrap/${proxy.token}`,
-  );
-  const payload = (await response.json()) as
-    | WebRemoteControlWindowBootstrapResult
-    | WebRemoteControlBootstrapErrorResponse
-    | { error?: string };
-
-  if (!response.ok) {
-    throw (
-      parseWebRemoteControlBootstrapError(payload) ??
-      toWebRemoteControlFailure(
-        "unexpected-error",
-        "error" in payload ? payload.error : "Failed to bootstrap Web remote control",
-      )
-    );
-  }
-  if (!("workspaces" in payload)) {
-    throw toWebRemoteControlFailure(
-      "unexpected-error",
-      "Missing Web remote control bootstrap workspaces",
-    );
-  }
-
-  return payload;
-}
-
-function parseWindowControlReadyEvent(
-  raw: MessageEvent,
-): WebRemoteControlWindowControlReadyEvent | null {
-  if (typeof raw.data !== "string") {
-    return null;
-  }
-
-  try {
-    const parsed = JSON.parse(raw.data) as WebRemoteControlWindowControlReadyEvent;
-    if (
-      parsed?.type === "window-control-ready" &&
-      typeof parsed.windowControlSessionId === "string" &&
-      typeof parsed.mobileConnectionId === "string"
-    ) {
-      return parsed;
-    }
-  } catch {
-    return null;
-  }
-
-  return null;
-}
-
-async function connectWebRemoteControlWindow(
-  proxy: Pick<WebRemoteControlProxyOptions, "token" | "relayOrigin">,
-  onClose: (event: WebSocketConnectionCloseEvent) => void,
-): Promise<{
-  socket: WebSocket;
-  ready: WebRemoteControlWindowControlReadyEvent;
-}> {
-  return await new Promise((resolve, reject) => {
-    const wsOrigin = proxy.relayOrigin.replace(/^http:/, "ws:").replace(/^https:/, "wss:");
-    const socket = new WebSocket(
-      `${wsOrigin.replace(/\/$/, "")}/ws/remote-control/window/${proxy.token}`,
-    );
-    let settled = false;
-
-    const cleanup = () => {
-      socket.removeEventListener("message", handleMessage);
-      socket.removeEventListener("error", handleError);
-      socket.removeEventListener("close", handleCloseBeforeReady);
-    };
-
-    const handleMessage = (event: MessageEvent) => {
-      const ready = parseWindowControlReadyEvent(event);
-      if (!ready) {
-        return;
-      }
-
-      settled = true;
-      cleanup();
-      socket.addEventListener("close", (closeEvent) => {
-        onClose({
-          code: closeEvent.code,
-          reason: closeEvent.reason,
-          wasClean: closeEvent.wasClean,
-        });
-      });
-      resolve({ socket, ready });
-    };
-
-    const handleError = () => {
-      cleanup();
-      if (!settled) {
-        reject(new Error("Web remote control window socket failed"));
-      }
-    };
-
-    const handleCloseBeforeReady = (event: CloseEvent) => {
-      cleanup();
-      if (!settled) {
-        reject(
-          toWebRemoteControlFailure(
-            resolveWebRemoteControlFailureReasonFromCloseCode(event.code) ?? "relay-unavailable",
-            event.reason || "Web remote control window socket closed before ready",
-          ),
-        );
-      }
-    };
-
-    socket.addEventListener("message", handleMessage);
-    socket.addEventListener("error", handleError);
-    socket.addEventListener("close", handleCloseBeforeReady);
-  });
-}
-
-function selectInitialWebRemoteControlWorkspace(
-  snapshot: WebRemoteControlWindowBootstrapResult,
-): ReturnType<typeof resolveWebRemoteControlInitialWorkspaceSelection> {
-  return resolveWebRemoteControlInitialWorkspaceSelection(snapshot);
-}
-
 function isWebRemoteControlRoute(): boolean {
-  return matchesWebRemoteControlRoutePath(
-    window.location.pathname,
-    resolveWebRemoteControlRoutePath(import.meta.env),
+  return (
+    matchesWebRemoteControlRoutePath(window.location.pathname, "/remote/v4") ||
+    matchesWebRemoteControlRoutePath(
+      window.location.pathname,
+      resolveWebRemoteControlRoutePath(import.meta.env),
+    )
   );
 }
 
@@ -1046,8 +506,8 @@ function seedStableWebRemoteControlClientId(deviceSid: string): void {
     globalThis.localStorage?.setItem(storageKey, nextId);
     setStreamClientId(nextId);
   } catch {
-    // Bugfix: environments like iOS private mode may disable localStorage.
-    // Keep the physical fingerprint fallback injected above so remote-control boot survives clientId persistence failure.
+    // Bugfix: iOS private mode 等环境可能禁用 localStorage。
+    // 这里保留前面注入的物理指纹 fallback，避免远控首屏因 clientId 持久化失败而中断。
     setStreamClientId(generateMobileDeviceFingerprint());
   }
 }
@@ -1065,13 +525,21 @@ function createUnsupportedHomeOnlyService<T extends object>(serviceName: string)
   ) as T;
 }
 
+const emptyHomeOnlyEvent = () => ({ dispose() {} });
+
 function createEmptyHomeOnlyService<T extends object>(handlers: Record<string, ServiceMethod>): T {
   return new Proxy(handlers, {
     get: (target, property) => {
       if (typeof property !== "string") {
         return undefined;
       }
-      return target[property] ?? (async () => undefined);
+      if (target[property]) return target[property];
+      // Bug 原因：bridge 服务由 ProxyChannel 生成，onDynamicXxx(arg) 同步返回 Event，onXxx 本身是 Event；
+      // 这里曾把所有未列出成员都当 RPC 方法返回 Promise，手机 home 侧栏订阅任务事件时直接崩溃。
+      // 按同一命名契约返回永不触发的空 Event，不再逐个补订阅兜底。
+      if (/^onDynamic[A-Z]/.test(property)) return () => emptyHomeOnlyEvent;
+      if (/^on[A-Z]/.test(property)) return emptyHomeOnlyEvent;
+      return async () => undefined;
     },
   }) as T;
 }
@@ -1089,7 +557,9 @@ export function createHomeOnlyWebRemoteControlServices(): RootServices {
     }),
     update: async () => {},
     updateDataBaseDir: async () => {},
-    ensureDefaultProject: async (path: string) => ({ path, created: false }),
+    // 个性化指令编辑的是桌面 Host 的 ~/.zcode/AGENTS.md；未连接 bridge 前没有本机 Host，明确报错。
+    getUserInstructions: unsupported("settingService.getUserInstructions"),
+    saveUserInstructions: unsupported("settingService.saveUserInstructions"),
   };
 
   const emptyGitSummary = (workspacePath: string) => ({
@@ -1106,9 +576,9 @@ export function createHomeOnlyWebRemoteControlServices(): RootServices {
     isGitAvailable: false,
     isRepository: false,
   });
-  // Bugfix: with only disconnected remote workspaces, the phone must not force a bridge to reach the task home.
-  // Serve read-only/empty results that absorb Root boot-time init (OAuth, providers, git, skills),
-  // so an expected disconnect never surfaces as unhandled; real chat still switches to bridge services after reconnect.
+  // Bugfix: 手机端只有断开的远程 workspace 时，不能为了进入任务首页强行创建 bridge。
+  // 这里提供只读/空结果服务，吸收 Root 首屏 OAuth、模型供应商、Git、技能等后台初始化，
+  // 避免断连这种预期状态被误报成未处理异常；真正聊天能力仍需重连成功后切到 bridge services。
   const homeOnlyZCodeTaskService = createEmptyHomeOnlyService<RootServices["zcodeTaskService"]>({
     initialize: async () => ({ available: false }),
     releaseWorkspacePreparation: async () => {},
@@ -1158,6 +628,8 @@ export function createHomeOnlyWebRemoteControlServices(): RootServices {
         "fileService.applyWorkspaceFileSearchIgnoreTransform",
       ),
       writeWorkspaceFileSearchIgnore: unsupported("fileService.writeWorkspaceFileSearchIgnore"),
+      readDesignSourceFile: unsupported("fileService.readDesignSourceFile"),
+      writeDesignSourceFile: unsupported("fileService.writeDesignSourceFile"),
     },
     mediaPreviewService:
       createUnsupportedHomeOnlyService<NonNullable<RootServices["mediaPreviewService"]>>(
@@ -1199,7 +671,6 @@ export function createHomeOnlyWebRemoteControlServices(): RootServices {
     }),
     broadcastService: createEmptyHomeOnlyService<RootServices["broadcastService"]>({
       send: async () => {},
-      onMessage: () => ({ dispose: () => {} }),
     }),
     zcodeTaskService: homeOnlyZCodeTaskService,
     zcodeAgentService: createEmptyHomeOnlyService<RootServices["zcodeAgentService"]>({
@@ -1220,7 +691,7 @@ export function createHomeOnlyWebRemoteControlServices(): RootServices {
         reason: "ZCode session service is not available before workspace bridge is connected.",
       }),
     }),
-    // Share publishing is desktop-local-host only in v1; web home and /remote mint no publish authority.
+    // 分享发布首期只属于 desktop local host；Web 首页和 /remote 不建立独立发布权威。
     conversationShareService: createUnsupportedHomeOnlyService<
       RootServices["conversationShareService"]
     >("conversationShareService"),
@@ -1231,7 +702,6 @@ export function createHomeOnlyWebRemoteControlServices(): RootServices {
       adopt: async () => {},
       cancel: async () => {},
       cleanup: async () => {},
-      onDynamicProgress: () => () => ({ dispose: () => {} }),
     }),
     botsService: createUnsupportedHomeOnlyService<RootServices["botsService"]>("botsService"),
     fileWatcherService: createEmptyHomeOnlyService<RootServices["fileWatcherService"]>({
@@ -1252,25 +722,31 @@ export function createHomeOnlyWebRemoteControlServices(): RootServices {
       getView: async () => ({ revision: 0, providers: [] }),
       refresh: async () => ({ revision: 0, providers: [] }),
       testModelConnectivity: async () => ({ results: [] }),
-      onDidChange: () => ({ dispose() {} }),
     }),
     modelSelectionService: createEmptyHomeOnlyService<RootServices["modelSelectionService"]>({
       getView: async () => ({ revision: 0, providers: [] }),
-      onDidChange: () => ({ dispose() {} }),
     }),
+    sourceServerWorkspaceService: createUnsupportedHomeOnlyService<
+      RootServices["sourceServerWorkspaceService"]
+    >("sourceServerWorkspaceService"),
     usageStatsService:
       createUnsupportedHomeOnlyService<RootServices["usageStatsService"]>("usageStatsService"),
     codingPlanSubscriptionService: createUnsupportedHomeOnlyService<
       RootServices["codingPlanSubscriptionService"]
     >("codingPlanSubscriptionService"),
     clientConfigService: createEmptyHomeOnlyService<RootServices["clientConfigService"]>({
-      getSnapshot: async () => ({ pluginStoreOrder: null, zsrcUrl: null }),
+      getSnapshot: async () => ({
+        pluginStoreOrder: null,
+        zsrcUrl: null,
+        uiPluginRecommendations: [],
+        draftModelMigration: null,
+      }),
     }),
-    // With no shared-host attachment the phone web never hits scenes HTTP directly; return empty config and keep home alive.
+    // 手机 Web 未连接 shared-host attachment 时禁止直连 scenes HTTP；返回空配置保持首页可用。
     clientScenesService: createEmptyHomeOnlyService<RootServices["clientScenesService"]>({
       list: async () => ({ code: 0, msg: "", data: [] }),
     }),
-    // Off-peak tasks are desktop-local only (D13); treat web home-only as unsupported.
+    // 闲时任务仅桌面本地（D13）；web home-only 环境按不支持处理。
     offPeakTaskService:
       createUnsupportedHomeOnlyService<RootServices["offPeakTaskService"]>("offPeakTaskService"),
     highspeedCardService:
@@ -1294,10 +770,14 @@ export function createHomeOnlyWebRemoteControlServices(): RootServices {
       createUnsupportedHomeOnlyService<RootServices["mcpSyncService"]>("mcpSyncService"),
     pluginSyncService:
       createUnsupportedHomeOnlyService<RootServices["pluginSyncService"]>("pluginSyncService"),
+    userConfigSyncService:
+      createUnsupportedHomeOnlyService<RootServices["userConfigSyncService"]>(
+        "userConfigSyncService",
+      ),
     pluginsService: createEmptyHomeOnlyService<RootServices["pluginsService"]>({
       list: async () => [],
     }),
-    // M5 3-3: settings plugin management needs desktop/remote bridge; the web home fallback reports unavailable.
+    // M5 ③-3：设置页插件管理仅桌面/远控 bridge 可用，Web 首页 fallback 明确报不可用。
     pluginManagementService:
       createUnsupportedHomeOnlyService<RootServices["pluginManagementService"]>(
         "pluginManagementService",
@@ -1326,8 +806,8 @@ export function createHomeOnlyWebRemoteControlServices(): RootServices {
       listStyles: async () => ({ styles: [] }),
       getUserStylesDirectory: async () => ({ path: "" }),
     }),
-    // Bugfix: once feedbackService unified the service interface, the web remote home fallback needed it too.
-    // Report unavailable on bridge loss instead of letting runtime read an empty feedback set.
+    // Bugfix: feedbackService 成为统一服务接口后，Web 远控首页 fallback 也必须补齐。
+    // 断开 bridge 时这里明确报不可用，避免类型通过但运行时误以为空反馈数据。
     feedbackService:
       createUnsupportedHomeOnlyService<RootServices["feedbackService"]>("feedbackService"),
     settingsSyncService:
@@ -1336,158 +816,67 @@ export function createHomeOnlyWebRemoteControlServices(): RootServices {
 }
 
 function resolveExternalRelayWsUrl(): string {
-  const endpointOrigin =
-    import.meta.env.VITE_ZCODE_BASE_URL?.trim() ||
-    import.meta.env.VITE_ZCODE_ENDPOINT_ORIGIN?.trim();
-  return resolveWebRemoteControlRelayWsUrl({
-    endpointOrigin,
-    overrideUrl: import.meta.env.VITE_ZCODE_WEB_REMOTE_CONTROL_RELAY_WS_URL,
-  });
+  return resolveWebRemoteControlRelayWsUrl({ endpointOrigin: window.location.origin });
 }
 
 function isZhLocale(): boolean {
   return /^zh\b/i.test(navigator.language);
 }
 
-function resolveWebRemoteControlLoadingCopy(state: WebRemoteControlTerminalTransportState): {
-  title: string;
-  description: string;
-  steps: string[];
-} {
-  const zh = isZhLocale();
-  const steps = zh
-    ? ["连接中转服务", "设备鉴权", "等待桌面端配对", "同步工作区"]
-    : [
-        "Connect to relay service",
-        "Authenticate device",
-        "Wait for desktop pairing",
-        "Sync workspace",
-      ];
-
-  switch (state) {
-    case "connecting":
-      return {
-        title: zh ? "正在连接中转服务…" : "Connecting relay service…",
-        description: zh
-          ? "正在建立手机与远控中转服务的连接。"
-          : "Establishing a connection between your phone and the relay.",
-        steps,
-      };
-    case "authenticating":
-      return {
-        title: zh ? "正在认证设备…" : "Authenticating device…",
-        description: zh
-          ? "已连接中转服务，正在完成远控身份校验。"
-          : "Relay connected. Verifying your remote-control identity.",
-        steps,
-      };
-    case "waiting":
-      return {
-        title: zh ? "等待桌面端确认配对…" : "Waiting for desktop pairing…",
-        description: zh
-          ? "手机端已就绪，等待桌面端会话匹配当前连接。"
-          : "Phone is ready. Waiting for desktop to match this connection.",
-        steps,
-      };
-    case "reconnecting":
-      return {
-        title: zh ? "连接中断，正在重连…" : "Connection interrupted, reconnecting…",
-        description: zh
-          ? "网络或休眠恢复后会自动重连，请稍候。"
-          : "Auto-reconnecting after network or wake-up changes.",
-        steps,
-      };
-    case "paired":
-      return {
-        title: zh ? "已配对，正在加载工作区…" : "Paired. Loading workspace…",
-        description: zh
-          ? "连接已建立，正在同步桌面端工作区和任务。"
-          : "Connection established. Syncing workspace and tasks.",
-        steps,
-      };
-    case "suspended":
-      return {
-        title: zh ? "页面在后台，等待恢复…" : "Page is in background, waiting to recover…",
-        description: zh
-          ? "回到前台后会自动恢复连接。"
-          : "Connection will recover automatically when back in foreground.",
-        steps,
-      };
-    default:
-      return {
-        title: zh ? "正在准备远程控制…" : "Preparing remote control…",
-        description: zh
-          ? "正在初始化手机端远程控制会话。"
-          : "Initializing mobile remote-control session.",
-        steps,
-      };
-  }
-}
-
-function WebRemoteControlLoadingScreen({
-  state,
-}: {
-  state: WebRemoteControlTerminalTransportState;
-}) {
-  const copy = resolveWebRemoteControlLoadingCopy(state);
-  return (
-    <div className="h-dvh min-h-dvh w-screen bg-background text-foreground">
-      <div className="mx-auto flex h-full w-full max-w-lg items-center px-4">
-        <section className="w-full rounded-xl border border-card-border bg-card p-5">
-          <div className="flex items-center gap-3">
-            <span className="size-2 rounded-full bg-warning animate-pulse" />
-            <h1 className="text-ui-xs font-medium">{copy.title}</h1>
-          </div>
-          <p className="mt-2 text-ui-xs/relaxed text-foreground-subtle">{copy.description}</p>
-          <div className="mt-4 grid gap-2">
-            {copy.steps.map((step, index) => (
-              <div
-                key={step}
-                className="rounded-lg border border-border bg-surface px-3 py-2 text-ui-xs text-foreground-subtle"
-              >
-                {`${index + 1}. ${step}`}
-              </div>
-            ))}
-          </div>
-        </section>
-      </div>
-    </div>
+function renderWebRemoteControlLoading(
+  state: WebRemoteControlTerminalTransportState,
+  device: WebRemoteControlConnectingDevice,
+): void {
+  document.title = "ZCode - Web Remote Control";
+  root.render(
+    <WebRemoteControlLoadingScreen
+      state={state}
+      locale={resolveWebRemoteControlScreenLocale(navigator.language)}
+      device={device}
+    />,
   );
 }
 
-function renderWebRemoteControlLoading(state: WebRemoteControlTerminalTransportState): void {
-  document.title = "ZCode - Web Remote Control";
-  root.render(<WebRemoteControlLoadingScreen state={state} />);
-}
-
-async function bootstrapExternalRelayWebRemoteControl(params: URLSearchParams): Promise<void> {
-  const relayParams = parseWebRemoteControlExternalQrParams(params);
-  if (!relayParams) {
-    renderWebRemoteControlFailure(
-      toWebRemoteControlFailure(
-        "invalid-mobile-connection",
-        "Missing or invalid Web remote control relay parameters.",
-      ),
-    );
-    return;
-  }
-
-  seedWebRemoteControlThemePreference(relayParams.theme);
+async function bootstrapExternalRelayWebRemoteControl(
+  connection: WebRemoteControlEntryConnection,
+): Promise<void> {
+  if (connection.signal.aborted) return;
+  const { params: relayParams, getToken } = connection;
+  const terminalClientSessionId = createWebRemoteControlRequestId("terminal-page");
   seedStableWebRemoteControlClientId(relayParams.deviceSid);
+  // 平台只是展示偏好：取本机按 MID 记住的记录，扫码直连的陌生设备显示通用电脑图标。
+  const connectingDevice: WebRemoteControlConnectingDevice = {
+    name: relayParams.deviceName,
+    platform: relayParams.deviceMid
+      ? readKnownDevices(webRemoteControlStorage).get(relayParams.deviceMid)?.platform
+      : undefined,
+  };
+  // 只由入口 owner 负责取消连接并选设备；不能重启 start()，否则会自动连回最近设备。
+  const deviceNavigation = {
+    deviceName: relayParams.deviceName,
+    devicePlatform: connectingDevice.platform,
+    chooseOtherDevice: () => {
+      if (!connection.signal.aborted) void remoteEntry.chooseOtherDevice();
+    },
+  };
 
   let bootstrapping = false;
-  let recovering = false;
   let ready = false;
   let terminated = false;
   let terminalTransportState: UiWebRemoteControlTerminalTransportState = "idle";
   let currentWorkspaceKey: string | undefined;
   let currentTaskId: string | undefined;
   let currentRecoveryId: string | undefined;
+  let bridgeRecoveryRetryAttempt = 0;
+  let bridgeRecoveryRetryTimer: ReturnType<typeof setTimeout> | undefined;
   let nextBridgeGeneration = 0;
   const checkVersionOnRecovery = window.location.pathname.replace(/\/+$/, "") === "/remote/v4";
   let disposeVersionNotice: (() => void) | undefined;
   const versionGuard = createWebRemoteControlVersionGuard({
     requestBootstrap: () => requestBootstrap(),
+    onAccepted: (result) => {
+      if (terminalTransportState === "paired") taskViewPublisher.seed(result.mobileTaskViewEpoch);
+    },
     getUrl: () => window.location.href,
     isPageReady: () => ready,
     navigate: (url) => window.location.replace(url),
@@ -1497,7 +886,7 @@ async function bootstrapExternalRelayWebRemoteControl(params: URLSearchParams): 
       );
     },
   });
-  // Register before Root's capture-phase global shortcuts; a native modal isolates DOM, not window listeners.
+  // 必须先于 Root 的全局捕获阶段快捷键注册；原生 modal 只能隔离背景元素，不能隔离 window listener。
   const blockVersionMismatchShortcuts = (event: KeyboardEvent) => {
     if (versionGuard.isBlocked()) event.stopImmediatePropagation();
   };
@@ -1507,6 +896,8 @@ async function bootstrapExternalRelayWebRemoteControl(params: URLSearchParams): 
   let activeRelayProtocol:
     | ReturnType<typeof createAcknowledgedWebRemoteControlRelayProtocol>
     | undefined;
+  let pendingRelayProtocol: typeof activeRelayProtocol;
+  let pendingBridgeAbort: AbortController | undefined;
   let activeBridgeServiceRegistration:
     | WebRemoteControlWorkspaceBridgeServiceRegistration
     | undefined;
@@ -1579,10 +970,10 @@ async function bootstrapExternalRelayWebRemoteControl(params: URLSearchParams): 
       error instanceof Error &&
       error.message === "Web remote control relay did not recover before timeout."
     ) {
-      // Bugfix: after long desktop sleep fakes a live socket, the phone's recoverConnection timeout lands in unknown first,
-      // then the waiting timer fires invalid-mobile, showing two contradictory failure screens.
-      // Map recover timeouts straight to desktop-disconnected and stop the transport on failure
-      // so the error semantics stay singular and stable.
+      // Bugfix: 桌面端长时间休眠导致“假连接”时，手机端 recoverConnection 超时会先落入 unknown，
+      // 随后 waiting timer 又触发 invalid-mobile，用户会看到前后冲突的两张错误页。
+      // 这里把 recover 超时直接映射为 desktop-disconnected，并在失败后立即终止 transport，
+      // 保证错误语义单一且稳定。
       return toWebRemoteControlFailure(
         "desktop-disconnected",
         "Desktop did not recover the Web remote control session in time.",
@@ -1594,21 +985,34 @@ async function bootstrapExternalRelayWebRemoteControl(params: URLSearchParams): 
     );
   };
 
-  const renderBootstrapFailure = (failure: WebRemoteControlFailure) => {
-    if (terminated || versionGuard.isBlocked()) {
-      return;
-    }
-    sendMobileFailureDiagnostic(failure);
+  const disposeConnection = () => {
+    if (terminated) return;
     terminated = true;
+    if (bridgeRecoveryRetryTimer) clearTimeout(bridgeRecoveryRetryTimer);
+    bridgeRecoveryRetryTimer = undefined;
     versionGuard.dispose();
     disposeVersionInputGuard();
+    disposeVersionNotice?.();
     activeBridgeServiceRegistration?.dispose();
     activeBridgeServiceRegistration = undefined;
     activeRelayProtocol?.dispose();
     activeRelayProtocol = undefined;
+    pendingBridgeAbort?.abort();
+    pendingBridgeAbort = undefined;
+    pendingRelayProtocol?.dispose();
+    pendingRelayProtocol = undefined;
     requester.dispose();
     transport.dispose();
-    renderWebRemoteControlFailure(failure);
+    lifecycle.dispose();
+    window.removeEventListener("beforeunload", disposeConnection);
+    connection.signal.removeEventListener("abort", disposeConnection);
+  };
+
+  const renderBootstrapFailure = (failure: WebRemoteControlFailure) => {
+    if (terminated || versionGuard.isBlocked()) return;
+    sendMobileFailureDiagnostic(failure);
+    disposeConnection();
+    connection.onFailure(failure);
   };
 
   const renderBootstrapError = (error: unknown) => {
@@ -1622,20 +1026,55 @@ async function bootstrapExternalRelayWebRemoteControl(params: URLSearchParams): 
   const isLifecycleRecoveryReason = (reason: string): boolean =>
     reason === "visible" || reason === "pageshow" || reason === "online" || reason === "resume";
 
-  const recoverVisibleSession = async (reason: string): Promise<void> => {
-    if (recovering || isPageUnloading || terminated || versionGuard.isBlocked()) {
+  const clearBridgeRecoveryRetry = (): void => {
+    if (bridgeRecoveryRetryTimer) clearTimeout(bridgeRecoveryRetryTimer);
+    bridgeRecoveryRetryTimer = undefined;
+    bridgeRecoveryRetryAttempt = 0;
+  };
+
+  const scheduleBridgeRecoveryRetry = (): void => {
+    if (bridgeRecoveryRetryTimer || terminated || isPageUnloading || versionGuard.isBlocked())
+      return;
+    const delay = getWebRemoteControlBridgeRecoveryRetryDelay(bridgeRecoveryRetryAttempt);
+    if (delay === null) {
+      // Bug 原因：旧逻辑把有界重试的 null 当成静默停止，导致已 degraded 的 protocol
+      // 和旧 React Root 永久残留。预算耗尽必须进入既有终态边界，统一释放 bridge 资源并提供手动重试。
+      renderBootstrapFailure(
+        createWebRemoteControlConnectionRecoveryTimeoutFailure(
+          "Mobile connection did not rebuild the workspace bridge within the retry budget.",
+        ),
+      );
       return;
     }
-    recovering = true;
+    bridgeRecoveryRetryAttempt += 1;
+    bridgeRecoveryRetryTimer = setTimeout(() => {
+      bridgeRecoveryRetryTimer = undefined;
+      void recoverVisibleSession("bridge-rebuild-retry");
+    }, delay);
+  };
+
+  const recoverVisibleSession = createWebRemoteControlBridgeRecoveryRunner(async (reason) => {
+    if (isPageUnloading || terminated || versionGuard.isBlocked()) {
+      return;
+    }
     const preferredWorkspaceKey = currentWorkspaceKey;
     const preferredTaskId = currentTaskId;
-    currentRecoveryId = createWebRemoteControlRequestId("recovery");
-    const requiresBridgeRebuild =
+    const isBridgeRebuildRetry = reason === "bridge-rebuild-retry";
+    if (!isBridgeRebuildRetry) {
+      bridgeRecoveryRetryAttempt = 0;
+      currentRecoveryId = createWebRemoteControlRequestId("recovery");
+    } else {
+      // 同一 degraded recovery flight 的 bridge open 每次换 bridge generation，但 recoveryId
+      // 保持不变；这样迟到 response 仍能按 recovery 边界拒绝。
+      currentRecoveryId ??= createWebRemoteControlRequestId("recovery");
+    }
+    let requiresBridgeRebuild =
       !isLifecycleRecoveryReason(reason) || activeRelayProtocol?.isDegraded() === true;
     if (requiresBridgeRebuild) {
       activeRelayProtocol?.markDegraded();
     }
     bootstrapping = true;
+    let transportRecovered = false;
     try {
       if (!import.meta.env.PROD) {
         console.info("[web-remote-control] recover terminal session", {
@@ -1646,28 +1085,32 @@ async function bootstrapExternalRelayWebRemoteControl(params: URLSearchParams): 
         });
       }
       await transport.recoverConnection();
+      transportRecovered = true;
       if (!requiresBridgeRebuild && activeRelayProtocol && !activeRelayProtocol.isDegraded()) {
         if (checkVersionOnRecovery) {
           try {
             await checkDesktopVersion();
           } catch (error) {
-            // A bridge that died during version wait still goes through the bootstrap below; it re-validates the version and reuses the error path.
+            // 校验等待期间失效的 bridge 仍须走下方 bootstrap；它会重新校验版本并沿用原错误处理。
             if (!activeRelayProtocol.isDegraded()) throw error;
           }
         }
-        // Bugfix: a brief background blip pauses JS/heartbeats but does not invalidate the shared-host bridge.
-        // Rebuilding bridge and Root on every foreground flashed "paired, loading workspace" at users.
-        // Rebuild only on desktop bridge-degraded or a local frame gap, never on background duration alone.
-        // Version checks are async; re-read bridge state after they settle so concurrent degradations are not lost.
+        // Bugfix: 手机短暂切后台只会暂停 JS/心跳，不代表 shared-host bridge 已经失效。
+        // 原逻辑每次回前台都重建 bridge 和 Root，导致用户看到“已配对，正在加载工作区…”闪回。
+        // bridge 是否需要重建以 desktop 发来的 bridge-degraded 或本地 frame gap 为准，避免只按后台时长误判。
+        // 版本校验是异步的，完成后必须重新读取 bridge 状态，避免丢失并发的降级事件。
         if (!activeRelayProtocol.isDegraded()) {
           currentRecoveryId = undefined;
           return;
         }
       }
+      // 校验期间也可能收到失效通知；实际转入重建后，失败必须沿原预算重试，不能沿用起点的健康判断。
+      requiresBridgeRebuild = true;
       await bootstrapPairedSession?.({
         preferredWorkspaceKey,
         preferredTaskId,
       });
+      clearBridgeRecoveryRetry();
     } catch (error) {
       if (!import.meta.env.PROD) {
         console.warn(
@@ -1675,37 +1118,51 @@ async function bootstrapExternalRelayWebRemoteControl(params: URLSearchParams): 
           error instanceof Error ? error.message : String(error),
         );
       }
-      if (!terminated && !isPageUnloading) {
-        // Bugfix: after long background, recoverConnection can exceed a single wait window.
-        // That is not desktop-offline and must not unmount the page, or drafts die behind a failure screen.
-        // Keep the page and input state; let the transport reconnect state machine recover.
+      if (!terminated && !isPageUnloading && transportRecovered && requiresBridgeRebuild) {
+        // Bug 原因：transport 已恢复但单次 bridge-open 失败时，旧逻辑只调用 transport
+        // background recovery；旧 bridge 已 degraded，之后没有事件会再次发起 open。
+        scheduleBridgeRecoveryRetry();
+      } else if (!terminated && !isPageUnloading) {
+        // Bugfix: 手机长时间切到后台后，recoverConnection 可能超过单次等待窗口。
+        // 这不代表桌面端离线，也不应该卸载当前 React 页面；否则输入框草稿会被错误页打断。
+        // 这里保留原页面和输入状态，继续让 transport 的重连状态机自动恢复。
         transport.recoverInBackground();
       }
     } finally {
-      recovering = false;
       bootstrapping = false;
     }
-  };
+  });
 
-  renderWebRemoteControlLoading("connecting");
+  renderWebRemoteControlLoading("connecting", connectingDevice);
 
+  const taskViewPublisher = createWebRemoteControlTaskViewPublisher(
+    (payload) => !terminated && !versionGuard.isBlocked() && transport.sendPayload(payload),
+  );
   const transport = new WebRemoteControlTerminalTransport({
     relayWsUrl: resolveExternalRelayWsUrl(),
     deviceSid: relayParams.deviceSid,
-    passHash: relayParams.passHash,
     deviceMid: relayParams.deviceMid,
     appVersion: relayParams.appVersion,
-    authProvider: createBrowserWebRemoteControlRelayAuthProvider(),
-    onRawTransportPayload: (payload) => activeRelayProtocol?.acceptPayload(payload) ?? false,
+    getToken,
+    onRawTransportPayload: (payload) =>
+      pendingRelayProtocol?.acceptPayload(payload) ||
+      activeRelayProtocol?.acceptPayload(payload) ||
+      false,
     onRawTransportFault: (reasonCode) => {
+      pendingRelayProtocol?.markDegraded(reasonCode);
       activeRelayProtocol?.markDegraded(reasonCode);
     },
     onPayload: (payload) => {
       if (terminated) {
         return;
       }
+      if (payload.zcode_type === "mobile-task-view-request") {
+        taskViewPublisher.request(payload.epoch);
+        return;
+      }
       if (payload.zcode_type === "rpc-frame" || payload.zcode_type === "rpc-frame-ack") {
-        activeRelayProtocol?.acceptPayload(payload);
+        if (!pendingRelayProtocol?.acceptPayload(payload))
+          activeRelayProtocol?.acceptPayload(payload);
         return;
       }
       if (requester.acceptPayload(payload)) {
@@ -1716,18 +1173,35 @@ async function bootstrapExternalRelayWebRemoteControl(params: URLSearchParams): 
         return;
       }
       if (payload.zcode_type === "bridge-degraded") {
-        if (payload.bridgeSessionId === activeRelayProtocol?.getBridgeSessionId()) {
-          activeRelayProtocol?.markDegraded();
-          void recoverVisibleSession(payload.reason);
-        }
+        acceptWebRemoteControlBridgeInvalidation(
+          pendingRelayProtocol,
+          payload.bridgeSessionId,
+          payload.reason,
+        );
+        // 通知可能在后台丢失，桌面会重复补发；重复通知不能重置在途恢复与有界重试预算。
+        acceptWebRemoteControlBridgeInvalidation(
+          activeRelayProtocol,
+          payload.bridgeSessionId,
+          payload.reason,
+        );
         return;
       }
       if (payload.zcode_type === "workspace-bridge-error") {
+        if (
+          pendingRelayProtocol &&
+          payload.bridgeSessionId === pendingRelayProtocol.getBridgeSessionId()
+        )
+          pendingRelayProtocol.markDegraded(payload.reason);
         if (payload.bridgeSessionId === activeRelayProtocol?.getBridgeSessionId()) {
-          // Bugfix: remote session close invalidates the bridge asynchronously, matching no pending request.
-          // Rebuild the view as a hard recovery, returning disconnected workspaces to home-only/reconnect.
-          activeRelayProtocol?.markDegraded();
-          void recoverVisibleSession(payload.reason);
+          // 失效通知不对应 pending request；先关闭 workspace RPC 门禁，让既有会话
+          // 显示断线横幅并保留草稿，不能让旧 services 继续被当作 ready。
+          activeBridgeServiceRegistration?.dispose();
+          activeBridgeServiceRegistration = undefined;
+          acceptWebRemoteControlBridgeInvalidation(
+            activeRelayProtocol,
+            payload.bridgeSessionId,
+            payload.reason,
+          );
         }
         return;
       }
@@ -1739,22 +1213,24 @@ async function bootstrapExternalRelayWebRemoteControl(params: URLSearchParams): 
       if (terminated || versionGuard.isBlocked()) {
         return;
       }
+      taskViewPublisher.transportStateChanged(state, terminalTransportState);
       terminalTransportState = state;
       if (state !== "paired") versionGuard.invalidate();
       setWebRemoteControlTerminalTransportState(state);
       if (!ready) {
-        renderWebRemoteControlLoading(state);
+        renderWebRemoteControlLoading(state, connectingDevice);
       }
       if (state !== "paired") {
         return;
       }
-      // An in-flight validation consumes its own retry across reconnects; pairing events must not spawn a second recovery owner.
+      connection.onPaired();
+      // 已有校验操作自行跨重连消费一次重试；配对事件不能启动另一个恢复 owner。
       if (bootstrapping && pendingVersionCheck) return;
-      // Healthy bridges and in-flight boots never build a second bridge, yet new pairings must still check the desktop version.
+      // healthy bridge 与在途初始化都不能并发新建 bridge，但新配对仍必须检查桌面版本。
       if ((activeRelayProtocol && !activeRelayProtocol.isDegraded()) || bootstrapping) {
         if (!checkVersionOnRecovery) return;
         void checkDesktopVersion().catch((error) => {
-          // On version-read failure stay on the recovery path; never unmount the mounted page or drafts.
+          // 版本读取失败沿用恢复链路，不卸载已挂载页面和草稿。
           if (!terminated && !versionGuard.isBlocked()) {
             void recoverVisibleSession("visible");
             if (!import.meta.env.PROD)
@@ -1791,11 +1267,8 @@ async function bootstrapExternalRelayWebRemoteControl(params: URLSearchParams): 
     },
     onSendReady: () => {
       if (versionGuard.isBlocked()) return;
-      if (activeRelayProtocol?.isDegraded()) return;
-      // Bug fix: same-socket matched only proves the relay is reachable again; the desktop peer may have rotated,
-      // or merely lost the last data/ACK batch. Replay unacked batches on the same bridge with messageSeq dedup,
-      // and keep the original 45s age so heartbeats cannot immortalize a dead link.
-      activeRelayProtocol?.replayUnacknowledged();
+      taskViewPublisher.flush();
+      replayWebRemoteControlWorkspaceBridgeFrames({ activeRelayProtocol, pendingRelayProtocol });
     },
     reloadPage: () => {
       window.location.reload();
@@ -1814,7 +1287,7 @@ async function bootstrapExternalRelayWebRemoteControl(params: URLSearchParams): 
   const requestBootstrap = async (): Promise<WebRemoteControlWindowBootstrapResult> => {
     const requestId = createWebRemoteControlRequestId("bootstrap");
     const response = await requestAppPayload(
-      { zcode_type: "bootstrap-request", requestId },
+      { zcode_type: "bootstrap-request", requestId, terminalClientSessionId },
       (
         payload,
       ): payload is Extract<WebRemoteControlAppPayload, { zcode_type: "bootstrap-response" }> =>
@@ -1828,7 +1301,7 @@ async function bootstrapExternalRelayWebRemoteControl(params: URLSearchParams): 
     if (pendingVersionCheck) return pendingVersionCheck;
     const readCurrentVersion = async () => {
       let result = await versionGuard.check();
-      // Pairing may change while an old bootstrap waits; once it resolves stale, re-read on the current connection.
+      // 配对变化可能发生在旧 bootstrap 等待期间；旧响应失效后在当前连接重新读取。
       while (
         !result &&
         !terminated &&
@@ -1893,8 +1366,8 @@ async function bootstrapExternalRelayWebRemoteControl(params: URLSearchParams): 
       );
     };
     const response = await requestWithRelayRecovery(() => requestWorkspaceList(), {
-      // Bugfix: the relay sometimes keeps only phone->desktop flow, or the request lands in a reconnect/suspect window and never sends.
-      // The home list is idempotent: rebuild the terminal socket and retry once rather than showing zero tasks.
+      // Bugfix: 外部 relay 偶发只保留手机到 desktop 的单向通路，或请求发生在重连/suspect 窗口导致未发送。
+      // 首页列表是幂等请求，失败后重建 terminal socket 并重试一次，比直接展示 0 个任务更稳。
       recoverTimeout: true,
     });
     return normalizeWorkspaceListResult(response.result);
@@ -1935,7 +1408,7 @@ async function bootstrapExternalRelayWebRemoteControl(params: URLSearchParams): 
           payload.requestId === requestId &&
           payload.workspaceKey === workspaceKey,
         {
-          // Remote reconnect may boot or deploy a host; Docker/SSH first connects can pass 10s, so widen the wait and never timeout before desktop succeeds.
+          // 远程重连会启动或部署 host，Docker/SSH 首连可能超过默认 10 秒；这里放宽等待，避免桌面端成功后手机端先误报超时。
           timeoutMs: WEB_REMOTE_CONTROL_WORKSPACE_RECONNECT_TIMEOUT_MS,
         },
       );
@@ -1943,101 +1416,134 @@ async function bootstrapExternalRelayWebRemoteControl(params: URLSearchParams): 
     if (!response.success) {
       throw new Error(response.error);
     }
+    if (workspaceKey === currentWorkspaceKey && activeRelayProtocol?.isDegraded()) {
+      await recoverVisibleSession(
+        "workspace-reconnected",
+        () => workspaceKey === currentWorkspaceKey && activeRelayProtocol?.isDegraded() === true,
+      );
+    }
   };
 
   const openWorkspaceBridge = async (
     workspaceKey: string,
-    options?: WebRemoteControlWorkspaceSwitchOptions,
+    options?: WebRemoteControlWorkspaceSwitchOptions & {
+      project?: Extract<
+        WebRemoteControlAppPayload,
+        { zcode_type: "workspace-bridge-open" }
+      >["project"];
+    },
   ): Promise<{
     bridge: WebRemoteControlExternalWorkspaceBridge;
     services: Awaited<ReturnType<typeof connectViaProtocol>>;
     relayProtocol: ReturnType<typeof createAcknowledgedWebRemoteControlRelayProtocol>;
   }> => {
-    isSwitchingWebRemoteControlWorkspace = true;
-    try {
-      const bridgeSessionId = createWebRemoteControlRequestId("bridge");
-      const bridgeGeneration = ++nextBridgeGeneration;
-      const response = await requestWithRelayRecovery(() =>
-        requestAppPayload(
-          {
-            zcode_type: "workspace-bridge-open",
-            requestId: createWebRemoteControlRequestId("workspace-bridge"),
-            bridgeSessionId,
-            bridgeGeneration,
-            ...(currentRecoveryId ? { recoveryId: currentRecoveryId } : {}),
-            workspaceKey,
-            ...(options?.taskId ? { taskId: options.taskId } : {}),
-          },
-          (
-            payload,
-          ): payload is Extract<
-            WebRemoteControlAppPayload,
-            { zcode_type: "workspace-bridge-ready" }
-          > =>
-            payload.zcode_type === "workspace-bridge-ready" &&
-            payload.bridgeSessionId === bridgeSessionId,
-        ),
-      );
-      currentRecoveryId = undefined;
-      if (terminated || versionGuard.isBlocked()) {
-        throw new Error(
-          "Web remote control version changed before the workspace bridge was ready.",
-        );
-      }
-      const relayProtocol = createAcknowledgedWebRemoteControlRelayProtocol({
-        bridgeSessionId: response.bridge.bridgeSessionId,
-        bridgeGeneration: response.bridge.bridgeGeneration,
-        recoveryId: response.bridge.recoveryId,
-        measureFrameBytes: (frame) => transport.measurePayloadBytes(frame),
-        sendFrame: (frame) => {
-          if (versionGuard.isBlocked()) return false;
-          const result = transport.sendPayloadResult(frame);
-          if (result.kind === "oversize") {
-            throw new Error("remote.rpcFrame.envelopeTooLarge");
-          }
-          return result.kind === "sent";
+    const bridgeSessionId = createWebRemoteControlRequestId("bridge");
+    const bridgeGeneration = ++nextBridgeGeneration;
+    pendingBridgeAbort?.abort();
+    const bridgeAbort = new AbortController();
+    pendingBridgeAbort = bridgeAbort;
+    const isCurrent = () =>
+      !terminated && !versionGuard.isBlocked() && bridgeGeneration === nextBridgeGeneration;
+    const response = await requestWithRelayRecovery(() =>
+      requestAppPayload(
+        {
+          zcode_type: "workspace-bridge-open",
+          terminalClientSessionId,
+          requestId: createWebRemoteControlRequestId("workspace-bridge"),
+          bridgeSessionId,
+          bridgeGeneration,
+          ...(currentRecoveryId ? { recoveryId: currentRecoveryId } : {}),
+          workspaceKey,
+          ...(options?.taskId ? { taskId: options.taskId } : {}),
+          ...(options?.taskHostId ? { taskHostId: options.taskHostId } : {}),
+          ...(options?.fileTreeTaskId ? { fileTreeTaskId: options.fileTreeTaskId } : {}),
+          ...(options?.project ? { project: options.project } : {}),
         },
-      });
-      relayProtocol.onDegraded((fault) => {
-        if (activeRelayProtocol !== relayProtocol) return;
-        if (!import.meta.env.PROD) {
-          console.warn("[web-remote-control] raw relay bridge degraded", {
-            bridgeSessionId: relayProtocol.getBridgeSessionId(),
-            reasonCode: fault.reasonCode,
-          });
-        }
-        void recoverVisibleSession(fault.reasonCode);
-      });
-      const services = connectViaProtocol(relayProtocol.protocol);
-      const bridgeServiceRegistration = registerWebRemoteControlWorkspaceBridgeServices({
-        bridge: response.bridge,
-        services,
-      });
-      // Mark-read rides along with opening the task; never await it or slow/remote IO stalls the bridge switch.
-      void markOpenedWebRemoteControlBridgeTaskRead({
-        bridge: response.bridge,
-        expectedUnreadAt: options?.markTaskReadExpectedUnreadAt,
-        services,
-      });
-      const previousRelayProtocol = activeRelayProtocol;
-      const previousBridgeServiceRegistration = activeBridgeServiceRegistration;
-      activeRelayProtocol = relayProtocol;
-      activeBridgeServiceRegistration = bridgeServiceRegistration;
-      previousRelayProtocol?.dispose();
-      previousBridgeServiceRegistration?.dispose();
-      currentWorkspaceKey = response.bridge.workspaceKey;
-      currentTaskId = response.bridge.initialTaskId;
-      await updateMobileViewState(response.bridge.workspaceKey, response.bridge.initialTaskId);
-      return { bridge: response.bridge, services, relayProtocol };
-    } finally {
-      isSwitchingWebRemoteControlWorkspace = false;
+        (
+          payload,
+        ): payload is Extract<
+          WebRemoteControlAppPayload,
+          { zcode_type: "workspace-bridge-ready" }
+        > =>
+          payload.zcode_type === "workspace-bridge-ready" &&
+          payload.bridgeSessionId === bridgeSessionId,
+      ),
+    );
+    if (!isCurrent() || bridgeAbort.signal.aborted) {
+      throw new Error("Web remote control version changed before the workspace bridge was ready.");
     }
+    currentRecoveryId = undefined;
+    const relayProtocol = createAcknowledgedWebRemoteControlRelayProtocol({
+      bridgeSessionId: response.bridge.bridgeSessionId,
+      bridgeGeneration: response.bridge.bridgeGeneration,
+      recoveryId: response.bridge.recoveryId,
+      measureFrameBytes: (frame) => transport.measurePayloadBytes(frame),
+      sendFrame: (frame) => {
+        if (versionGuard.isBlocked()) return false;
+        const result = transport.sendPayloadResult(frame);
+        if (result.kind === "oversize") {
+          throw new Error("remote.rpcFrame.envelopeTooLarge");
+        }
+        return result.kind === "sent";
+      },
+    });
+    relayProtocol.onDegraded((fault) => {
+      if (activeRelayProtocol !== relayProtocol) return;
+      if (!import.meta.env.PROD) {
+        console.warn("[web-remote-control] raw relay bridge degraded", {
+          bridgeSessionId: relayProtocol.getBridgeSessionId(),
+          reasonCode: fault.reasonCode,
+        });
+      }
+      void recoverVisibleSession(fault.reasonCode);
+    });
+    const services = await connectWebRemoteControlWorkspaceBridgeServices({
+      relayProtocol,
+      windowProjectDirectory:
+        response.bridge.kind === "remote" &&
+        response.bridge.capabilities?.windowProjectDirectory === true,
+      activateTransport: () => {
+        // 能力 RPC 必须先有收帧目标；服务与 Root 仍等就绪后才切换。
+        pendingRelayProtocol = relayProtocol;
+        return () => {
+          if (pendingRelayProtocol === relayProtocol) pendingRelayProtocol = undefined;
+        };
+      },
+      isCurrent,
+      signal: bridgeAbort.signal,
+    });
+    const bridgeServiceRegistration = registerWebRemoteControlWorkspaceBridgeServices({
+      bridge: response.bridge,
+      services,
+    });
+    // 已读写入是打开 task 的伴随动作，不等待它完成，避免慢磁盘/远程 IO 阻塞 bridge 切换。
+    void markOpenedWebRemoteControlBridgeTaskRead({
+      bridge: response.bridge,
+      expectedUnreadAt: options?.markTaskReadExpectedUnreadAt,
+      services,
+    });
+    const previousRelayProtocol = activeRelayProtocol;
+    const previousBridgeServiceRegistration = activeBridgeServiceRegistration;
+    activeRelayProtocol = relayProtocol;
+    taskViewPublisher.setBridge(response.bridge);
+    if (pendingRelayProtocol === relayProtocol) pendingRelayProtocol = undefined;
+    if (pendingBridgeAbort === bridgeAbort) pendingBridgeAbort = undefined;
+    activeBridgeServiceRegistration = bridgeServiceRegistration;
+    previousRelayProtocol?.dispose();
+    previousBridgeServiceRegistration?.dispose();
+    currentWorkspaceKey = response.bridge.workspaceKey;
+    currentTaskId = response.bridge.initialTaskId;
+    await updateMobileViewState(response.bridge.workspaceKey, response.bridge.initialTaskId);
+    if (!isCurrent()) throw new Error("Workspace bridge request was superseded.");
+    return { bridge: response.bridge, services, relayProtocol };
   };
 
   const renderExternalRelayRoot = (
     services: Awaited<ReturnType<typeof connectViaProtocol>>,
     bridge: WebRemoteControlExternalWorkspaceBridge,
     initialNavigationIntent?: WebRemoteControlMobileNavigationIntent,
+    initialTaskDraft?: ComponentProps<typeof Root>["initialTaskDraft"],
+    initialSidebarFileTreeOpen = false,
   ) => {
     if (terminated || versionGuard.isBlocked()) return;
     ready = true;
@@ -2055,33 +1561,53 @@ async function bootstrapExternalRelayWebRemoteControl(params: URLSearchParams): 
               externalWebRemoteControlProxy: {
                 requestPlatformMethod,
                 reportTelemetryEvent: (event) => {
-                  const parsed = sessionCreateTelemetrySchema.safeParse(event);
+                  const parsed = sessionCreateTelemetrySchema
+                    .or(mobilePluginDiscoveryTelemetrySchema)
+                    .safeParse(event);
                   if (parsed.success)
                     transport.sendPayload({ zcode_type: "telemetry-report", event: parsed.data });
                 },
               },
             })}
-            // Bug: the phone reuses the Assistant row persisted in the Desktop Host, but Root disables
-            // code-comment projection by default, so replay hydration leaked the raw directive. The flag fixes display only,
-            // never touching relay, Host or replayable state.
+            // Bug 原因：手机复用 Desktop Host 中已持久化的 Assistant row，但 Root 默认关闭
+            // code-comment 投影，导致 replay hydration 暴露原始 directive。该开关只修正展示能力，
+            // 不进入 relay、Host 或 replayable 状态。
             assistantCodeCommentCardsEnabled
             initialWorkspaceAbsPath={bridge.workspacePath}
             initialWorkspaceIdentity={
               bridge.kind === "remote" ? bridge.workspaceIdentity : undefined
             }
             initialTaskId={bridge.initialTaskId}
+            initialTaskDraft={initialTaskDraft}
+            composerClientNamespace={`mobile:${relayParams.deviceMid ?? relayParams.deviceSid}`}
+            terminalOwnerId={bridge.terminalOwnerId}
+            initialSidebarFileTreeOpen={initialSidebarFileTreeOpen}
             initialWebRemoteControlMobileNavigationIntent={initialNavigationIntent}
             webRemoteControlTerminalTransportState={terminalTransportState}
-            initialWorkspaceLoadingFallback={<WebRemoteControlLoadingScreen state="paired" />}
+            initialWorkspaceLoadingFallback={
+              <WebRemoteControlLoadingScreen
+                state="paired"
+                locale={resolveWebRemoteControlScreenLocale(navigator.language)}
+                device={connectingDevice}
+              />
+            }
             restoreSession={false}
             allowOpenWorkspace={false}
             webRemoteControlWorkspaceSwitcher={{
+              deviceNavigation,
               listWorkspaces,
               onWorkspaceListUpdated: subscribeWorkspaceListUpdates,
+              openProjectDraft,
               switchWorkspace: async (workspaceKey, options) => {
                 const initialNavigationIntent = options?.mobileNavigationIntent;
                 const result = await openWorkspaceBridge(workspaceKey, options);
-                renderExternalRelayRoot(result.services, result.bridge, initialNavigationIntent);
+                renderExternalRelayRoot(
+                  result.services,
+                  result.bridge,
+                  initialNavigationIntent,
+                  undefined,
+                  Boolean(options?.fileTreeTaskId || options?.openFileManager),
+                );
               },
               markTaskRead: (task) =>
                 markCurrentWebRemoteControlBridgeTaskRead({
@@ -2097,6 +1623,9 @@ async function bootstrapExternalRelayWebRemoteControl(params: URLSearchParams): 
               },
               reconnectWorkspace,
               updateMobileViewState,
+              updateMobileTaskView: async (view) => {
+                taskViewPublisher.update(bridge, view);
+              },
             }}
             preferDirectoryBrowser
             supportsEmbeddedBrowser={false}
@@ -2104,6 +1633,40 @@ async function bootstrapExternalRelayWebRemoteControl(params: URLSearchParams): 
           />
         </ZCodeIntlProvider>
       </AppErrorBoundary>,
+    );
+  };
+
+  const openProjectDraft = async (
+    request: NonNullable<ComponentProps<typeof Root>["initialTaskDraft"]>,
+    navigation: "open" | "restore" = "open",
+  ) => {
+    const projectId = request.projectId ?? null;
+    const pendingDraft =
+      !projectId && (!request.hostId || request.hostId === "local")
+        ? ensurePendingTaskDraft({
+            clientNamespace: `mobile:${relayParams.deviceMid ?? relayParams.deviceSid}`,
+            hostId: "local",
+            projectId: null,
+          })
+        : null;
+    const result = await openWorkspaceBridge(currentWorkspaceKey ?? "project-navigation", {
+      project: {
+        projectId,
+        ...(request.hostId ? { hostId: request.hostId } : {}),
+        ...(pendingDraft
+          ? { draftId: pendingDraft.draftId, reuseDraft: Boolean(pendingDraft.workspacePath) }
+          : {}),
+      },
+    });
+    renderExternalRelayRoot(
+      result.services,
+      result.bridge,
+      navigation === "open" ? "chat" : undefined,
+      {
+        ...request,
+        projectId,
+        ...(pendingDraft ? { draftId: pendingDraft.draftId } : {}),
+      },
     );
   };
 
@@ -2116,19 +1679,24 @@ async function bootstrapExternalRelayWebRemoteControl(params: URLSearchParams): 
     currentTaskId = taskId;
     await updateMobileViewState(workspaceKey, taskId);
     document.title = "ZCode - Web Remote Control";
-    const initialResult = await listWorkspaces();
     if (terminated || versionGuard.isBlocked()) return;
+    // Bug 原因：staging 合并 a861a83cbc 丢了这里的 ready 标记，home-only 挂载后每次配对状态抖动
+    // 都会被 onStateChange 当成首屏重渲染加载页，配对恢复后再整页重挂，引导与本地状态全部丢失。
+    // 与 bridge Root 一致：Root 挂载后由其自身横幅展示断线状态。
     ready = true;
     root.render(
       <AppErrorBoundary key={`home-only-${workspaceKey}`}>
         <ZCodeIntlProvider>
           <Root
+            composerClientNamespace={`mobile:${relayParams.deviceMid ?? relayParams.deviceSid}`}
             services={createHomeOnlyWebRemoteControlServices()}
             platform={createWebPlatform({
               externalWebRemoteControlProxy: {
                 requestPlatformMethod,
                 reportTelemetryEvent: (event) => {
-                  const parsed = sessionCreateTelemetrySchema.safeParse(event);
+                  const parsed = sessionCreateTelemetrySchema
+                    .or(mobilePluginDiscoveryTelemetrySchema)
+                    .safeParse(event);
                   if (parsed.success)
                     transport.sendPayload({ zcode_type: "telemetry-report", event: parsed.data });
                 },
@@ -2138,20 +1706,34 @@ async function bootstrapExternalRelayWebRemoteControl(params: URLSearchParams): 
             initialTaskId={taskId}
             initialWebRemoteControlMobileNavigationIntent={undefined}
             webRemoteControlTerminalTransportState={terminalTransportState}
-            initialWorkspaceLoadingFallback={<WebRemoteControlLoadingScreen state="paired" />}
+            initialWorkspaceLoadingFallback={
+              <WebRemoteControlLoadingScreen
+                state="paired"
+                locale={resolveWebRemoteControlScreenLocale(navigator.language)}
+                device={connectingDevice}
+              />
+            }
             restoreSession={false}
             allowOpenWorkspace={false}
             webRemoteControlWorkspaceSwitcher={{
+              deviceNavigation,
               listWorkspaces: async () => ({
                 ...(await listWorkspaces()),
                 activeWorkspaceKey: currentWorkspaceKey,
                 activeTaskId: currentTaskId,
               }),
               onWorkspaceListUpdated: subscribeWorkspaceListUpdates,
+              openProjectDraft,
               switchWorkspace: async (nextWorkspaceKey, options) => {
                 const initialNavigationIntent = options?.mobileNavigationIntent;
                 const result = await openWorkspaceBridge(nextWorkspaceKey, options);
-                renderExternalRelayRoot(result.services, result.bridge, initialNavigationIntent);
+                renderExternalRelayRoot(
+                  result.services,
+                  result.bridge,
+                  initialNavigationIntent,
+                  undefined,
+                  Boolean(options?.fileTreeTaskId || options?.openFileManager),
+                );
               },
               startDraft: async (nextWorkspaceKey, options) => {
                 const initialNavigationIntent = options?.mobileNavigationIntent;
@@ -2165,7 +1747,6 @@ async function bootstrapExternalRelayWebRemoteControl(params: URLSearchParams): 
             preferDirectoryBrowser
             supportsEmbeddedBrowser={false}
             allowRemoteWorkspace={false}
-            initialWebRemoteControlWorkspaceList={initialResult}
           />
         </ZCodeIntlProvider>
       </AppErrorBoundary>,
@@ -2178,21 +1759,30 @@ async function bootstrapExternalRelayWebRemoteControl(params: URLSearchParams): 
   }) => {
     const bootstrapResult = await checkDesktopVersion();
     if (!bootstrapResult || terminated || versionGuard.isBlocked()) return;
-    const preferredWorkspace = options?.preferredWorkspaceKey
-      ? bootstrapResult.workspaces.find(
-          (workspace) =>
-            resolveWebRemoteControlWorkspaceKey(workspace) === options.preferredWorkspaceKey,
-        )
-      : undefined;
-    const selectedWorkspace = preferredWorkspace
-      ? {
-          workspaceKey: resolveWebRemoteControlWorkspaceKey(preferredWorkspace),
-          taskId: options?.preferredTaskId,
-          canBridge:
-            preferredWorkspace.kind !== "remote" ||
-            Boolean(preferredWorkspace.workspaceIdentity && preferredWorkspace.remoteSessionId),
-        }
-      : selectInitialWebRemoteControlWorkspace(bootstrapResult);
+    const savedView = options?.preferredWorkspaceKey
+      ? { activeWorkspaceKey: options.preferredWorkspaceKey, activeTaskId: options.preferredTaskId }
+      : bootstrapResult.mobileViewState;
+    const savedScope =
+      savedView?.activeWorkspaceKey && !savedView.activeTaskId
+        ? readComposerWorkspaceScope(
+            savedView.activeWorkspaceKey,
+            undefined,
+            `mobile:${relayParams.deviceMid ?? relayParams.deviceSid}`,
+          )
+        : undefined;
+    const pendingDraft = savedScope?.projectId === null ? readPendingTaskDraft(savedScope) : null;
+    if (
+      savedView &&
+      !savedView.activeTaskId &&
+      pendingDraft?.workspacePath &&
+      savedView.activeWorkspaceKey === pendingDraft.workspacePath
+    ) {
+      // 刷新会释放旧 bridge，手机独有的草稿目录随之退出 workspace 候选。
+      // 同时核对当前设备的作用域与 draftId，由 Host 重新校验目录；同目录的项目草稿不能误认领。
+      await openProjectDraft({ projectId: null, hostId: "local" }, "restore");
+      return;
+    }
+    const selectedWorkspace = resolveWebRemoteControlRecoveryTarget(bootstrapResult, options);
     if (!selectedWorkspace) {
       throw toWebRemoteControlFailure(
         "workspace-closed",
@@ -2200,6 +1790,13 @@ async function bootstrapExternalRelayWebRemoteControl(params: URLSearchParams): 
       );
     }
     if (!selectedWorkspace.canBridge) {
+      // Source 断开后的 bootstrap 只确认离线，不替换当前 Root；内容与草稿仍由
+      // 原会话 owner 持有。冷启动没有已加载 bridge，继续使用原 home-only 边界。
+      if (activeRelayProtocol && selectedWorkspace.workspaceKey === currentWorkspaceKey) {
+        activeBridgeServiceRegistration?.dispose();
+        activeBridgeServiceRegistration = undefined;
+        return;
+      }
       await renderExternalRelayHomeOnlyRoot(
         selectedWorkspace.workspaceKey,
         selectedWorkspace.taskId,
@@ -2209,6 +1806,7 @@ async function bootstrapExternalRelayWebRemoteControl(params: URLSearchParams): 
 
     const result = await openWorkspaceBridge(selectedWorkspace.workspaceKey, {
       taskId: selectedWorkspace.taskId,
+      taskHostId: selectedWorkspace.taskHostId,
     });
     renderExternalRelayRoot(result.services, result.bridge);
   };
@@ -2217,208 +1815,25 @@ async function bootstrapExternalRelayWebRemoteControl(params: URLSearchParams): 
     documentTarget: document,
     windowTarget: window,
     onSuspend: () => {
-      // Bugfix: after mobile hidden/pagehide the OS may pause timers and sockets alike.
-      // Persist workspace/task, pause heartbeats, skip refresh; reconnect and re-bootstrap on foreground.
+      // hidden/pagehide/freeze 后 JS 与 WebSocket 都可能暂停；先撤销查看，再关闭发送门。
+      // 导航恢复位置保留，是否重建 bridge 仍由既有恢复流程决定。
+      taskViewPublisher.suspend();
       transport.suspend();
     },
     onRecover: (reason) => {
       void recoverVisibleSession(reason);
     },
   });
-  window.addEventListener(
-    "beforeunload",
-    () => {
-      terminated = true;
-      versionGuard.dispose();
-      disposeVersionInputGuard();
-      disposeVersionNotice?.();
-      activeBridgeServiceRegistration?.dispose();
-      activeBridgeServiceRegistration = undefined;
-      lifecycle.dispose();
-    },
-    { once: true },
-  );
+  window.addEventListener("beforeunload", disposeConnection, { once: true });
+  connection.signal.addEventListener("abort", disposeConnection, { once: true });
   transport.start();
-}
-
-async function bootstrapWebRemoteControlByToken(params: URLSearchParams): Promise<void> {
-  const remoteControlToken = params.get("remoteControlToken")?.trim();
-  if (!remoteControlToken) {
-    return;
-  }
-
-  const relayOrigin = params.get("relayOrigin")?.trim() || window.location.origin;
-  let activeBridgeSocket: WebSocket | null = null;
-  let activeBridgeServiceRegistration:
-    | WebRemoteControlWorkspaceBridgeServiceRegistration
-    | undefined;
-  let currentWorkspaceKey: string | undefined;
-  let currentTaskId: string | undefined;
-  let pendingMobileNavigationIntent: WebRemoteControlMobileNavigationIntent | undefined;
-  let webRemoteControlCloseFailure: WebRemoteControlFailure | null = null;
-
-  const renderFailure = (failure: WebRemoteControlFailure) => {
-    webRemoteControlCloseFailure = failure;
-    activeBridgeServiceRegistration?.dispose();
-    activeBridgeServiceRegistration = undefined;
-    renderWebRemoteControlFailure(failure);
-  };
-
-  const bootstrapProxy = { token: remoteControlToken, relayOrigin };
-  const snapshot = await requestWebRemoteControlWindowBootstrap(bootstrapProxy);
-  const windowConnection = await connectWebRemoteControlWindow(bootstrapProxy, (event) => {
-    if (isPageUnloading) {
-      return;
-    }
-    renderFailure(mapWebRemoteControlSocketCloseToFailure(event));
-  });
-  const proxy: WebRemoteControlProxyOptions = {
-    token: remoteControlToken,
-    relayOrigin,
-    windowControlSessionId: windowConnection.ready.windowControlSessionId,
-    mobileConnectionId: windowConnection.ready.mobileConnectionId,
-  };
-
-  const renderBridgeRoot = (
-    services: Awaited<ReturnType<typeof connectViaWebSocket>>,
-    bridge: WebRemoteControlWorkspaceBridge,
-    initialNavigationIntent?: WebRemoteControlMobileNavigationIntent,
-  ) => {
-    const initialWorkspaceIdentity =
-      bridge.kind === "remote" ? bridge.workspaceIdentity : undefined;
-    document.title = "ZCode - Web Remote Control";
-    root.render(
-      <AppErrorBoundary key={bridge.bridgeSessionId}>
-        <ZCodeIntlProvider
-          settingService={services.settingService}
-          broadcastService={services.broadcastService}
-          preferSettingServiceLocale
-        >
-          <Root
-            services={services}
-            platform={createWebPlatform({ webRemoteControlProxy: proxy })}
-            // Keep the external relay's Renderer projection; plain web server Roots stay default-off.
-            assistantCodeCommentCardsEnabled
-            initialWorkspaceAbsPath={bridge.workspacePath}
-            initialWorkspaceIdentity={initialWorkspaceIdentity}
-            initialTaskId={bridge.initialTaskId}
-            initialWebRemoteControlMobileNavigationIntent={initialNavigationIntent}
-            initialWorkspaceLoadingFallback={<WebRemoteControlLoadingScreen state="paired" />}
-            restoreSession={false}
-            allowOpenWorkspace={false}
-            webRemoteControlWorkspaceSwitcher={{
-              listWorkspaces: () =>
-                requestWebRemoteControlWorkspaces(proxy).then((result) => ({
-                  ...result,
-                  activeWorkspaceKey: result.activeWorkspaceKey ?? currentWorkspaceKey,
-                  activeTaskId: result.activeTaskId ?? currentTaskId,
-                })),
-              switchWorkspace: async (workspaceKey, options) => {
-                await openWorkspaceBridge(workspaceKey, options);
-              },
-              markTaskRead: (task) =>
-                markCurrentWebRemoteControlBridgeTaskRead({
-                  bridge,
-                  services,
-                  task,
-                }),
-              startDraft: async (workspaceKey, options) => {
-                pendingMobileNavigationIntent = options?.mobileNavigationIntent;
-                await openWorkspaceBridge(workspaceKey, undefined);
-              },
-              updateMobileViewState: async (workspaceKey, taskId) => {
-                currentWorkspaceKey = workspaceKey;
-                currentTaskId = taskId;
-                await updateWebRemoteControlMobileViewState(proxy, workspaceKey, taskId);
-              },
-            }}
-            preferDirectoryBrowser
-            supportsEmbeddedBrowser={false}
-            allowRemoteWorkspace={false}
-          />
-        </ZCodeIntlProvider>
-      </AppErrorBoundary>,
-    );
-  };
-
-  const openWorkspaceBridge = async (
-    workspaceKey: string,
-    options?: WebRemoteControlWorkspaceSwitchOptions,
-  ): Promise<void> => {
-    isSwitchingWebRemoteControlWorkspace = true;
-    pendingMobileNavigationIntent = options?.mobileNavigationIntent;
-    let bridgeSocket: WebSocket | null = null;
-    try {
-      const bridge = await requestWebRemoteControlWorkspaceBridge(proxy, workspaceKey, options);
-      const services = await connectViaWebSocket(bridge.wsUrl, {
-        onOpenSocket: (socket) => {
-          bridgeSocket = socket;
-        },
-        onClose: (event) => {
-          if (
-            isPageUnloading ||
-            isSwitchingWebRemoteControlWorkspace ||
-            bridgeSocket !== activeBridgeSocket
-          ) {
-            return;
-          }
-
-          renderFailure(mapWebRemoteControlSocketCloseToFailure(event));
-        },
-      });
-      const bridgeServiceRegistration = registerWebRemoteControlWorkspaceBridgeServices({
-        bridge,
-        services,
-      });
-      // Mark-read failures are logged by the helper; navigation continues on the established target bridge.
-      void markOpenedWebRemoteControlBridgeTaskRead({
-        bridge,
-        expectedUnreadAt: options?.markTaskReadExpectedUnreadAt,
-        services,
-      });
-
-      const previousBridgeSocket = activeBridgeSocket;
-      const previousBridgeServiceRegistration = activeBridgeServiceRegistration;
-      activeBridgeSocket = bridgeSocket;
-      activeBridgeServiceRegistration = bridgeServiceRegistration;
-      previousBridgeSocket?.close();
-      previousBridgeServiceRegistration?.dispose();
-      currentWorkspaceKey = bridge.workspaceKey;
-      currentTaskId = bridge.initialTaskId;
-      await updateWebRemoteControlMobileViewState(proxy, bridge.workspaceKey, bridge.initialTaskId);
-      const initialNavigationIntent = pendingMobileNavigationIntent;
-      pendingMobileNavigationIntent = undefined;
-      renderBridgeRoot(services, bridge, initialNavigationIntent);
-    } finally {
-      pendingMobileNavigationIntent = undefined;
-      isSwitchingWebRemoteControlWorkspace = false;
-    }
-  };
-
-  const selectedWorkspace = selectInitialWebRemoteControlWorkspace(snapshot);
-  if (!selectedWorkspace) {
-    throw toWebRemoteControlFailure(
-      "workspace-closed",
-      "No opened desktop workspace is available for Web remote control.",
-    );
-  }
-
-  try {
-    await openWorkspaceBridge(selectedWorkspace.workspaceKey, {
-      taskId: selectedWorkspace.taskId,
-    });
-  } catch (error) {
-    windowConnection.socket.close();
-    throw error;
-  }
-
-  if (webRemoteControlCloseFailure) {
-    windowConnection.socket.close();
-  }
 }
 
 async function bootstrapWebApp() {
   const params = new URLSearchParams(window.location.search);
+  if (isWebRemoteControlRoute() || isWebRemoteControlOAuthCallback(new URL(window.location.href))) {
+    document.documentElement.lang = resolveWebRemoteControlScreenLocale(navigator.language);
+  }
   if (isWebOAuthCallback(params)) {
     renderWebAuthCallbackPage();
     return;
@@ -2430,34 +1845,7 @@ async function bootstrapWebApp() {
   }
 
   if (isWebRemoteControlRoute()) {
-    await bootstrapExternalRelayWebRemoteControl(params);
-    return;
-  }
-
-  if (params.has("remoteControlToken")) {
-    try {
-      await bootstrapWebRemoteControlByToken(params);
-    } catch (error) {
-      renderWebRemoteControlFailure(
-        error && typeof error === "object" && "reason" in error
-          ? (error as WebRemoteControlFailure)
-          : toWebRemoteControlFailure(
-              "unexpected-error",
-              error instanceof Error ? error.message : String(error),
-            ),
-      );
-    }
-    return;
-  }
-
-  if (shouldUseWebRemoteAuth(params)) {
-    const auth = await webAuthService.restoreCachedSession();
-    if (!auth) {
-      renderWebLoginPage();
-      return;
-    }
-
-    renderWebLoggedInWaitingPage(auth);
+    await remoteEntry.start();
     return;
   }
 

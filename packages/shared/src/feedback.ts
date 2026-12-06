@@ -1,3 +1,4 @@
+import type { Locale } from "./protocol.js";
 export type FeedbackTicketType = "bug" | "usage" | "feature" | "performance";
 
 export type FeedbackTicketStatus =
@@ -30,8 +31,8 @@ export type FeedbackTicketModule =
 export type FeedbackTicketFramework = "zcode-agent";
 
 /**
- * The UI Select forbids empty-string option values (Radix throws),
- * so this sentinel stands for "unspecified"; converted to undefined before ticket submission.
+ * UI 层 Select 不允许空字符串作为可选项 value（Radix 会抛错），
+ * 这里给『未指定』提供一个 sentinel；提交工单前会被转换成 undefined。
  */
 export const FEEDBACK_FRAMEWORK_NONE = "none" as const;
 export type FeedbackTicketFrameworkSelectValue =
@@ -57,17 +58,17 @@ export interface FeedbackDeviceInfo {
   osRelease?: string;
   osVersion?: string;
   osArch?: string;
-  /// The agent at submission time; pinned to ZCode Agent in single-agent mode.
+  /** 提交反馈时的当前 Agent。单 ZCode Agent 模式下固定为 ZCode Agent。 */
   agentProvider?: string;
-  /// Framework id normalized for the feedback platform at submission; currently fixed to zcode-agent.
+  /** 提交反馈时归一到反馈平台的框架标识，当前固定为 zcode-agent。 */
   agentFramework?: FeedbackTicketFramework;
-  /// Raw selected value in the model config at submission.
+  /** 提交反馈时当前模型配置里的原始选中值。 */
   agentModel?: string;
-  /// Display name matched from the model list at submission; falls back to agentModel when absent.
+  /** 提交反馈时从模型列表匹配到的展示名；没有时回退到 agentModel。 */
   agentModelDisplay?: string;
-  /// Option count of the model list at submission.
+  /** 提交反馈时当前模型列表的可选项数量。 */
   agentModelOptionCount?: number;
-  /// Display-name preview of the model list at submission, for debugging config context.
+  /** 提交反馈时当前模型列表的展示名预览，用于排查配置上下文。 */
   agentModelOptionsPreview?: string[];
   hostname?: string;
   deviceMid?: string;
@@ -83,10 +84,10 @@ export interface CreateFeedbackTicketInput {
   source?: string;
   reporter?: FeedbackReporter;
   device?: FeedbackDeviceInfo;
-  /// Optional user contact (email or other social handle); not required by the backend.
+  /** 用户选填的联系方式（邮箱或其他社交账号），后端不强制要求。 */
   contact?: string;
-  /// Current UI locale, header passthrough only, never written into the ticket body.
-  locale?: "zh-CN" | "en-US";
+  /** 当前界面语言，仅用于请求头透传，不写入后端工单正文。 */
+  locale?: Locale;
 }
 
 export interface FeedbackTicketSummary {
@@ -97,13 +98,13 @@ export interface FeedbackTicketSummary {
   module?: FeedbackTicketModule;
   status: FeedbackTicketStatus;
   assignee_id?: string | null;
-  /// Assignee display name (backend-filled); null when unassigned
+  /** 当前处理人的展示名（由后端填充）；未指派为 null */
   assignee_display?: string | null;
-  /// Reporter display name returned by the backend
+  /** 后端返回的报告人展示名 */
   reporter_display?: string | null;
-  /// Any new activity since last viewed
+  /** 自上次查看以来是否有新动作 */
   unread?: boolean;
-  /// Time of the user's latest activity
+  /** 最近一次用户动作时间 */
   last_user_activity_at?: string | null;
   created_at: string;
   updated_at: string;
@@ -149,7 +150,7 @@ export interface FeedbackCommentAttachment {
 
 export interface FeedbackComment {
   id: number;
-  /// Backend message_id, letting attachments bind to that message after creation.
+  /** 后端 message_id，用于补充消息创建后继续把附件绑定到该 message。 */
   message_id?: string;
   author_user_id?: string | null;
   author_display_name?: string | null;
@@ -199,10 +200,10 @@ export const FEEDBACK_TICKET_MODULES: FeedbackTicketModule[] = [
 ];
 
 export const FEEDBACK_TICKET_TYPES: { value: FeedbackTicketType; label: string }[] = [
-  { value: "bug", label: "Bug report" },
-  { value: "usage", label: "Usage issue" },
-  { value: "feature", label: "Feature request" },
-  { value: "performance", label: "Performance issue" },
+  { value: "bug", label: "Bug 反馈" },
+  { value: "usage", label: "使用问题" },
+  { value: "feature", label: "功能建议" },
+  { value: "performance", label: "性能问题" },
 ];
 
 export const FEEDBACK_TICKET_SEVERITIES: FeedbackTicketSeverity[] = ["P1-高", "P2-中", "P3-低"];
@@ -214,11 +215,8 @@ export const FEEDBACK_TICKET_FRAMEWORK_OPTIONS: {
   label: string;
 }[] = [{ value: "zcode-agent", label: "ZCode Agent" }];
 
-/** Full list including "Unspecified", for admin surfaces and the like. */
+/** 含「未指定」的完整列表，供管理端等场景使用。 */
 export const FEEDBACK_TICKET_FRAMEWORKS: {
   value: FeedbackTicketFrameworkSelectValue;
   label: string;
-}[] = [
-  { value: FEEDBACK_FRAMEWORK_NONE, label: "Unspecified" },
-  ...FEEDBACK_TICKET_FRAMEWORK_OPTIONS,
-];
+}[] = [{ value: FEEDBACK_FRAMEWORK_NONE, label: "未指定" }, ...FEEDBACK_TICKET_FRAMEWORK_OPTIONS];

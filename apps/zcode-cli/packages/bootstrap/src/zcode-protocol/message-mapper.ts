@@ -1,8 +1,17 @@
+import { normalizeGenUiInput } from "@zcode/core";
+import { genUiModelContextSchema } from "@zcode/shared/gen-ui";
 import type { ZCodeMessagePart, ZCodeMessageWithParts, ZCodeToolState } from "@zcode/shared";
 import type { MessagePart, MessageWithParts, ToolState } from "@zcode/contracts";
 import { shouldHideInvalidToolCallFromProduct } from "../tool-call-product-visibility.js";
 
 export function mapMessageWithParts(message: MessageWithParts): ZCodeMessageWithParts {
+  const intent =
+    message.info.metadata?.conversationInputIntent ?? message.info.metadata?.inputIntent;
+  const context = genUiModelContextSchema.safeParse(
+    intent && typeof intent === "object"
+      ? (intent as Record<string, unknown>).genUiContext
+      : undefined,
+  );
   return {
     info:
       message.info.role === "user"
@@ -56,7 +65,21 @@ export function mapMessageWithParts(message: MessageWithParts): ZCodeMessageWith
         (part) =>
           part.type !== "tool" || !shouldHideInvalidToolCallFromProduct(part.tool, part.metadata),
       )
-      .map(mapMessagePart),
+      .map((part) => {
+        // 历史读取和搜索索引同走此出口，旧尾块复用 CLI 解码器，不改持久正文。
+        if (
+          message.info.role === "user" &&
+          !message.info.synthetic &&
+          part.type === "text" &&
+          !part.synthetic
+        ) {
+          return mapMessagePart({
+            ...part,
+            text: normalizeGenUiInput(part.text, context.success ? context.data : undefined).text,
+          });
+        }
+        return mapMessagePart(part);
+      }),
   };
 }
 
@@ -179,6 +202,8 @@ function mapMessagePart(part: MessagePart): ZCodeMessagePart {
         type: "timeline",
         verification: part.timelineType === "goal_verification" ? part.verification : undefined,
         verificationId: part.timelineType === "goal_verification" ? part.verificationId : undefined,
+        worktreeCreation:
+          part.timelineType === "worktree_creation" ? { ...part.worktreeCreation } : undefined,
       };
     case "subtask":
       return {
@@ -208,8 +233,8 @@ function mapToolPartMetadata(
   if (!metadata || !Object.prototype.hasOwnProperty.call(metadata, "providerToolName")) {
     return metadata;
   }
-  // providerToolName exists only so Agent cold hydration can restore the model's original empty name; the App uses
-  // ToolPart.tool's non-empty placeholder, so internal provider fields must not leak into the public protocol.
+  // providerToolName 只用于 Agent cold hydration 恢复模型原始空名；App 使用
+  // ToolPart.tool 的 non-empty 占位值，不能把内部 provider 字段投影到公共协议。
   const visibleMetadata = { ...metadata };
   delete visibleMetadata.providerToolName;
   return Object.keys(visibleMetadata).length > 0 ? visibleMetadata : undefined;
@@ -256,8 +281,8 @@ function mapToolStateMetadata(
     return metadata;
   }
   const protocolMetadata = { ...metadata };
-  // readFileState carries full file snapshots, for agent-resume internal recovery only;
-  // the app/remote protocol needs display metadata only -- never expose file contents via tool state metadata.
+  // readFileState 是读取状态快照（新快照只有正文哈希，升级前的旧快照带正文全文），只用于 agent
+  // 冷恢复和 rewind 内部重建；app/remote protocol 只需要展示 metadata，不能把它和旧快照里的文件内容透出。
   delete protocolMetadata.readFileState;
   return protocolMetadata;
 }
@@ -272,8 +297,8 @@ function mapErrorToolStateMetadata(
   ) {
     return protocolMetadata;
   }
-  // error modelContent exists so the Agent can restore provider history exactly;
-  // never expose it as new App / remote protocol metadata.
+  // error modelContent 只用于 Agent 精确恢复 provider history，
+  // 不能作为新的 App / remote protocol metadata 暴露。
   const visibleMetadata = { ...protocolMetadata };
   delete visibleMetadata.modelContent;
   return visibleMetadata;
@@ -289,11 +314,11 @@ function mapCompletedToolStateMetadata(
   ) {
     return protocolMetadata ?? {};
   }
-  // modelContentLayout exists so Agent cold restore can rebuild tool-result media order;
-  // mapping completed metadata verbatim drags internal layout and duplicate text into the App / remote replayable payload.
+  // modelContentLayout 只供 Agent 冷恢复重建 tool result 媒体顺序，
+  // completed metadata 原样映射会把内部布局和重复文本带入 App / remote replayable payload。
   const visibleMetadata = { ...protocolMetadata };
   delete visibleMetadata.modelContentLayout;
-  // Legacy core completed tool parts may lack metadata, but the
-  // ZCode protocol's completed tool state requires metadata to be an object.
+  // core 的历史/异常 completed tool part 可能没有 metadata，但
+  // ZCode protocol 的 completed tool state 要求 metadata 必须是 object。
   return visibleMetadata;
 }

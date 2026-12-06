@@ -11,6 +11,7 @@ export interface E2EProcessInfo {
 }
 
 export interface E2EProcessCleanupIdentity {
+  chromiumProfileRootDir?: string;
   currentPid?: number;
   homeDir: string;
   /**
@@ -185,6 +186,13 @@ export function isCurrentE2EProcessCleanupRoot(
 
   const runId = identity.runId?.trim();
   if (runId && isCommandMarkerPresent(command, buildE2ERunIdArg(runId))) {
+    return true;
+  }
+
+  // Bug 原因：main 改名后丢失启动参数，Chromium 子进程只保留 run cache 下的
+  // profile，不包含 HOME；用当前 run 独占的 profile 路径找回父链，避免漏清 main。
+  const chromiumProfileRootDir = identity.chromiumProfileRootDir?.trim();
+  if (chromiumProfileRootDir && isCommandPathPresent(command, chromiumProfileRootDir)) {
     return true;
   }
 
@@ -383,4 +391,16 @@ function hasCommandBoundary(char: string | undefined) {
 
 function uniqueStrings(values: string[]) {
   return [...new Set(values.filter(Boolean))];
+}
+
+/**
+ * E2E runner 里被 await 的等待（等待残留进程退出、重试删除 HOME）。
+ *
+ * Bug 根因：原实现（wdio.conf.ts 的 delay）给计时器 unref。onComplete 强杀残留 Electron 时，进程里
+ * 只剩这个计时器，事件循环为空，Node 在等待中途直接以 0 退出：summary 没写、退出看门狗没装、
+ * WDIO 也没按失败结果退出，本机 Docker runner 因此把失败的 spec 报成 PASS。
+ * 修法：被等待的计时器保持 ref。等待本身有界（调用方的超时循环），兜底退出仍由 onComplete 看门狗负责。
+ */
+export function waitE2EDelay(ms: number): Promise<void> {
+  return new Promise<void>((resolveDelay) => setTimeout(resolveDelay, Math.max(ms, 0)));
 }

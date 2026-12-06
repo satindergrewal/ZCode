@@ -43,7 +43,11 @@ export function usePendingCommandRecovery({
     const targets: Array<string | null> = sessionId === null ? [null] : [sessionId, null];
     void Promise.all(
       targets.map((target) =>
-        pendingCommandRegistry.reconcileSession(target, (params) => layer.queryCommands(params)),
+        pendingCommandRegistry.reconcileSession(
+          target,
+          (params) => layer.queryCommands(params),
+          workspaceIdentity?.trim() || workspacePath,
+        ),
       ),
     ).catch((error) => {
       logger.warn(
@@ -51,7 +55,7 @@ export function usePendingCommandRecovery({
         error,
       );
     });
-  }, [layer, sessionId, status, subscriptionId]);
+  }, [layer, sessionId, status, subscriptionId, workspacePath, workspaceIdentity]);
 
   // version is the registry's narrow subscription signal; never copy the whole ledger into React state.
   void version;

@@ -1,3 +1,4 @@
+import { SidebarNativeTooltip } from "@/ControlHintTooltip.js";
 import { useCodingPlanEntryGate } from "@/settings/CodingPlanEntryButton.js";
 /* eslint-disable max-lines -- the footer plan badge, upgrade entry, and entitlement probing share one
    provider-selection/family-filter context; splitting the file would break zai/bigmodel symmetry. */
@@ -6,8 +7,8 @@ import {
   BUILTIN_MODEL_PROVIDER_IDS,
   normalizeProviderFamilyDomain,
   resolveModelProviderFamilyIdByProviderId,
-  TID_SIDEBAR_CODING_PLAN_USAGE_BUTTON,
 } from "@zcode/shared";
+import { TID_SIDEBAR_CODING_PLAN_USAGE_BUTTON } from "@zcode/shared/test-ids";
 import { BarChart3Icon, RocketIcon } from "lucide-react";
 import { DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu.js";
 import {
@@ -499,11 +500,13 @@ export function WorkspaceSidebarFooterPlanBadge({
   }
 
   return (
-    <span
-      className="min-w-0 max-w-20 shrink truncate rounded-full border border-border bg-surface px-1 py-px text-ui-xs font-medium leading-normal text-foreground-subtle"
-      title={label}
-    >
-      {label}
-    </span>
+    <SidebarNativeTooltip>
+      <span
+        className="min-w-0 max-w-20 shrink truncate rounded-full border border-border bg-surface px-1 py-px text-ui-xs font-medium leading-normal text-foreground-subtle"
+        title={label}
+      >
+        {label}
+      </span>
+    </SidebarNativeTooltip>
   );
 }

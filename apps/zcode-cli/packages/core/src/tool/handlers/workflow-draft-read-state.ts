@@ -14,7 +14,7 @@
 // Best-effort like the draft itself: no stat, no record; the first Edit falls back to read-first.
 
 import { createReadFileStateMetadataFromEntry } from "../read-file-state-metadata.js";
-import { createReadFileStateKey, normalizeReadFileStateMtimeMs } from "../read-file-state.js";
+import { normalizeReadFileStateMtimeMs, setReadFileStateEntry } from "../read-file-state.js";
 import type { ReadFileStateEntry, ToolExecutionContext } from "../types.js";
 
 export type WorkflowDraftAuthoringTool = "CreateWorkflow" | "AmendWorkflow" | "FillWorkflowHole";
@@ -56,7 +56,7 @@ export async function recordAuthoredWorkflowDraft(
     mtimeMs: normalizeReadFileStateMtimeMs(revision.mtimeMs),
     sizeBytes: revision.sizeBytes ?? Buffer.byteLength(draft.source, "utf8"),
   };
-  readFileState.set(createReadFileStateKey(draft.path, 1, undefined), entry);
+  setReadFileStateEntry(readFileState, entry);
 
   // Resume rebuilds read-state only from tool-part metadata (read-file-state-hydrator.ts); without this
   // record the same bug returns after session restore.

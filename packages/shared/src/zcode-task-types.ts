@@ -209,7 +209,7 @@ export interface ZCodeWorkspaceTaskListChanged {
   workspacePath: string;
   workspaceIdentity?: string;
   taskId?: string;
-  reason: "auto_archive" | "realtime_sync" | TaskRealtimeReason;
+  reason: TaskRealtimeReason;
   taskMeta?: ZCodeTaskMeta;
   /** Host confirmed this terminal state raises a background unread; plain settles never carry it. */
   unreadSignal?: "background_terminal";

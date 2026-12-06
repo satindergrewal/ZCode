@@ -577,6 +577,8 @@ export const browserCommandSchema = z.discriminatedUnion("method", [
       deliverable: z.boolean().optional(),
     })
     .strict(),
+  z.object({ method: z.literal("openScope") }).strict(),
+  z.object({ method: z.literal("releaseScope"), closeTabs: z.boolean().optional() }).strict(),
   z.object({ method: z.literal("turnEnded"), turnId: z.string().min(1).optional() }).strict(),
   // closeTabs also closes every tab owned by the session (including ones already released back to it). Reserved for
   // sessions that never come back to claim them -- dwf subagents (docs/browser-use/2026-07-14-browser-tab-conversation-isolation-spec.md 2.3).

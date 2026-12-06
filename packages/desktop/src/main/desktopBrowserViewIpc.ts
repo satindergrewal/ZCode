@@ -4,6 +4,7 @@ import {
   browserViewportInputSchema,
   nonEmptyStringSchema,
   type BrowserViewCloseTabRequest,
+  type BrowserViewPromoteDraftTabsRequest,
   type BrowserGuestAttachResult,
   type BrowserViewResidencyReportPayload,
   type BrowserViewRestoredTabShell,
@@ -30,7 +31,6 @@ export type UpdateBrowserGuestViewport = (
   tabId: string,
   viewport: BrowserViewportSize | null,
   windowId: number,
-  desktopZoomFactor: number,
 ) => Promise<void> | void;
 
 export type ReportBrowserScreenshotSurfaceReady = (
@@ -51,6 +51,9 @@ export interface BrowserViewResidencyIpcHandlers {
   reportBrowserTabResidency?(
     payload: BrowserViewResidencyReportPayload & { windowId: number },
   ): Promise<void> | void;
+  promoteDraftBrowserTabs?(
+    payload: BrowserViewPromoteDraftTabsRequest & { windowId: number },
+  ): string[];
   acknowledgeBrowserTabSuspend?(payload: {
     tabId: string;
     generation: number;
@@ -70,8 +73,8 @@ export function registerBrowserViewIpcHandlers(
   reportBrowserScreenshotSurfaceReady?: ReportBrowserScreenshotSurfaceReady,
   residencyHandlers: BrowserViewResidencyIpcHandlers = {},
 ) {
-  // The renderer only holds the guest webContentsId; main must bind the sender window before attach,
-  // or equal keys reuse BrowserGuestManager state across windows.
+  // renderer 只能拿到 guest webContentsId，必须由 main 绑定发送方窗口后再 attach，
+  // 否则相同 key 在多个窗口之间可能错误复用 BrowserGuestManager 状态。
   ipcMain.handle(
     PlatformChannels.BrowserViewAttachGuest,
     async (
@@ -159,8 +162,7 @@ export function registerBrowserViewIpcHandlers(
       const tabId = nonEmptyStringSchema.parse(payload.tabId);
       const viewport =
         payload.viewport === null ? null : browserViewportInputSchema.parse(payload.viewport);
-      // Read the zoom factor only from the IPC-bound BrowserWindow, never the renderer payload.
-      await updateBrowserGuestViewport?.(tabId, viewport, win.id, win.webContents.getZoomFactor());
+      await updateBrowserGuestViewport?.(tabId, viewport, win.id);
     },
   );
 
@@ -199,6 +201,26 @@ export function registerBrowserViewIpcHandlers(
         loading: Boolean(payload.loading),
         windowId: win.id,
       });
+    },
+  );
+
+  ipcMain.handle(
+    PlatformChannels.BrowserViewPromoteDraftTabs,
+    (event, payload: BrowserViewPromoteDraftTabsRequest) => {
+      const win = BrowserWindow.fromWebContents(event.sender);
+      if (!win || win.isDestroyed()) return [];
+      if (!Array.isArray(payload.tabIds)) throw new TypeError("tabIds must be an array");
+      return (
+        residencyHandlers.promoteDraftBrowserTabs?.({
+          tabIds: payload.tabIds.map((tabId) => nonEmptyStringSchema.parse(tabId)),
+          workspaceKey: nonEmptyStringSchema.parse(payload.workspaceKey),
+          sessionId: nonEmptyStringSchema.parse(payload.sessionId),
+          ...(payload.remoteSessionId
+            ? { remoteSessionId: nonEmptyStringSchema.parse(payload.remoteSessionId) }
+            : {}),
+          windowId: win.id,
+        }) ?? []
+      );
     },
   );
 

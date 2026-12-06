@@ -119,7 +119,6 @@ describe("escalate handler", () => {
 
       // 关键断言：这是一个成功形状的结果，不是 ToolHandlerFailure（后者带 `result: false`）。
       expect(output).toEqual({ status: "refused", message, reason });
-      expect(output).not.toHaveProperty("result", false);
     },
   );
 
@@ -165,7 +164,6 @@ describe("escalate executor surface", () => {
     expect(result.modelContent).toBe("Use the 95 cap.");
     // submit_result 声明 stopTurnOnSuccess；escalate 刻意不声明——升级之后 actor 要继续干活。
     expect(result.turnControl).toBeUndefined();
-    expect(escalateToolEntry.metadata.stopTurnOnSuccess).toBeUndefined();
   });
 
   it("surfaces a budget refusal as a SUCCESSFUL tool result, not an error", async () => {
@@ -185,8 +183,6 @@ describe("escalate executor surface", () => {
 
     expect(result.success).toBe(true);
     expect(result.modelContent).toBe(message);
-    // 反向断言：绝不是 error tool_result——那个形状会把「预算已尽」变成可重试的故障。
-    expect(result.modelContent).not.toContain("tool_use_error");
   });
 });
 

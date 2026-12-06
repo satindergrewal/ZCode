@@ -4,8 +4,10 @@ import {
   buildZCodeEndpointUrls,
   getForceUpdateMinimalVersionFromConfig,
   resolveForceUpdateRequirement,
+  resolveOptionalZCodeAuthorization,
   type ForceUpdateRequirement,
   type Locale,
+  type ZCodeJwtTokenResolver,
 } from "@zcode/shared";
 import { requestForceAutoUpdate, type ForceAutoUpdateState } from "./autoUpdater.js";
 import { showForceUpdatePrompt } from "./forceUpdatePrompt.js";
@@ -38,6 +40,7 @@ export interface ForceUpdateGuardOptions {
   logger: ForceUpdateGuardLogger;
   endpointOrigin?: string;
   fetchRemoteConfig?: () => Promise<unknown>;
+  resolveZcodeJwtToken?: ZCodeJwtTokenResolver;
   requestAutoUpdate?: (
     onStateChange?: (state: ForceAutoUpdateState) => void,
   ) => (() => void) | void;
@@ -67,7 +70,7 @@ function getForceUpdateMinimalVersionFromClientConfig(config: unknown): string |
     };
   };
   if (typeof envelope.code === "number" && envelope.code !== 0) {
-    // Like the service layer, /client/configs is trustable only on code=0; a stale-data error envelope must not gate.
+    // /client/configs 与服务层一样只有 code=0 才可信，避免错误 envelope 携带旧 data 时误触发启动强更。
     throw new Error(`ZCode client config failed: ${envelope.code}`);
   }
   return getForceUpdateMinimalVersionFromConfig(envelope.data?.configs);
@@ -76,12 +79,14 @@ function getForceUpdateMinimalVersionFromClientConfig(config: unknown): string |
 async function fetchRemoteForceUpdateConfig(
   endpointOrigin?: string,
   fetchRemoteConfig?: () => Promise<unknown>,
+  resolveZcodeJwtToken?: ZCodeJwtTokenResolver,
 ): Promise<unknown> {
   if (fetchRemoteConfig) {
     return fetchRemoteConfig();
   }
 
   const { net } = await import("electron");
+  const authorization = await resolveOptionalZCodeAuthorization(resolveZcodeJwtToken);
   return new Promise<unknown>((resolve, reject) => {
     let request: ReturnType<typeof net.request>;
     let timer: ReturnType<typeof setTimeout>;
@@ -114,10 +119,14 @@ async function fetchRemoteForceUpdateConfig(
     timer.unref?.();
 
     request = net.request(resolveForceUpdateClientConfigUrl(endpointOrigin));
+    // 同一 URL 可返回不同身份的配置，不能由 Chromium 的匿名 HTTP 缓存绕过本次登录头。
+    request.setHeader("Cache-Control", "no-cache");
+    if (authorization) request.setHeader("Authorization", authorization);
+    request.on("redirect", () => fail(new Error("force update config redirect rejected")));
     request.on("response", (response) => {
       const statusCode = response.statusCode ?? 0;
       if (statusCode < 200 || statusCode >= 300) {
-        // Never parse 4xx/5xx/HTML error pages as config; take the offline-degraded path.
+        // 启动前强更 gate 不能把 4xx/5xx/HTML 错页当正常配置解析，统一走离线降级路径。
         fail(new Error(`force update config request failed with status ${statusCode}`));
         return;
       }
@@ -125,7 +134,7 @@ async function fetchRemoteForceUpdateConfig(
       response.on("data", (chunk) => {
         receivedBytes += Buffer.byteLength(chunk);
         if (receivedBytes > FORCE_UPDATE_CONFIG_MAX_RESPONSE_BYTES) {
-          // Read before any window exists; cap the body so a runaway response cannot balloon main memory.
+          // 远端配置在主窗口创建前读取，必须限制响应体，避免异常响应撑爆 main 进程内存。
           fail(new Error("force update config response too large"));
           return;
         }
@@ -153,6 +162,7 @@ export async function resolveDesktopForceUpdateRequirement(options: {
   logger: ForceUpdateGuardLogger;
   endpointOrigin?: string;
   fetchRemoteConfig?: () => Promise<unknown>;
+  resolveZcodeJwtToken?: ZCodeJwtTokenResolver;
 }): Promise<ForceUpdateRequirement | null> {
   const resolveFromConfig = (config: unknown) =>
     resolveForceUpdateRequirement({
@@ -169,17 +179,15 @@ export async function resolveDesktopForceUpdateRequirement(options: {
     const remoteConfig = await fetchRemoteForceUpdateConfig(
       options.endpointOrigin,
       options.fetchRemoteConfig,
+      options.resolveZcodeJwtToken,
     );
     const remoteRequirement = resolveFromConfig(remoteConfig);
     if (remoteRequirement) {
       return remoteRequirement;
     }
   } catch (error) {
-    // Offline-skip hook: keep the gate open when fully offline; wire an explicit bypass here later.
-    options.logger.warn(
-      "[force-update] failed to read remote force-update config, skipping the check",
-      { error },
-    );
+    // 预留离线跳过接口：完全离线时先不拉闸，后续可在这里接入显式 offline bypass 策略。
+    options.logger.warn("[force-update] 读取远端强制升级配置失败，跳过强制升级校验", { error });
     return null;
   }
 
@@ -230,10 +238,7 @@ export async function maybeBlockStartupForForceUpdate(
     return { blocked: false };
   }
 
-  options.logger.warn(
-    "[force-update] remote config requires forced update, blocking main window creation",
-    requirement,
-  );
+  options.logger.warn("[force-update] 远端配置要求强制升级，阻止创建主窗口", requirement);
   options.onBlocked?.(requirement);
   const { app, shell } = await import("electron");
   const action = await showForceUpdatePrompt(
@@ -252,11 +257,11 @@ export async function maybeBlockStartupForForceUpdate(
 
   if (action === "manual") {
     const url = resolveForceUpdateDownloadUrl(options.locale, options.endpointOrigin);
-    options.logger.info(`[force-update] user chose manual update: ${url}`);
+    options.logger.info(`[force-update] 用户选择手动升级：${url}`);
     await shell.openExternal(url);
   }
 
-  // Once gated, never show the old UI; non-auto-update paths exit after the dialog closes.
+  // 强制升级命中后不能进入主界面；非自动升级路径处理完弹窗后退出，避免露出旧客户端功能。
   app.quit();
   return { blocked: true, requirement };
 }

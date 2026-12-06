@@ -1,4 +1,4 @@
-import { Loader2Icon } from "lucide-react";
+import { LoaderCircle } from "lucide-react";
 import type { UsageEntitlementSubscriptionDetail, UsageQuotaLimit } from "@zcode/shared";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { formatStartPlanBucketResetTime } from "@/lib/codingPlanQuotaPresentation.js";
@@ -22,8 +22,8 @@ export function StartPlanBalanceCard({
     const remaining = resolveLimitRemaining(limit);
     return total > 0 || remaining > 0;
   });
-  // Today's balance: the backend already orders balances by product priority.
-  // Re-inverting UI-side would push GLM-5.2 last, against server config and user expectation.
+  // Today's balance 后端已经按产品优先级返回 balances。
+  // UI 继续反转会把 GLM-5.2 放到最后，和服务端配置及用户预期不一致。
   const displayLimits = visibleLimits;
   if (!isChecking && visibleLimits.length === 0) {
     return null;
@@ -43,7 +43,7 @@ export function StartPlanBalanceCard({
             })}
           </h4>
           {isChecking ? (
-            <Loader2Icon className="size-3.5 shrink-0 animate-spin text-foreground-subtle" />
+            <LoaderCircle className="size-3.5 shrink-0 animate-spin text-foreground-subtle" />
           ) : null}
         </div>
         {expireTimeLabel ? (
@@ -57,8 +57,8 @@ export function StartPlanBalanceCard({
               key={resolveLimitKey(limit)}
               limit={limit}
               locale={locale}
-              // A bucket's refresh time comes only from that bucket's expires_at (limit.nextResetTime),
-              // with no plan-level renewTime fallback, or the same time is copied onto every bucket.
+              // 桶刷新时间只来自本桶的 expires_at（limit.nextResetTime），
+              // 不再用套餐级 renewTime 兜底，避免把同一时间复制到所有桶。
               renewTimeLabel={formatStartPlanBucketResetTime(locale, limit.nextResetTime)}
             />
           ))}
@@ -149,8 +149,8 @@ export function resolveStartPlanQuotaCardEntries({
 }): StartPlanQuotaCardEntry[] {
   return plans.map((plan) => ({
     plan,
-    // Buckets belong to a plan by exact plan_id only. The server contract guarantees every bucket carries plan_id;
-    // no single-plan fallback for plan_id-less buckets, or multi-plan views copy one bucket onto every card.
+    // 额度桶只按 plan_id 精确归属。服务端契约保证每个桶都带 plan_id，
+    // 不再对无 plan_id 的桶做单套餐兜底，否则多套餐下会把同一桶复制进每张卡片。
     limits: limits.filter((limit) => limit.planId?.trim() === plan.productId.trim()),
   }));
 }

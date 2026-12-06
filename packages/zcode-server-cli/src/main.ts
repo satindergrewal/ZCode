@@ -2,6 +2,7 @@ import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runServerCli } from "./cli.js";
 import { resolveBundledAgentWiring } from "./runtime/agentWiring.js";
+import { createUpdateDaemonHandoff } from "./runtime/updateHandoff.js";
 
 // The auto wiring is passed only as an explicit dependency of this CLI, never leaked into global env;
 // when a candidate release starts, the Supervisor recomputes it from the candidate runtime
@@ -23,7 +24,10 @@ void runServerCli(
       });
     },
   },
-  { bundledAgentWiring },
+  {
+    bundledAgentWiring,
+    updateDaemonHandoff: createUpdateDaemonHandoff(),
+  },
 ).then((exitCode) => {
   process.exitCode = exitCode;
 });

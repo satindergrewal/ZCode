@@ -1,7 +1,7 @@
-// Turn-start injection of the plugin_reference reminder.
-// Contract: parse canonical text, freeze the catalog,
-// intersect the live Skill/MCP/Subagent inventory, emit the round model-only reminder.
-// Fail-open conversation (no exception blocks the round); fail-closed capability (no injection on error).
+// plugin_reference reminder 的 turn-start 注入。
+// 契约：解析 canonical text → 冻结 catalog →
+// 与 live Skill/MCP/Subagent inventory 取交集 → 生成本轮 model-only reminder。
+// 失败语义：对话 fail open（任何异常都不阻塞本轮），能力注入 fail closed（异常时不注入）。
 import { toMcpToolName } from "../../mcp/index.js";
 import {
   buildPluginReferenceReminderBody,
@@ -10,30 +10,31 @@ import {
   type LivePluginSkill,
   type LivePluginSubagent,
 } from "../../plugin-reference/index.js";
+import { systemReminderAttachmentEntry } from "../../agent/message-history.js";
+import { commitTurnRequestEntries } from "./turn-output-token-continuation.js";
+import type { TurnRequestState } from "./turn-loop-state.js";
+import type { McpSessionView } from "../../mcp/runtime/session.js";
 import { createMessageId, traceContextToLogContext } from "../deps.js";
 import type { TraceContext } from "../deps.js";
 import type { AgentRuntimeInternal } from "../internal.js";
+import { currentSkillCatalog } from "./context.js";
 
-async function collectLiveMcpServers(
+function collectLiveMcpServers(
   runtime: AgentRuntimeInternal,
-  traceContext: TraceContext,
+  view: McpSessionView | undefined,
   toolDisallowlist: readonly string[] | undefined,
-): Promise<LivePluginMcpServer[]> {
-  if (!runtime.mcpPort) return [];
-  // initializeMcp is idempotent and the turn loop waits before the first provider request;
-  // awaiting here adds none. References never connect/reconnect/OAuth — read-only.
-  await runtime.initializeMcp(traceContext);
-  const statuses = await runtime.mcpPort.status();
-  const snapshot = runtime.mcpStartupPromise ? await runtime.mcpStartupPromise : undefined;
+): LivePluginMcpServer[] {
+  if (!view) return [];
+  // 与本次工具投影共用普通 step 的快照；引用不另等连接，也不读取首载目录。
   const registeredToolNames = new Set(runtime.getTools().map((tool) => tool.name));
-  // Keep the exact full-tool-name semantics of the turn-loop provider filter;
-  // parameterized rules never remove the tool; no wider reading on the reminder side.
+  // 与 turn-loop 的 provider 工具过滤保持完全相同的“完整工具名”语义；
+  // 带参数的执行规则不会把整个工具从 provider 工具表移除，不能在 reminder 侧扩大解释。
   const turnDisallowedToolNames = new Set(toolDisallowlist ?? []);
   const providerVisibleToolCounts = new Map<string, number>();
-  for (const descriptor of snapshot?.tools ?? []) {
-    // provider-visible = the snapshot tool passes Session global allow/disallow registration,
-    // then the turn toolDisallowlist. Registry-only counting misreads hidden-this-turn-still-registered
-    // MCP tools as visible, promising a server the provider never gets.
+  for (const descriptor of view.tools) {
+    // provider-visible = 当前快照里的 tool 先通过 Session 全局 allow/disallow 注册过滤，
+    // 再通过本轮 toolDisallowlist。根因：只看 registry 会把“本轮隐藏、全局仍注册”的
+    // MCP tool 误算成可见能力，reminder 会声称一个 provider 实际拿不到的 server。
     const toolName = toMcpToolName(descriptor);
     if (!registeredToolNames.has(toolName)) continue;
     if (turnDisallowedToolNames.has(toolName)) continue;
@@ -42,7 +43,7 @@ async function collectLiveMcpServers(
       (providerVisibleToolCounts.get(descriptor.serverName) ?? 0) + 1,
     );
   }
-  return Object.entries(statuses).map(([serverName, status]) => ({
+  return Object.entries(view.servers).map(([serverName, { status }]) => ({
     serverName,
     connected: status.status === "connected",
     providerVisibleToolCount: providerVisibleToolCounts.get(serverName) ?? 0,
@@ -51,7 +52,7 @@ async function collectLiveMcpServers(
 
 function collectLivePluginSkills(runtime: AgentRuntimeInternal): LivePluginSkill[] {
   const skills: LivePluginSkill[] = [];
-  for (const skill of runtime.skillLoadOutcome?.skills ?? []) {
+  for (const skill of currentSkillCatalog(runtime)?.skills ?? []) {
     if (skill.source !== "plugin") continue;
     if (!skill.pluginName || !skill.qualifiedName) continue;
     skills.push({
@@ -69,8 +70,8 @@ function collectLivePluginSubagents(runtime: AgentRuntimeInternal): LivePluginSu
   for (const profile of runtime.getAgentDefinitions().activeAgents) {
     const name = profile.name.trim();
     const path = profile.path?.trim();
-    // A plugin profile enters config only after bootstrap parses its Markdown, always with path.
-    // Pathless builtin/inline profiles cannot trace provenance; skip, fail-closed.
+    // Plugin profile 由 bootstrap 从 Markdown 成功解析后才进入 config，且一定携带 path。
+    // 无 path 的内置/inline profile 无法做 provenance 回溯，按 fail closed 跳过。
     if (!name || !path) continue;
     subagents.push({ name, path });
   }
@@ -81,9 +82,11 @@ export async function injectPluginReferenceReminderFromTurn(
   this: AgentRuntimeInternal,
   userInput: string,
   traceContext: TraceContext,
+  requestState: TurnRequestState,
+  mcpView: McpSessionView | undefined,
   toolDisallowlist?: readonly string[],
 ): Promise<void> {
-  // No references is the hot path: no MCP/skill touch, zero-cost return.
+  // 无引用是绝对主路径：不 touch MCP/skills，零开销返回。
   const extraction = extractPluginReferences(userInput);
   if (extraction.references.length === 0) {
     if (extraction.invalidCount > 0) {
@@ -99,7 +102,7 @@ export async function injectPluginReferenceReminderFromTurn(
 
   const startedAt = Date.now();
   try {
-    const liveMcpServers = await collectLiveMcpServers(this, traceContext, toolDisallowlist);
+    const liveMcpServers = collectLiveMcpServers(this, mcpView, toolDisallowlist);
     const liveSkills = collectLivePluginSkills(this);
     const liveSubagents = collectLivePluginSubagents(this);
     const result = buildPluginReferenceReminderBody({
@@ -109,7 +112,7 @@ export async function injectPluginReferenceReminderFromTurn(
       liveMcpServers,
       liveSubagents,
     });
-    // Per-round, message-flow scale: debug only (no-op in production), ids and counts.
+    // 每轮与消息流同数量级 → 必须 debug（生产 no-op），只输出受控标识与计数。
     this.logger?.debug("Plugin reference reminder resolved", {
       ...traceContextToLogContext(traceContext),
       durationMs: Date.now() - startedAt,
@@ -125,10 +128,12 @@ export async function injectPluginReferenceReminderFromTurn(
       truncated: result.diagnostics.truncated || extraction.truncatedCount > 0,
     });
     if (!result.body) return;
-    this.messageHistory.addAttachment("plugin_reference", result.body);
-    // Attachment-only keeps the reminder hot but loses it on cold resume,
-    // misaligning history and the prefix cache. Inject, then persist the model-only notice
-    // verbatim; hydration rebuilds the attachment by source, no user bubble.
+    commitTurnRequestEntries(this, requestState, [
+      systemReminderAttachmentEntry("plugin_reference", result.body),
+    ]);
+    // 根因：只写 runtime attachment 会让热会话保留 reminder、cold resume 却丢失，
+    // 历史消息序列因此错位并破坏 provider 前缀缓存。先注入再以 model-only notice
+    // 原文落库，通用 hydration 会按同一 source 重建 attachment，UI 不产生用户气泡。
     await this.persistSyntheticUserNoticeForSession({
       messageID: createMessageId(),
       sessionId: this.sessionId,
@@ -137,7 +142,7 @@ export async function injectPluginReferenceReminderFromTurn(
       traceContext,
     });
   } catch (error) {
-    // Conversation fail-open: generation never blocks the round; capability fail-closed: no fallback content.
+    // 对话 fail open：reminder 生成失败不影响本轮发送；能力注入 fail closed：不写任何兜底内容。
     this.logger?.debug("Plugin reference reminder generation failed", {
       ...traceContextToLogContext(traceContext),
       durationMs: Date.now() - startedAt,

@@ -1,7 +1,7 @@
 import { Plus, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { IServiceAccessor } from "@zcode/services";
-import { TID_TERMINAL, TID_TERMINAL_CLOSE_BUTTON } from "@zcode/shared";
+import { TID_TERMINAL, TID_TERMINAL_CLOSE_BUTTON } from "@zcode/shared/test-ids";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { useIsOfficeMode } from "@/hooks/useInterfaceMode.js";
 import { logger } from "@/logger.js";
@@ -62,17 +62,16 @@ export function Terminal({
       },
     };
   });
-  const closePanelAfterExitWorkspaceRef = useRef<string | null>(null);
+  const closePanelAfterSessionRemovalWorkspaceRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (!isVisible) {
       return;
     }
 
-    // Terminal sessions persist per workspace identity. Switching workspaces only swaps the
-    // visible tab and never unmounts the old xterm/PTY, so long-running commands survive React
-    // lifecycles. A PTY exit removes the last session; the panel lazy-creates a new terminal
-    // here on reopen.
+    // 业务逻辑：终端会话按 workspace identity 隔离保存，切换 workspace 时只切换可见 tab，
+    // 不卸载旧 workspace 的 xterm/PTY，避免长时间运行的命令因为 React 生命周期变化被杀掉。
+    // PTY exit 会删除最后一个 session；面板下次重新打开时也通过这里懒创建新终端。
     setPanelState((current) =>
       ensureWorkspaceTerminalState(current, {
         workspaceKey,
@@ -83,13 +82,13 @@ export function Terminal({
   }, [cwd, isVisible, services, workspaceKey]);
 
   useEffect(() => {
-    const exitedWorkspaceKey = closePanelAfterExitWorkspaceRef.current;
-    if (!exitedWorkspaceKey) {
+    const removedWorkspaceKey = closePanelAfterSessionRemovalWorkspaceRef.current;
+    if (!removedWorkspaceKey) {
       return;
     }
 
-    closePanelAfterExitWorkspaceRef.current = null;
-    if (exitedWorkspaceKey === workspaceKey) {
+    closePanelAfterSessionRemovalWorkspaceRef.current = null;
+    if (removedWorkspaceKey === workspaceKey) {
       onClose();
     }
   }, [onClose, panelState, workspaceKey]);
@@ -99,8 +98,8 @@ export function Terminal({
       return;
     }
 
-    // Terminals now stay alive across workspace switches, but once a workspace tab closes for
-    // real its hidden terminal must not keep the PTY; reap by the still-open workspace keys.
+    // 终端现在会跨 workspace 切换保活，但 workspace tab 被真正关闭后，
+    // 对应的隐藏终端不能继续占着 PTY 进程；这里按仍打开的 workspace key 做回收。
     const retainedWorkspaceKeys = new Set(openWorkspaceKeys);
     retainedWorkspaceKeys.add(workspaceKey);
     setPanelState((current) => {
@@ -188,41 +187,29 @@ export function Terminal({
     });
   }, [cwd, services, workspaceKey]);
 
-  const handleCloseSession = useCallback(
-    (sessionId: string) => {
-      const closeAction = getTerminalSessionCloseAction(panelState, sessionId);
+  const handleCloseSession = useCallback((sessionId: string) => {
+    setPanelState((current) => {
+      const session = current.sessions[sessionId];
+      const closeAction = getTerminalSessionCloseAction(current, sessionId);
+      const next = closeTerminalSession(current, sessionId);
+      if (!session || closeAction === "none" || next === current) {
+        return current;
+      }
+
+      // Bug 原因：单 tab 的关闭按钮过去只收起保活面板，没有删除 descriptor，
+      // TerminalSession 因此不会卸载，Windows PTY 也不会执行 dispose。
+      // 先删除唯一状态源中的 session，提交后再收起面板，让 TerminalSession 继续统一负责资源回收。
       if (closeAction === "close-panel") {
-        // The old UI hid the close button on the last tab, leaving no way to close from the tab.
-        // Closing the last tab collapses the panel and keeps the session alive, matching the
-        // panel-close button top right.
-        logger.info("[Terminal] close terminal panel from last tab", {
-          terminalTabId: sessionId,
-          workspaceKey,
-        });
-        onClose();
-        return;
+        closePanelAfterSessionRemovalWorkspaceRef.current = session.workspaceKey;
       }
-
-      if (closeAction !== "close-session") {
-        return;
-      }
-
-      setPanelState((current) => {
-        const session = current.sessions[sessionId];
-        const next = closeTerminalSession(current, sessionId);
-        if (!session || next === current) {
-          return current;
-        }
-
-        logger.info("[Terminal] close terminal tab", {
-          terminalTabId: sessionId,
-          workspaceKey: session.workspaceKey,
-        });
-        return next;
+      logger.info("[Terminal] close terminal tab", {
+        action: closeAction,
+        terminalTabId: sessionId,
+        workspaceKey: session.workspaceKey,
       });
-    },
-    [onClose, panelState, workspaceKey],
-  );
+      return next;
+    });
+  }, []);
 
   const handleSessionExit = useCallback(
     (sessionId: string, exitCode: number) => {
@@ -233,9 +220,8 @@ export function Terminal({
           return current;
         }
 
-        // Do not just print "process exited" and leave the descriptor in the tab registry. A PTY
-        // exit ends the session lifecycle: remove the tab in lockstep, and close the panel only
-        // when it was the workspace's last tab.
+        // 不能只在 xterm 中写“进程已退出”、让 descriptor 留在 tab registry。
+        // PTY exit 是 session 生命周期终点，必须同步删除 tab；只有当前 workspace 的最后一个 tab 才关闭面板。
         logger.info("[Terminal] auto close exited terminal tab", {
           action: result.action,
           exitCode,
@@ -243,7 +229,7 @@ export function Terminal({
           workspaceKey: exitedWorkspaceKey,
         });
         if (result.action === "close-panel") {
-          closePanelAfterExitWorkspaceRef.current = exitedWorkspaceKey ?? null;
+          closePanelAfterSessionRemovalWorkspaceRef.current = exitedWorkspaceKey ?? null;
         }
         return result.state;
       });
@@ -287,8 +273,8 @@ export function Terminal({
     null;
   const allSessions = Object.values(panelState.sessions);
 
-  // Closing the panel only hides the UI and never disposes tabs; the per-tab close button owns
-  // teardown, so workspace/task switches and panel collapses never interrupt running commands.
+  // 关闭面板只收起 UI，不 dispose tab；tab 上的关闭按钮始终删除对应 session。
+  // PTY 仍由 TerminalSession 统一持有，并在组件卸载时释放。
   return (
     <section
       data-testid={TID_TERMINAL}

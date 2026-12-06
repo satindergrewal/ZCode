@@ -1,15 +1,18 @@
-/* oxlint-disable eslint(max-lines) -- one method per endpoint plus shared auth/sanitization/error normalization in requestData; splitting would fragment the HTTP contract. */
+/* oxlint-disable eslint(max-lines) -- 一个端点一个方法 + 统一的鉴权/脱敏/错误归一化 requestData，拆分会让 HTTP 契约失去单一入口。 */
 import {
   conversationShareArtifactDescriptorSchema,
   conversationShareArtifactUploadDataSchema,
   conversationShareCapabilitiesWireSchema,
+  conversationShareManagedItemSchema,
+  conversationShareManagedListSchema,
+  CONVERSATION_SHARE_MANAGE_PAGE_SIZE,
   narrowConversationShareCapabilities,
   conversationShareConfirmDataSchema,
   conversationShareConfirmRequestSchema,
   conversationShareContinuationDataSchema,
   conversationShareContinuationRequestSchema,
   conversationShareErrorEnvelopeSchema,
-  conversationShareKnownErrorCodeSchema,
+  classifyConversationShareError,
   conversationSharePreparationDataSchema,
   conversationSharePreparationRequestSchema,
   conversationSharePreviewDataSchema,
@@ -18,56 +21,43 @@ import {
   isConversationShareSchemaVersionSupported,
   type ApiClient,
   type ApiRequestInit,
-  type ConversationShareApiErrorCode,
+  type ConversationShareErrorKind,
+  type ConversationShareRejection,
   type ConversationShareArtifactDescriptor,
   type ConversationShareArtifactUpload,
   type ConversationShareCapabilities,
   type ConversationShareConfirmRequest,
   type ConversationShareContinuation,
   type ConversationShareContinuationRequest,
+  type ConversationShareManagedItem,
+  type ConversationShareManagedList,
   type ConversationSharePreparation,
   type ConversationSharePreparationRequest,
   type ConversationSharePreview,
   type ConversationShareRecord,
 } from "@zcode/shared";
-import type { z } from "zod";
+import { z } from "zod";
 import { createServiceLogger } from "../logger/serviceLogger.js";
 import { REQUEST_ID_HEADER_NAME, withRequestIdHeader } from "../providers/api/requestIdHeaders.js";
 import { verifyConversationShareIntegrity } from "./conversationShareIntegrity.js";
 
 const log = createServiceLogger("conversation-share-http");
 
-export type ConversationShareClientErrorKind =
-  | "authentication_required"
-  | "feature_disabled"
-  | "invalid_contract"
-  | "invalid_conversation"
-  | "disclosure_required"
-  | "unsafe_structure"
-  | "artifact_not_allowed"
-  | "limit_exceeded"
-  | "upload_incomplete"
-  | "not_found"
-  | "expired"
-  | "import_not_allowed"
-  | "rate_limited"
-  | "network"
-  | "safety_check_pending"
-  | "unsupported_schema_version"
-  | "unknown";
+export type ConversationShareClientErrorKind = ConversationShareErrorKind;
 
 export class ConversationShareClientError extends Error {
   readonly kind: ConversationShareClientErrorKind;
   readonly status?: number;
-  readonly code?: ConversationShareApiErrorCode;
-  /** Server request id, for reconciling against backend logs. */
+  readonly code?: number;
+  /** 服务端响应的请求 ID，用于和后端日志对账。 */
   readonly requestId?: string;
-  /** Reuses the RPC details field to carry security diagnostics to the renderer. */
+  /** 复用现有 RPC details 字段，把安全诊断信息传到 Renderer。 */
   readonly details?: {
     requestId?: string;
     clientRequestId?: string;
     status?: number;
     code?: number;
+    rejection?: ConversationShareRejection;
   };
   declare readonly retryAfterMs?: number;
 
@@ -75,7 +65,8 @@ export class ConversationShareClientError extends Error {
     kind: ConversationShareClientErrorKind;
     message: string;
     status?: number;
-    code?: ConversationShareApiErrorCode;
+    code?: number;
+    rejection?: ConversationShareRejection;
     retryAfterMs?: number;
     requestId?: string;
     clientRequestId?: string;
@@ -102,32 +93,12 @@ export class ConversationShareClientError extends Error {
         ...(clientRequestId ? { clientRequestId } : {}),
         ...(options.status === undefined ? {} : { status: options.status }),
         ...(options.code === undefined ? {} : { code: options.code }),
+        ...(options.rejection ? { rejection: options.rejection } : {}),
       };
     }
     if (options.retryAfterMs !== undefined) this.retryAfterMs = options.retryAfterMs;
   }
 }
-
-const ERROR_KIND_BY_CODE: Record<ConversationShareApiErrorCode, ConversationShareClientErrorKind> =
-  {
-    3001: "invalid_contract",
-    3002: "rate_limited",
-    3200: "feature_disabled",
-    3201: "authentication_required",
-    3203: "invalid_contract",
-    3204: "invalid_contract",
-    3205: "invalid_conversation",
-    3206: "disclosure_required",
-    3207: "unsafe_structure",
-    3208: "artifact_not_allowed",
-    3209: "limit_exceeded",
-    3210: "upload_incomplete",
-    3211: "not_found",
-    3212: "expired",
-    3213: "authentication_required",
-    3214: "import_not_allowed",
-    3215: "safety_check_pending",
-  };
 
 const IMF_FIXDATE_PATTERN =
   /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (?:0[1-9]|[12]\d|3[01]) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} (?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d GMT$/u;
@@ -196,21 +167,45 @@ function parseRetryAfterMs(value: string | null, now = Date.now()): number | und
     const delayMs = Number(normalized) * 1_000;
     return Number.isSafeInteger(delayMs) && delayMs > 0 ? delayMs : undefined;
   }
-  // Date.parse accepts localized dates and normalizes invalid ones; enforce strict HTTP-date syntax first.
+  // Date.parse 会接受 ISO/本地化日期并归一化不存在的日期；先按 HTTP-date 语法严格校验。
   const retryAt = parseHttpDate(normalized);
   if (retryAt === undefined) return undefined;
   const delayMs = retryAt - now;
   return delayMs > 0 ? delayMs : undefined;
 }
 
+/** 优先合法的 Retry-After-Ms，否则解析 Retry-After（秒数或 HTTP-date）。 */
+function readRetryAfterMs(headers: Headers): number | undefined {
+  const millisecondHeader = headers.get("retry-after-ms")?.trim();
+  const milliseconds =
+    millisecondHeader && /^\d+$/u.test(millisecondHeader) ? Number(millisecondHeader) : NaN;
+  return Number.isSafeInteger(milliseconds) && milliseconds > 0
+    ? milliseconds
+    : parseRetryAfterMs(headers.get("retry-after"));
+}
+
+/** 限流提示里展示的最长等待；更长的值不展示具体秒数，沿用“请稍后再试”。 */
+const MAX_DISPLAYED_RATE_LIMIT_RETRY_AFTER_MS = 10 * 60_000;
+
+/**
+ * 修复原因：此前只为 3215 解析 Retry-After，429 / 3002 的错误永远没有 retryAfterMs，
+ * UI 的“请 N 秒后重试”分支不可达。限流等待只用于提示，超过上限的值丢弃，不截断成错误秒数。
+ */
+function readRateLimitRetryAfterMs(headers: Headers): number | undefined {
+  const retryAfterMs = readRetryAfterMs(headers);
+  return retryAfterMs !== undefined && retryAfterMs <= MAX_DISPLAYED_RATE_LIMIT_RETRY_AFTER_MS
+    ? retryAfterMs
+    : undefined;
+}
+
 const DEFAULT_TIMEOUT_MS = 30_000;
-// The server runs security checks inline during confirm, easily exceeding 30s per request (50s+ aborts observed). Widen only
-// this endpoint; a global 2min would stall capability discovery offline too. Unrelated to the confirmUntilReady poll timeout,
-// which covers retries after a pending response and cannot rescue the request itself.
+// confirm 期间服务端同步跑安全检查，单次请求会被挂住远超 30s（实测 50s+ 被 abort）。只放宽这一个
+// 端点：全局抬到 2min 会让断网时的能力发现也僵 2min。与 confirmUntilReady 的轮询超时无关——
+// 后者管的是服务端已返回 pending 之后的重试窗口，救不了请求本身。
 const CONFIRM_TIMEOUT_MS = 120_000;
-// uploadArtifact cannot keep the 30s default: confirm alone hangs 50s+, and larger
-// artifacts blow through it on slow uplinks with no retry, failing the whole publish. Scale the timeout by size:
-// 30s connect/process margin plus a 128KB/s uplink floor, never below the global default (small files keep it).
+// uploadArtifact 不能沿用 30s 默认超时——confirm 单请求会被挂 50s+，更大的
+// artifact 在慢速上行上必然超时，且上传无自动重试，超时即整个发布失败。按体积动态放宽：
+// 30s 建连/服务端处理余量 + 保底 128KB/s 上行带宽，下限仍是全局默认超时（小文件不被缩短）。
 const UPLOAD_TIMEOUT_BASE_MS = 30_000;
 const UPLOAD_MIN_THROUGHPUT_BYTES_PER_SEC = 128 * 1024;
 
@@ -231,7 +226,7 @@ export interface ConversationShareHttpClientOptions {
   baseUrl: string;
   tokenProvider: () => Promise<string | null>;
   timeoutMs?: number;
-  /** Per-request confirm timeout; 2min default. */
+  /** confirm 单次请求超时；缺省 2min。 */
   confirmTimeoutMs?: number;
 }
 
@@ -268,8 +263,8 @@ export class ConversationShareHttpClient {
     const { capabilities, unsupportedArtifactTypes, unsupportedAccessModes } =
       narrowConversationShareCapabilities(wire);
     if (unsupportedArtifactTypes.length > 0 || unsupportedAccessModes.length > 0) {
-      // When the backend adds artifact types/access modes, keep a searchable record: discovery survives,
-      // but we still learn which case to add.
+      // 后端新增结果物类型/访问模式时留一条可检索的记录：能力发现不再被打死，
+      // 但需要知道该补哪一种。
       log.info(undefined, "conversation share capabilities dropped unsupported values", {
         types: unsupportedArtifactTypes,
         accessModes: unsupportedAccessModes,
@@ -297,7 +292,7 @@ export class ConversationShareHttpClient {
     file: Blob,
   ): Promise<ConversationShareArtifactUpload> {
     const parsedDescriptor = conversationShareArtifactDescriptorSchema.parse(descriptor);
-    // Privacy boundary: log only public ids, types, and byte counts, never descriptors, filenames, paths, bodies, or auth headers.
+    // 安全边界：只记录公开 ID、类型与字节数，不记录 descriptor、文件名、路径、正文或鉴权头。
     log.debug(undefined, "conversation share artifact upload prepared", {
       preparationId,
       artifactId: parsedDescriptor.artifact_id,
@@ -351,16 +346,17 @@ export class ConversationShareHttpClient {
       `/shares/${encodeURIComponent(shareCode)}/continuation`,
       this.jsonRequest("POST", body),
       conversationShareContinuationDataSchema,
-      // public_importable continuations authorize via share code + client request id,
-      // so a signed-out ZCode must not block the request client-side before it is sent.
+      // public_importable 分享的 continuation 由 share code + client request id 授权，
+      // 不应因为 ZCode 本地没有登录态而在请求发出前被客户端拦截。
       "optional",
     );
     this.assertSupportedSchemaVersion(wire.schema_version, "continuation");
-    // Integrity checks run against server-verbatim values, not parse output; an added optional field would
-    // otherwise change every old client\x27s hash (see verifyConversationShareIntegrity).
+    // 完整性对服务端原样发来的值校验，不对解析产物——否则发布端加一个 optional 字段就会
+    // 让所有老客户端算出不同的哈希（详见 verifyConversationShareIntegrity 的注释）。
     if (
       !verifyConversationShareIntegrity({
         rawRows: wire.rows,
+        rawContentBlocks: wire.content_blocks,
         rawArtifacts: wire.artifacts,
         integrity: wire.integrity,
       })
@@ -380,8 +376,8 @@ export class ConversationShareHttpClient {
   }
 
   /**
-   * Never guess semantics for newer versions nor file them under invalid_contract: users should see "update ZCode",
-   * not "invalid share format". Older/equal versions always proceed; new kinds/enums degrade per row.
+   * 版本高于本端认知时不猜语义，也不混进 invalid_contract：用户该看到「请升级 ZCode」，
+   * 不是「分享格式无效」。低于或等于本端版本一律继续——新增 kind/enum 由逐行降级消化。
    */
   private assertSupportedSchemaVersion(version: number, endpoint: string): void {
     if (isConversationShareSchemaVersionSupported(version)) return;
@@ -401,7 +397,7 @@ export class ConversationShareHttpClient {
   ): ReturnType<typeof decodeConversationShareRows> {
     const decoded = decodeConversationShareRows(rows);
     if (decoded.unsupportedCount > 0) {
-      // No silent drops: unrecognized rows vanish from the render, so record which row kind needs support.
+      // 不静默：认不出的行会从展示里消失，必须留一条可检索的记录说明该补哪种 row。
       log.info(undefined, "conversation share dropped rows this client cannot render", {
         endpoint,
         kinds: decoded.unsupportedKinds,
@@ -410,6 +406,46 @@ export class ConversationShareHttpClient {
       });
     }
     return decoded;
+  }
+
+  /** 当前登录账号未过期的 active/revoked 分享；cursor 原样回传服务端的 next_cursor。 */
+  listManagedShares(cursor?: string): Promise<ConversationShareManagedList> {
+    const query = new URLSearchParams({ limit: String(CONVERSATION_SHARE_MANAGE_PAGE_SIZE) });
+    if (cursor) query.set("cursor", cursor);
+    return this.requestData(
+      `/shares/mine?${query.toString()}`,
+      { method: "GET" },
+      conversationShareManagedListSchema,
+      "required",
+    );
+  }
+
+  revokeManagedShare(shareId: string): Promise<ConversationShareManagedItem> {
+    return this.requestData(
+      `/shares/mine/${encodeURIComponent(shareId)}/revoke`,
+      { method: "POST" },
+      conversationShareManagedItemSchema,
+      "required",
+    );
+  }
+
+  restoreManagedShare(shareId: string): Promise<ConversationShareManagedItem> {
+    return this.requestData(
+      `/shares/mine/${encodeURIComponent(shareId)}/restore`,
+      { method: "POST" },
+      conversationShareManagedItemSchema,
+      "required",
+    );
+  }
+
+  async deleteManagedShare(shareId: string): Promise<void> {
+    // DELETE 成功时 data 为 null；只校验信封本身。
+    await this.requestData(
+      `/shares/mine/${encodeURIComponent(shareId)}`,
+      { method: "DELETE" },
+      z.unknown(),
+      "required",
+    );
   }
 
   private jsonRequest(method: "POST", body: unknown): ApiRequestInit {
@@ -436,8 +472,8 @@ export class ConversationShareHttpClient {
       });
     }
 
-    // ApiClient injects a request id as fallback; generate and keep one here so non-standard ApiClients
-    // (remote host facades, test doubles) can still correlate request ids with server responses.
+    // ApiClient 会兜底注入 request id；在这里先生成并保留同一个值，确保非标准 ApiClient
+    //（例如远端 Host facade 或测试替身）也能把请求 ID 和服务端响应关联起来。
     const headers = withRequestIdHeader(init.headers);
     if (token) headers.set("Authorization", `Bearer ${token}`);
     const url = joinUrl(this.baseUrl, path);
@@ -464,7 +500,7 @@ export class ConversationShareHttpClient {
     try {
       text = await response.text();
     } catch (cause) {
-      // Headers arrived, so a body read abort is still a network error; keep status and request id instead of unknown.
+      // 响应头已经收到，读取中断仍是网络错误；不能丢失状态和请求 ID 后落进 unknown。
       log.warn(undefined, "conversation share response body interrupted", {
         path,
         method: init.method ?? "GET",
@@ -495,77 +531,45 @@ export class ConversationShareHttpClient {
         responseFormat: /^\s*</u.test(text) ? "html" : "other",
         redirected: response.redirected,
       });
-      if (response.status === 401 && !text.trim()) {
-        throw new ConversationShareClientError({
-          clientRequestId,
-          kind: "authentication_required",
-          message: "Conversation share authentication required",
-          status: 401,
-          requestId: responseRequestId,
-        });
-      }
       let parsedError: ReturnType<typeof conversationShareErrorEnvelopeSchema.safeParse> | null =
         null;
       if (text.trim()) {
         try {
           parsedError = conversationShareErrorEnvelopeSchema.safeParse(parseJson(text));
         } catch {
-          // Root cause: LB/gateway 502/504 HTML error pages are not JSON and used to classify as
-          // invalid_contract, misleading debugging and user copy. Non-JSON on 5xx is an infrastructure fault;
-          // classify network; only 2xx-4xx non-JSON can count as a contract violation.
-          if (response.status >= 500) {
-            log.warn(undefined, "conversation share API upstream unavailable", {
-              path,
-              method: init.method ?? "GET",
-              status: response.status,
-              requestId: responseRequestId,
-            });
-            throw new ConversationShareClientError({
-              clientRequestId,
-              kind: "network",
-              message: `Conversation share API upstream failed with HTTP ${response.status}`,
-              status: response.status,
-              ...(responseRequestId === undefined ? {} : { requestId: responseRequestId }),
-            });
-          }
-          log.warn(undefined, "conversation share API returned invalid JSON", {
-            path,
-            method: init.method ?? "GET",
-            status: response.status,
-            requestId: responseRequestId,
-          });
-          throw new ConversationShareClientError({
-            clientRequestId,
-            kind: "invalid_contract",
-            message: "Conversation share API returned invalid JSON",
-            status: response.status,
-            ...(responseRequestId === undefined ? {} : { requestId: responseRequestId }),
-          });
+          // 网关 HTML/纯文本错误仍按 HTTP 分类，不把限流、鉴权或服务故障误报为内容问题。
+          parsedError = null;
         }
       }
       if (parsedError?.success) {
-        // Unknown business codes no longer fail the whole envelope (that discarded the server msg for a context-free
-        // bare "HTTP 4xx"). Known codes keep their mapping; unknown ones become unknown with msg and status kept.
-        const knownCode = conversationShareKnownErrorCodeSchema.safeParse(parsedError.data.code);
-        const code = knownCode.success ? knownCode.data : undefined;
-        const kind = code === undefined ? "unknown" : ERROR_KIND_BY_CODE[code];
+        // 未知业务码不再让整条信封解析失败（那样会丢掉服务端 msg，退化成没有上下文的
+        // "HTTP 4xx"）。保留原始数字码，未知码按 HTTP 分类以区分服务故障。
+        const { code, data: rejection, logid } = parsedError.data;
+        const kind = classifyConversationShareError(response.status, code);
         const retryAfterMs =
-          code === 3215 ? parseRetryAfterMs(response.headers.get("retry-after")) : undefined;
+          code === 3215
+            ? readRetryAfterMs(response.headers)
+            : kind === "rate_limited"
+              ? readRateLimitRetryAfterMs(response.headers)
+              : undefined;
+        const requestId = responseRequestId ?? logid;
         log.warn(undefined, "conversation share API request rejected", {
           path,
           method: init.method ?? "GET",
           status: response.status,
           kind,
-          code: parsedError.data.code,
-          requestId: responseRequestId,
+          code,
+          requestId,
+          rejection,
         });
         throw new ConversationShareClientError({
           clientRequestId,
           kind,
           message: parsedError.data.msg,
           status: response.status,
-          ...(code === undefined ? {} : { code }),
-          requestId: responseRequestId,
+          code,
+          requestId,
+          rejection,
           ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
         });
       }
@@ -575,19 +579,17 @@ export class ConversationShareHttpClient {
         status: response.status,
         requestId: responseRequestId,
       });
-      // Fallback when the body is empty or not an error envelope: 5xx is infrastructure (network),
-      // never unknown/invalid_contract; 429 stays rate_limited, other envelope-less bodies count as contract faults.
+      const kind = classifyConversationShareError(response.status);
+      // 网关返回的非 JSON 429 同样可能带 Retry-After，不能只在业务信封分支解析。
+      const retryAfterMs =
+        kind === "rate_limited" ? readRateLimitRetryAfterMs(response.headers) : undefined;
       throw new ConversationShareClientError({
         clientRequestId,
-        kind:
-          response.status >= 500
-            ? "network"
-            : response.status === 429
-              ? "rate_limited"
-              : "invalid_contract",
+        kind,
         message: `Conversation share API failed with HTTP ${response.status}`,
         status: response.status,
         ...(responseRequestId === undefined ? {} : { requestId: responseRequestId }),
+        ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
       });
     }
 
@@ -598,6 +600,48 @@ export class ConversationShareHttpClient {
       return envelope.data;
     } catch (error) {
       if (error instanceof ConversationShareClientError) throw error;
+      // 校验器消息可能包含响应值；只记录固定字段名和类型，动态键名也不能进入日志。
+      const diagnosticFields = new Set([
+        "code",
+        "msg",
+        "data",
+        "preparation_id",
+        "status",
+        "access_mode",
+        "expires_at",
+        "share",
+        "share_code",
+        "share_url",
+        "schema_version",
+        "artifact_id",
+        "size_bytes",
+        "sha256",
+        "safety_status",
+        "projection",
+        "rows",
+        "artifacts",
+        "integrity",
+      ]);
+      log.warn(undefined, "conversation share success response parsing failed", {
+        path,
+        method: init.method ?? "GET",
+        status: response.status,
+        requestId: responseRequestId,
+        clientRequestId,
+        responseBytes: new TextEncoder().encode(text).byteLength,
+        responseFormat: error instanceof z.ZodError ? "schema_mismatch" : "invalid_json",
+        ...(error instanceof z.ZodError
+          ? {
+              issueCount: error.issues.length,
+              issues: error.issues.slice(0, 10).map((issue) => ({
+                path: issue.path.map((part) =>
+                  typeof part === "number" || diagnosticFields.has(String(part)) ? part : "<field>",
+                ),
+                code: issue.code,
+              })),
+            }
+          : {}),
+      });
       throw new ConversationShareClientError({
         clientRequestId,
         kind: "invalid_contract",

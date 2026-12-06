@@ -1,17 +1,16 @@
 /**
- * The "worked for 1m 42s" duration copy (`chat.history.workedFor`), extracted from
- * `ConversationTurnGroup` so the workflow completion card's time cell and the turn-header
- * collapse label render identically: the same duration must look the same in both places.
+ * 「工作了 1 分 42 秒」的时长写法（`chat.history.workedFor`），从 `ConversationTurnGroup` 抽出，
+ * 好让工作流完成卡的「时间」格与轮头的折叠标签
+ * 一字不差：同一段时间在两处必须写成同一个样子。
  *
- * Rules: seconds round to nearest, minimum 1s; among day/hour/minute/second only non-zero
- * units render, **at most two segments** (`1h 3m`, no seconds); abbreviated units hug the
- * number, CJK unit words get a leading space.
+ * 规则：秒向最近取整、至少 1 秒；天 / 时 / 分 / 秒里只写非零的，**最多两段**（`1h 3m`，
+ * 不写秒）；英文/日/韩单位紧贴数字，中文、俄语单位前留一个空格。
  */
 type FormatMessage = (descriptor: { id: string }) => string;
 
 interface WorkDurationPart {
   value: number;
-  /** Localized unit word (abbreviated or CJK, per locale). */
+  /** 本地化后的单位词（`m` / `分`）。 */
   unit: string;
 }
 
@@ -22,7 +21,7 @@ const UNIT_IDS = {
   second: "chat.history.duration.second",
 } as const;
 
-/** Split into `[{value, unit}]` for layouts that separate number and unit (the completion card's big digits). */
+/** 拆成 `[{value, unit}]`，给要把数字与单位分开排的地方（完成卡的大数字）。 */
 export function workDurationParts(
   durationMs: number,
   formatMessage: FormatMessage,
@@ -42,9 +41,15 @@ export function workDurationParts(
   return parts.slice(0, 2);
 }
 
-/** Keep a space between CJK duration units and the number for readability; abbreviated units hug the number. */
+/**
+ * 中文、俄语时长单位与数字之间留空格；英文缩写单位与日/韩单位紧贴数字。
+ * 俄语按规范写「10 с」：语言表里其它时长（倒计时、思考用时等）都是「{seconds} с」，
+ * 过去这里只给中文留空格，俄语同屏出现「10с」与「9 с」两种写法。
+ */
+const SPACED_DURATION_UNIT_LOCALES: ReadonlySet<string> = new Set(["zh-CN", "ru-RU"]);
+
 export function workDurationUnitSeparator(locale: string): string {
-  return locale === "zh-CN" ? " " : "";
+  return SPACED_DURATION_UNIT_LOCALES.has(locale) ? " " : "";
 }
 
 export function formatWorkDuration(
@@ -57,4 +62,23 @@ export function formatWorkDuration(
   return workDurationParts(durationMs, formatMessage)
     .map((part) => `${part.value}${separator}${part.unit}`)
     .join(" ");
+}
+
+/** 按已完整经过的秒拆分，不显示小数；完成耗时保持原有格式。 */
+export function formatRunningWorkDuration(
+  durationMs: number,
+  formatMessage: FormatMessage,
+  locale: string,
+): string {
+  const totalSeconds = Math.max(0, Math.floor(durationMs / 1000));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const separator = workDurationUnitSeparator(locale);
+  const parts: string[] = [];
+  if (hours) parts.push(`${hours}${separator}${formatMessage({ id: UNIT_IDS.hour })}`);
+  if (hours || minutes)
+    parts.push(`${minutes}${separator}${formatMessage({ id: UNIT_IDS.minute })}`);
+  parts.push(`${seconds}${separator}${formatMessage({ id: UNIT_IDS.second })}`);
+  return parts.join(" ");
 }

@@ -13,12 +13,14 @@ import { conversationRowSchema } from "./rows.js";
 import { sharedContextImportStateSchema } from "./shared-context-import.js";
 import {
   backgroundWorkSummarySchema,
+  activitySummaryDismissedSchema,
   commandStateSummarySchema,
   goalStateSchema,
   inputRoutingSchema,
   pendingInteractionSchema,
   planStateSchema,
   queueStateSchema,
+  runtimeInitializationSchema,
   sessionActionAvailabilitySchema,
   sessionConfigStateSchema,
   sessionControlSchema,
@@ -27,6 +29,7 @@ import {
   sessionUsageStateSchema,
   subagentProjectionStateSchema,
   workspaceHookAdmissionStateSchema,
+  workspaceMcpAdmissionStateSchema,
 } from "./snapshot.js";
 import {
   WORKFLOW_RUNS_LIMITS,
@@ -38,6 +41,7 @@ import {
 
 // StatePatch: whole-key replacement (Object.assign), closed key set. Never deep-merge inside a key.
 export const statePatchSchema = z.object({
+  runtimeInitialization: runtimeInitializationSchema.optional(),
   revision: z.number().optional(),
   control: sessionControlSchema.optional(),
   sharedContextImport: sharedContextImportStateSchema.optional(),
@@ -51,6 +55,8 @@ export const statePatchSchema = z.object({
   pendingInteractions: z.array(pendingInteractionSchema).optional(),
   pendingCommands: z.array(commandStateSummarySchema).optional(),
   backgroundWorks: z.array(backgroundWorkSummarySchema).optional(),
+  activitySummaryDismissed: activitySummaryDismissedSchema.optional(),
+  completedActivityCount: z.number().int().nonnegative().nullable().optional(),
   subagents: subagentProjectionStateSchema.optional(),
   // A workflow run's live state. The container is not strict, so legacy desktops merely strip the new key
   // and keep every other key -- exactly why it needs no version-skew defense.
@@ -59,6 +65,7 @@ export const statePatchSchema = z.object({
   plan: planStateSchema.nullable().optional(),
   // Soft gate: null = pending zeroed (banner gone); object = pending-review state update.
   workspaceHookAdmission: workspaceHookAdmissionStateSchema.nullable().optional(),
+  workspaceMcpAdmission: workspaceMcpAdmissionStateSchema.nullable().optional(),
 });
 export type StatePatch = z.infer<typeof statePatchSchema>;
 

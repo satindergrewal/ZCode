@@ -30,6 +30,8 @@ export function ensureAgentV4ConnectionHandshake(
     // clientHello parse and the handshake - not a downgrade, the whole session pane never opens.
     const capabilities: NonNullable<ClientHello["capabilities"]> = {
       workspaceHookReviewUi: true,
+      ...(hello.capabilities.pluginDiscovery === true ? { pluginDiscoveryUi: true } : {}),
+      ...(hello.capabilities.historyFirst === true ? { historyFirst: true } : {}),
       ...(hostSupportsWorkflowRunDeltas(hello.capabilities) ? { workflowRunDeltas: true } : {}),
     };
     await service.initializeConversationV4({

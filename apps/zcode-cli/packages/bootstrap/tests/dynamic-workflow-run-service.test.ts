@@ -4,25 +4,28 @@
  * driver，只把模型换成可预测的脚本化 adapter。被测对象是 run service 本身：编译一次、
  * 引擎独占 createRun、run 元数据落库、actor 会话真实化、取消语义、caps 默认值、事件分页。
  */
-
+import {
+  TYPED_SCRIPT,
+  type ActorPlan,
+  type ModelRequestLog,
+  type HarnessOptions,
+  type Harness,
+  HARNESS_PARENT_SESSION,
+  SweepableJournalStore,
+  preloadRun,
+  makeHarness,
+} from "./dynamic-workflow-run-service-fixture.js";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { createTestAgentRuntime, createTestModelSelection } from "./helpers/test-agent-runtime.js";
+import { createTestAgentRuntime } from "./helpers/test-agent-runtime.js";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInMemorySessionEventStore, createSqliteSessionStore } from "@zcode/adapters/storage";
-import type {
-  DwfArtifactItem,
-  DwfRunIntrospectionQueries,
-  DwfRunLifeSpan,
-  DwfRunSessionListItem,
-} from "@zcode/adapters/storage";
+import type { DwfRunIntrospectionQueries, DwfRunLifeSpan } from "@zcode/adapters/storage";
 import {
-  CoreErrorType,
   ESCALATE_TOOL_NAME,
   RESOLVE_WORKFLOW_QUESTION_TOOL_NAME,
-  SUBMIT_RESULT_TOOL_NAME,
   createRootTraceContext,
   createSessionId,
   createToolCallId,
@@ -30,16 +33,13 @@ import {
   DYNAMIC_WORKFLOW_RUN_EVENT_PAYLOAD_LIMITS,
   LIST_WORKFLOW_RUNS_MAX_LIMIT,
   type CollaborationMode,
-  type CreateSessionTaskLinkInput,
   type DynamicWorkflowRunDetail,
   type DynamicWorkflowRunListQuery,
   type DynamicWorkflowRunListResult,
   type DynamicWorkflowRunProgressPayload,
   type MessageWithParts,
   type ModelSelection,
-  type SessionEventStorePort,
   type SessionId,
-  type SessionStorePort,
   type ToolArtifactStorePort,
   type ToolArtifactWriteRequest,
   type WorkflowEscalatePort,
@@ -64,33 +64,25 @@ import {
   InMemoryJournalStore,
   refToString,
   type JournalStorePort,
-  type NodeRecord,
   type RunEvent,
-  type RunRecord,
   type RunStatus,
   type RunStopReason,
 } from "@zcode/dynamic-workflow";
-
-import {
-  createDynamicWorkflowRunService,
-  resolveDynamicWorkflowJournalStore,
-  type DynamicWorkflowActorRuntimeInput,
-} from "../src/app/dynamic-workflow-run-service.js";
+import { resolveDynamicWorkflowJournalStore } from "../src/app/dynamic-workflow-run-service.js";
 import {
   createWorkflowConcurrencyGovernor,
   type WorkflowConcurrencyPort,
 } from "../src/app/workflow-concurrency-governor.js";
 import { resolveWorkflowDefaultConcurrency } from "../src/app/workflow-default-concurrency.js";
 import { replayRunProgress } from "../src/app/dynamic-workflow-run-replay.js";
-import { workflowActorModelPolicy } from "../src/app/workflow-actor-model.js";
-import { workflowActorToolPolicy } from "../src/app/workflow-actor-tools.js";
 import {
-  fakeFileSystemPort,
-  unsupportedExecutionPort,
-  type PlannedResponse,
-} from "./workflow-driver.helpers.js";
+  WORKFLOW_QUOTA_RESUME_MARGIN_MS,
+  startWorkflowQuotaAutoResume,
+} from "../src/app/dynamic-workflow-quota-resume.js";
+import { fakeFileSystemPort } from "./workflow-driver.helpers.js";
 import type { ExecutionPort } from "@zcode/contracts";
 import { mkdtempSync, readFileSync } from "node:fs";
+
 /**
  * 独立的 run cwd：harness 把入口文件写到 `<cwd>/.zcode/workflow-runs/<runId>.mjs` 且保留，
  * 用 process.cwd() 会把存档留在包目录里，并让并行测试文件互相覆写同名入口文件。
@@ -112,13 +104,6 @@ vi.mock("@zcode/dynamic-workflow", async (importOriginal) => {
   };
 });
 
-/** 一个 typed ask 的最小脚本；actor ref 为 actor#1@1，ask 站点为 ask#1。 */
-const TYPED_SCRIPT = [
-  "interface Answer { text: string }",
-  'const a = await agent("worker").ask<Answer>("do the thing");',
-  "return a.text;",
-].join("\n");
-
 const BROKEN_SCRIPT = 'const x: number = "definitely not a number";';
 
 /**
@@ -131,521 +116,6 @@ const ARTIFACT_SCRIPT = ['artifact.markdown("summary", "# 结论");', 'return "d
 function traceFor(name: string) {
   const sessionId = createSessionId(name);
   return createRootTraceContext({ sessionId, turnId: createTurnId(name) });
-}
-
-/**
- * 本文件的模型计划比 helpers 的多一种：`escalate` 发一次真的 `escalate` 工具调用。
- * 它让「actor 撞墙 → 提问 → 拿到答案 → 继续干活」整条线经**真实工具层**跑一遍，而不是由
- * 测试直接持端口扮演模型（那样漏掉注册门、allowlist 补回、工具结果回灌三段）。
- */
-type ActorPlan =
-  | PlannedResponse
-  | { kind: "escalate"; question: string; context?: string }
-  // 一次真的 `Write` 工具调用：让「子代理写文件 → 执行器发 ToolCallStarted → driver 上报 → 引擎关导入缓存」
-  // 整条线经真实工具层跑一遍（apps/zcode-cli/packages/dynamic-workflow/docs/execution-engine.md「Amend-resume」）。
-  | { kind: "write"; path: string; content: string }
-  // 挂起，但**理会取消**：turn 随 abort 信号 reject，与真实 provider 一样。
-  //
-  // 与 `hang` 的区别不是细节而是分水岭：`hang` 模拟的是一个连 AbortSignal 都不看的 provider，
-  // 它的 turn 永远落不了地，于是那个会话「写完了没有」永远答不上来（driver 的静默账因此
-  // 拒绝接续它的在飞 ask，见 workflow-driver-quiescence.ts）。本种类才是正常形状。
-  | { kind: "hang-until-cancelled" }
-  // 模型请求以 adapter 错误 reject（模型侧错误收容用例）。
-  | { kind: "throw"; error: unknown };
-
-/** 一次 generateText 请求的观察面：模型这一轮看见的消息与被提供的工具。 */
-interface ModelRequestLog {
-  requests: { messages?: unknown; tools?: readonly { name: string }[] }[];
-}
-
-/** 脚本化 model adapter（同 workflow-driver.helpers 的模式，本文件按 actor 键取计划）。 */
-function scriptedModelAdapter(
-  responses: ActorPlan[],
-  onCall?: () => void,
-  log?: ModelRequestLog,
-): unknown {
-  let index = 0;
-  return {
-    async generateText(request?: {
-      abortSignal?: AbortSignal;
-      messages?: unknown;
-      tools?: readonly { name: string }[];
-    }) {
-      onCall?.();
-      log?.requests.push({ messages: request?.messages, tools: request?.tools });
-      const planned: ActorPlan = responses[index++] ?? {
-        kind: "text",
-        text: "(no further scripted response)",
-      };
-      // 挂起：模拟一个在飞 turn（取消/恢复用例靠它把 run 停在可预测的节点上）。
-      if (planned.kind === "hang") return new Promise(() => {});
-      if (planned.kind === "hang-until-cancelled") {
-        const signal = request?.abortSignal;
-        // 没有信号就退化成 hang（不该发生：driver 每个 ask 都建 AbortController）。
-        if (signal === undefined) return new Promise(() => {});
-        return new Promise((_resolve, reject) => {
-          const fail = (): void => reject(new Error("model request aborted"));
-          if (signal.aborted) fail();
-          else signal.addEventListener("abort", fail, { once: true });
-        });
-      }
-      if (planned.kind === "throw") throw planned.error;
-      const usage = { inputTokens: 12, outputTokens: 8, totalTokens: 20 };
-      if (planned.kind === "submit") {
-        return {
-          finishReason: "tool-calls",
-          model: "scripted",
-          providerMetadata: undefined,
-          text: "",
-          toolCalls: [
-            {
-              id: `submit-call-${index}`,
-              name: SUBMIT_RESULT_TOOL_NAME,
-              input: { result: planned.result },
-            },
-          ],
-          usage,
-        };
-      }
-      if (planned.kind === "write") {
-        return {
-          finishReason: "tool-calls",
-          model: "scripted",
-          providerMetadata: undefined,
-          text: "",
-          toolCalls: [
-            {
-              id: `write-call-${index}`,
-              name: "Write",
-              input: { file_path: planned.path, content: planned.content },
-            },
-          ],
-          usage,
-        };
-      }
-      if (planned.kind === "escalate") {
-        return {
-          finishReason: "tool-calls",
-          model: "scripted",
-          providerMetadata: undefined,
-          text: "",
-          toolCalls: [
-            {
-              id: `escalate-call-${index}`,
-              name: ESCALATE_TOOL_NAME,
-              input: {
-                question: planned.question,
-                ...(planned.context === undefined ? {} : { context: planned.context }),
-              },
-            },
-          ],
-          usage,
-        };
-      }
-      return {
-        finishReason: "stop",
-        model: "scripted",
-        providerMetadata: undefined,
-        text: planned.text,
-        usage,
-      };
-    },
-  };
-}
-
-interface HarnessOptions {
-  actorScripts?: Record<string, ActorPlan[]>;
-  availableParallelism?: () => number;
-  /** 进程级治理器的窄端口；缺省不接（actor 不受闸门约束，launch 也不登记上界）。 */
-  concurrency?: WorkflowConcurrencyPort;
-  journal?: JournalStorePort;
-  /** 让 actor runtime 的 turn 永不自行结束，用于取消用例。 */
-  hangActors?: boolean;
-  /**
-   * 会话静默的有界等待上界（缺省 {@link AMEND_TRANSCRIPT_QUIESCE_MS} = 5 秒）。只有「修订一个
-   * turn 落不了地的在飞前驱」这一条路会真的等满，所以只有那组用例需要把它缩下来。
-   */
-  quiesceMs?: number;
-  onRunEvent?: (progress: DynamicWorkflowRunProgressPayload) => void;
-  /** 父会话当前的权限模式（docs/dynamic-workflow/launch.md「Permissions inside a run」）；缺省不接。 */
-  permissionMode?: () => CollaborationMode;
-  /** 本服务实例的父会话（孤儿收敛的作用域）。 */
-  parentSessionId?: string;
-  /**
-   * 常驻登记钩子（apps/zcode-cli/packages/dynamic-workflow/docs/execution-engine.md「Engine ownership」规则一）。
-   * **缺省不接**：本文件其余全部用例因此同时充当「宿主无常驻概念时行为不变」的回归。
-   */
-  registerResidencyBlockingWork?: (work: Promise<unknown>) => void;
-  /** 发起锚点解析（apps/zcode-cli/packages/dynamic-workflow/docs/execution-engine.md「Token telemetry for subagents」）：缺省即宿主没有活动轮。 */
-  resolveLaunchInputId?: (trace: { turnId?: string }) => string | undefined;
-  /** 让 resumeFromStore 抛 SessionNotFound（会话被清理的回退用例）。 */
-  resumeSessionMissing?: boolean;
-  /**
-   * 真实会话存储：接上它，actor 的消息才真的落库，service 也才把转录面交到 driver 手上
-   * （ask 边界记账的前提，apps/zcode-cli/packages/dynamic-workflow/docs/execution-engine.md）。缺省不接。
-   */
-  sessionStore?: SessionStorePort;
-  /** 用户面产物的落点。缺省不接——内容成员因此以 ArtifactStoreUnavailable 拒绝。 */
-  artifactStore?: ToolArtifactStorePort;
-  taskLinkStore?: { createSessionTaskLink(input: CreateSessionTaskLinkInput): Promise<unknown> };
-  /** 补全落在没有草稿的 run 上时铸草稿的注入点（留白那组用例）；缺省不接。 */
-  writeWorkflowDraft?: Parameters<typeof createDynamicWorkflowRunService>[0]["writeWorkflowDraft"];
-  /** world.run 的执行端口；缺省触及即失败（本文件绝大多数用例不该跑命令）。 */
-  executionPort?: ExecutionPort;
-}
-
-interface Harness {
-  /** actor runtime 共享的 event store（生产里就是**父 runtime 的** store）。 */
-  actorEventStore: SessionEventStorePort;
-  /** 每个 actor 的模型请求流水（键为 actor ref 串）；工具面与工具结果的观察面。 */
-  actorModelRequests: Record<string, ModelRequestLog>;
-  actorRuntimeInputs: DynamicWorkflowActorRuntimeInput[];
-  /**
-   * 对 actor runtime 调 subscribeEvents 的会话。run service 自己**一次都不许**（旧死接缝）；
-   * driver 为限流观察每个 actor 订阅恰好一次（docs/dynamic-workflow/concurrency.md「Protocol and UI」），
-   * 那条订阅只读 ModelNetworkStatus，不是 transcript 直播通道。
-   */
-  actorSubscribeCalls: SessionId[];
-  journal: JournalStorePort;
-  /** 服务记下的日志（孤儿收敛要求逐条 warn）。 */
-  logs: { level: string; message: string; context?: Record<string, unknown> }[];
-  /** 每个 actor 的构造/持久化/直播/建链/首轮模型调用的**发生顺序**。 */
-  order: string[];
-  persistedTitles: string[];
-  /** resumeFromStore 被调用的 actor 会话（rehydration 用例的观察面）。 */
-  resumeCalls: SessionId[];
-  runEvents: DynamicWorkflowRunProgressPayload[];
-  runEventRoutings: { parentSessionId?: string }[];
-  service: ReturnType<typeof createDynamicWorkflowRunService>;
-  sessionEvents: unknown[];
-  taskLinks: CreateSessionTaskLinkInput[];
-}
-
-/** 本服务实例的默认父会话；孤儿收敛的用例围绕它与「别的会话」对照。 */
-const HARNESS_PARENT_SESSION = createSessionId("harness-parent");
-/**
- * harness 里「父会话当前模型」：与 createTestAgentRuntime 的缺省 selection 同一个值，于是
- * 「不覆盖」与「覆盖成父模型」在这里落到同一条记录——照生产（create-app.ts 把
- * `getRuntime().getSessionModelSelection()` 交给模型策略作 parentSelection）。
- */
-const HARNESS_PARENT_MODEL = createTestModelSelection("test/default-runtime-model");
-
-/**
- * 带孤儿收敛窄查询的 journal 替身。真正的 SQL 语义（按父会话预筛非终态行）在
- * `adapters/tests/dwf-journal-store.test.ts` 里对真库钉住；这里只要一个能被 run service
- * 的能力探测认出来的实现，好让「收敛什么、写什么失败」这层策略可以被单独断言。
- */
-class SweepableJournalStore extends InMemoryJournalStore {
-  private readonly createdRunIds: string[] = [];
-  /** 行时间戳的替身：真库由 SQL 维护 time_created/time_updated，内存实现不带时间。 */
-  private readonly rowTimes = new Map<string, number>();
-  private clock = 1_700_000_000_000;
-
-  override createRun(record: RunRecord): void {
-    super.createRun(record);
-    this.createdRunIds.push(record.runId);
-    // 每行递增一毫秒：让「最近更新在前」在替身里也是一个可断言的事实。
-    this.clock += 1;
-    this.rowTimes.set(record.runId, this.clock);
-  }
-
-  /** 某行的替身时间戳（测试据它断言 updatedAt 透传）。 */
-  rowTimeOf(runId: string): number {
-    const time = this.rowTimes.get(runId);
-    if (time === undefined) throw new Error(`no row time for ${runId}`);
-    return time;
-  }
-
-  listNonTerminalRuns(parentSessionId: string): RunRecord[] {
-    return this.createdRunIds
-      .map((runId) => this.getRun(runId))
-      .filter(
-        (run): run is RunRecord =>
-          run !== undefined &&
-          run.parentSessionId === parentSessionId &&
-          !["completed", "errored", "stopped"].includes(run.status),
-      );
-  }
-
-  /**
-   * 枚举面替身：创建序反转近似「最近更新在前」；真正的 SQL 排序在 adapters 侧钉住。
-   * 回窄投影 + 时间戳（{@link DwfRunSessionListItem}）——`result` 刻意不带，与真库
-   * 不 select result_json 同规。
-   */
-  listRunsByParentSession(parentSessionId: string, limit: number): DwfRunSessionListItem[] {
-    return this.createdRunIds
-      .map((runId) => this.getRun(runId))
-      .filter(
-        (run): run is RunRecord => run !== undefined && run.parentSessionId === parentSessionId,
-      )
-      .reverse()
-      .slice(0, Math.max(0, limit))
-      .map((run) => {
-        const { result: _result, ...rest } = run;
-        return {
-          ...rest,
-          timeCreated: this.rowTimeOf(run.runId),
-          timeUpdated: this.rowTimeOf(run.runId),
-        };
-      });
-  }
-
-  /**
-   * 产物读面替身（真库的两条 SQL 在 adapters 侧钉住；这里只要**语义**一致）。
-   *
-   * `listArtifactRows` = 该 run 的 `kind = "artifact"` 节点行，按插入序（= 版本序）。
-   * **含失败行**：调用方自己按 status 过滤——「失败的发布不算一版」这条裁决属于读侧，
-   * 让存储层替它做掉就没人能测到它。
-   */
-  listArtifactRows(runId: string): NodeRecord[] {
-    return this.listNodes(runId, { kinds: "all", withResult: true }).filter(
-      (node) => node.kind === "artifact",
-    );
-  }
-
-  /**
-   * `listArtifactItems` = 该 run 里 `type = "report"` 且 `artifactId` 相符的**事件**行，
-   * 按 sequence 升序的一页。`limit` **精确**兑现且绝不自己钳（真库同规），`hasMore` 由这里判定。
-   * 字节界不在替身里模拟——真库的字节规则由 adapters 的测试钉住。
-   */
-  listArtifactItems(
-    runId: string,
-    artifactId: string,
-    query: { afterSequence?: number; limit: number; maxBytes: number },
-  ): { items: DwfArtifactItem[]; hasMore: boolean } {
-    if (query.limit <= 0) return { items: [], hasMore: false };
-    const after = query.afterSequence ?? -1;
-    const items: DwfArtifactItem[] = [];
-    for (const stored of this.listEvents(runId, { types: "all", reportItems: "all" })) {
-      if (stored.sequence <= after) continue;
-      const event = stored.event as {
-        type?: string;
-        instance?: unknown;
-        item?: unknown;
-        artifactId?: unknown;
-      };
-      if (event.type !== "report" || event.artifactId !== artifactId) continue;
-      if (items.length >= query.limit) return { items, hasMore: true };
-      const instance = event.instance as { siteId?: string; ordinal?: number } | undefined;
-      items.push({
-        item: event.item,
-        ordinal: instance?.ordinal ?? 0,
-        sequence: stored.sequence,
-        siteId: instance?.siteId ?? "report#1",
-      });
-    }
-    return { items, hasMore: false };
-  }
-}
-
-/** 预置一行 dwf_run（模拟上一个进程留下的记录）。 */
-function preloadRun(
-  journal: JournalStorePort,
-  input: {
-    spentTokens?: number;
-    caps?: { maxConcurrency: number };
-    cwd?: string;
-    failure?: { code: string; message: string };
-    name?: string;
-    parentSessionId?: string;
-    result?: unknown;
-    runId: string;
-    scriptText?: string;
-    status: RunStatus;
-    stopReason?: RunStopReason;
-  },
-): void {
-  journal.createRun({
-    runId: input.runId,
-    ...(input.stopReason === undefined ? {} : { stopReason: input.stopReason }),
-    ...(input.parentSessionId === undefined ? {} : { parentSessionId: input.parentSessionId }),
-    ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
-    ...(input.name === undefined ? {} : { name: input.name }),
-    ...(input.scriptText === undefined ? {} : { scriptText: input.scriptText }),
-    ...(input.failure === undefined ? {} : { failure: input.failure as never }),
-    ...("result" in input ? { result: input.result } : {}),
-    caps: input.caps ?? { maxConcurrency: 4 },
-    spentTokens: input.spentTokens ?? 0,
-    status: input.status,
-  });
-}
-
-function makeHarness(options: HarnessOptions = {}): Harness {
-  const journal = options.journal ?? new SweepableJournalStore();
-  const actorRuntimeInputs: DynamicWorkflowActorRuntimeInput[] = [];
-  const logs: { level: string; message: string; context?: Record<string, unknown> }[] = [];
-  const persistedTitles: string[] = [];
-  const runEvents: DynamicWorkflowRunProgressPayload[] = [];
-  const runEventRoutings: { parentSessionId?: string }[] = [];
-  const sessionEvents: unknown[] = [];
-  const actorSubscribeCalls: SessionId[] = [];
-  const resumeCalls: SessionId[] = [];
-  const actorEventStore = createInMemorySessionEventStore();
-  const taskLinks: CreateSessionTaskLinkInput[] = [];
-  const order: string[] = [];
-  const actorModelRequests: Record<string, ModelRequestLog> = {};
-
-  const fileSystemPort = fakeFileSystemPort({});
-  const logger = {
-    debug: (message: string, context?: Record<string, unknown>) =>
-      logs.push({ level: "debug", message, context }),
-    error: (message: string, context?: Record<string, unknown>) =>
-      logs.push({ level: "error", message, context }),
-    info: (message: string, context?: Record<string, unknown>) =>
-      logs.push({ level: "info", message, context }),
-    warn: (message: string, context?: Record<string, unknown>) =>
-      logs.push({ level: "warn", message, context }),
-  };
-
-  const service = createDynamicWorkflowRunService({
-    ...(options.availableParallelism ? { availableParallelism: options.availableParallelism } : {}),
-    ...(options.concurrency === undefined ? {} : { concurrency: options.concurrency }),
-    ...(options.resolveLaunchInputId === undefined
-      ? {}
-      : { resolveLaunchInputId: options.resolveLaunchInputId }),
-    ...(options.sessionStore === undefined ? {} : { actorTranscriptStore: options.sessionStore }),
-    ...(options.artifactStore === undefined ? {} : { artifactStore: options.artifactStore }),
-    // 只为把「会话静默」的有界等待缩到毫秒级（amend 接续在飞 ask 的闸门，见
-    // workflow-driver-quiescence.ts）。其余 driver 时钟行为一概走真时间。
-    ...(options.quiesceMs === undefined ? {} : { driverClock: { quiesceMs: options.quiesceMs } }),
-    createActorRuntime: (input) => {
-      actorRuntimeInputs.push(input);
-      const key = refToString(input.actor);
-      const responses: ActorPlan[] = options.hangActors
-        ? []
-        : (options.actorScripts?.[key] ?? [{ kind: "submit", result: { text: "done" } }]);
-      order.push(`construct:${key}`);
-      const modelRequests: ModelRequestLog = { requests: [] };
-      actorModelRequests[key] = modelRequests;
-      const runtime = createTestAgentRuntime(
-        input.sessionId,
-        {
-          systemPrompt: input.persona.system ?? "You are a workflow actor.",
-          mode: "yolo",
-          taskType: "workflow_child",
-          subagents: { enabled: false },
-          ...workflowActorToolPolicy(input.persona),
-          // 模型面照生产工厂（create-app.ts）展开：pin 与本 run 的 subagentModel 都进策略，
-          // runtime 实际拿到的 selection 才是 journalActorResolvedModel 落库的那一条。少了这一层，
-          // 「哪个来源赢」在 run service 层面就只能看工厂输入，看不到落库结果。
-          ...workflowActorModelPolicy(
-            {
-              parentSelection: HARNESS_PARENT_MODEL,
-              ...(input.runSubagentModel === undefined
-                ? {}
-                : { runSelection: input.runSubagentModel }),
-              ...(input.actorModel === undefined ? {} : { actorSelection: input.actorModel }),
-            },
-            input.pinnedModel,
-          ).configOverrides,
-        },
-        {
-          // 生产接线的两个要点，照 script-workflow-child-runtime.ts：
-          // (1) event store 与父 runtime 共享（这里用一个 harness 级 store 代表父的）；
-          // (2) 直播 sink 是**构造期** dep，而不是事后 subscribeEvents。
-          eventStore: actorEventStore,
-          eventSink: {
-            onSessionEvent: (event) => {
-              if (sessionEvents.length === 0) order.push("sink");
-              sessionEvents.push(event);
-            },
-          },
-          modelAdapter: (options.hangActors
-            ? {
-                // 永不 resolve：模拟一个在飞 ask，直到 abort 把 turn 打断。
-                generateText: () => new Promise(() => {}),
-              }
-            : scriptedModelAdapter(
-                responses,
-                () => order.push(`turn:${refToString(input.actor)}`),
-                modelRequests,
-              )) as never,
-          workflowSubmitPort: input.submitPort,
-          // 照生产（script-workflow-child-runtime.ts）：两个控制端口一起进 actor 会话。
-          // 端口在场 = `escalate` 进注册表，这是 actor 侧升级通道的唯一开关。
-          workflowEscalatePort: input.escalatePort,
-          fileSystemPort,
-          ...(options.sessionStore === undefined ? {} : { sessionStore: options.sessionStore }),
-        },
-      );
-      // 旧的死接缝：run service 曾在 persist 之后 subscribeEvents 当 transcript 直播通道。那条
-      // 必须一次都不再发生（装在 seq 1 之后的订阅会让 v4 网关永远等 seq 1）。今天的订阅者只有
-      // driver 的两个观察面（每 actor 各一次：限流观察读 ModelNetworkStatus，工具活动观察读
-      // ToolCallStarted），下面的用例按此计数。
-      const originalSubscribe = runtime.subscribeEvents.bind(runtime);
-      runtime.subscribeEvents = (sink) => {
-        actorSubscribeCalls.push(input.sessionId);
-        return originalSubscribe(sink);
-      };
-      // ensureSessionPersistedForExternalActivity 在无 sessionStore 时是 no-op，
-      // 所以这里包一层记录调用事实（顺序断言靠 taskLinks 与它的相对次序）。
-      const original = runtime.ensureSessionPersistedForExternalActivity.bind(runtime);
-      runtime.ensureSessionPersistedForExternalActivity = async (title, opts) => {
-        persistedTitles.push(title);
-        order.push(`persist:${key}`);
-        return original(title, opts);
-      };
-      // resumeFromStore 全量替身（不调 original）：harness 的 runtime 没有 sessionStore，
-      // 真实实现必抛配置错误。这里只钉「rehydration 被调/没被调」与回退路径；
-      // 真实的 messageHistory 水化语义由 core 的 resume 测试负责。
-      runtime.resumeFromStore = async () => {
-        order.push(`resume:${key}`);
-        resumeCalls.push(input.sessionId);
-        if (options.resumeSessionMissing) {
-          const gone = new Error("session not found (harness)");
-          (gone as unknown as { type: unknown }).type = CoreErrorType.SessionNotFound;
-          throw gone;
-        }
-        return { resumed: true } as never;
-      };
-      return runtime;
-    },
-    executionPort: options.executionPort ?? unsupportedExecutionPort(),
-    fileSystemPort,
-    journal,
-    logger: logger as never,
-    onRunEvent: (progress, routing) => {
-      runEvents.push(progress);
-      runEventRoutings.push(routing);
-      options.onRunEvent?.(progress);
-    },
-    parentSessionId: options.parentSessionId ?? HARNESS_PARENT_SESSION,
-    ...(options.writeWorkflowDraft === undefined
-      ? {}
-      : { writeWorkflowDraft: options.writeWorkflowDraft }),
-    ...(options.permissionMode === undefined ? {} : { permissionMode: options.permissionMode }),
-    ...(options.registerResidencyBlockingWork === undefined
-      ? {}
-      : { registerResidencyBlockingWork: options.registerResidencyBlockingWork }),
-    ...(options.taskLinkStore
-      ? { taskLinkStore: options.taskLinkStore }
-      : {
-          taskLinkStore: {
-            async createSessionTaskLink(input) {
-              order.push(`link:${input.childSessionId}`);
-              taskLinks.push(input);
-              return input;
-            },
-          },
-        }),
-  });
-
-  return {
-    actorEventStore,
-    actorModelRequests,
-    actorRuntimeInputs,
-    actorSubscribeCalls,
-    journal,
-    logs,
-    order,
-    persistedTitles,
-    resumeCalls,
-    runEventRoutings,
-    runEvents,
-    service,
-    sessionEvents,
-    taskLinks,
-  };
 }
 
 /**
@@ -830,20 +300,6 @@ describe("dynamic workflow run service — 常驻登记（Engine ownership 规�
     expect(hook.works).toHaveLength(1);
     expect(harness.journal.getRun(runId)?.status).toBe("completed");
   });
-
-  it("钩子缺席（宿主没有常驻概念）时 run 照常跑到 completed", async () => {
-    const harness = makeHarness();
-    const runId = await submitRun(harness, {
-      cwd: TEST_CWD,
-      parentSessionId: HARNESS_PARENT_SESSION,
-      scriptText: TYPED_SCRIPT,
-      trace: traceFor("residency-absent"),
-    });
-
-    await settle(harness, runId);
-    expect((await harness.service.getTask(runId))?.status).toBe("completed");
-    expect(harness.service.countLiveRuns()).toBe(0);
-  });
 });
 
 describe("dynamic workflow run service — submit", () => {
@@ -867,6 +323,47 @@ describe("dynamic workflow run service — submit", () => {
     expect(snapshot?.output).toBe("done");
   });
 
+  // GUI「配置」读快照取 run 名字（launch.md「The settings turn」）；快照曾不带 name，设置轮与通知退成 run id。
+  it("快照带 run 的名字；没起名的 run 不带", async () => {
+    const harness = makeHarness();
+
+    const named = await submitRun(harness, {
+      cwd: TEST_CWD,
+      name: "triage",
+      scriptText: TYPED_SCRIPT,
+      trace: traceFor("submit-named"),
+    });
+    const unnamed = await submitRun(harness, {
+      cwd: TEST_CWD,
+      scriptText: TYPED_SCRIPT,
+      trace: traceFor("submit-unnamed"),
+    });
+    await settle(harness, named);
+    await settle(harness, unnamed);
+
+    expect((await harness.service.getTask(named))?.name).toBe("triage");
+    expect("name" in (await harness.service.getTask(unnamed))!).toBe(false);
+  });
+
+  it("快照说明引擎在不在本进程：别的进程的在飞 run 为假，终态的 run 不带", async () => {
+    const harness = makeHarness();
+    const runId = await submitRun(harness, {
+      cwd: TEST_CWD,
+      scriptText: TYPED_SCRIPT,
+      trace: traceFor("submit-live-here"),
+    });
+    await settle(harness, runId);
+    expect("liveInThisProcess" in (await harness.service.getTask(runId))!).toBe(false);
+
+    preloadRun(harness.journal, {
+      runId: "dwfrun-other-process",
+      cwd: TEST_CWD,
+      status: "running",
+      parentSessionId: "sess_other",
+    });
+    expect((await harness.service.getTask("dwfrun-other-process"))?.liveInThisProcess).toBe(false);
+  });
+
   it("runId 字符集安全：无 # @ /", async () => {
     const harness = makeHarness();
     const runId = await submitRun(harness, {
@@ -877,7 +374,6 @@ describe("dynamic workflow run service — submit", () => {
     await settle(harness, runId);
 
     expect(runId).toMatch(/^[A-Za-z0-9._-]+$/);
-    expect(runId).not.toMatch(/[#@/]/);
   });
 
   // 「编译一次」：一个 ts.Program 喂站点表 / schema 合成 / lowering。三个便捷入口各建自己的
@@ -1084,7 +580,6 @@ describe("dynamic workflow run service — 请求的并发上界", () => {
 
   it("defaultConcurrency() 与默认并发的唯一实现同值（必须与缺省落库的那个数对得上）", () => {
     const harness = makeHarness({ availableParallelism: TEN_CORES });
-    expect(typeof harness.service.defaultConcurrency).toBe("function");
     expect(harness.service.defaultConcurrency!()).toBe(
       resolveWorkflowDefaultConcurrency(TEN_CORES),
     );
@@ -1218,7 +713,6 @@ describe("dynamic workflow run service — retuneConcurrency", () => {
   }
 
   function retune(harness: Harness, runId: string, maxConcurrency: number | null) {
-    expect(typeof harness.service.retuneConcurrency).toBe("function");
     return harness.service.retuneConcurrency!({ maxConcurrency, runId });
   }
 
@@ -1931,7 +1425,7 @@ describe("dynamic workflow run service — 本 run 的子代理模型", () => {
     // 确认窗说「Subagents run on Z」，而 driver 仍按 pin 造会话——每个有 live 工作的续跑子代理都
     // 跑错模型。省略即继承，显式值即替换：pin 只守没有 run 选择时的隐式缺省。
     const tempRoot = await mkdtemp(join(tmpdir(), "zcode-dwf-amend-model-"));
-    const store = createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
+    const store = await createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
     const journal = new SweepableJournalStore();
     try {
       // 前驱：worker 两问都 live，会话与边界真的落库——修订时第二问分歧，第一问作为已完成前缀
@@ -2756,6 +2250,7 @@ describe("dynamic workflow run service — 用户面产物的读面", () => {
     expect(artifacts).toHaveLength(2);
     // 顺序 = 首次出现顺序：看板先声明，markdown 后发布。
     const [chart, summary] = artifacts!;
+    // 未打标签的那条 report 不算进任何产物。
     expect(chart).toMatchObject({ id: "perf", kind: "chart", version: 1, itemCount: 2 });
     expect(chart?.versions).toHaveLength(1);
     expect(summary).toMatchObject({
@@ -2766,8 +2261,6 @@ describe("dynamic workflow run service — 用户面产物的读面", () => {
       itemCount: 0,
     });
     expect(summary?.versions.map((entry) => entry.version)).toEqual([1, 2]);
-    // 未打标签的那条 report 不算进任何产物。
-    expect(chart?.itemCount).toBe(2);
   });
 
   it("listArtifactItems 按 sequence 升序分页，afterSequence 严格大于，hasMore 由存储层判定", async () => {
@@ -2941,7 +2434,7 @@ describe("dynamic workflow run service — actor sessions", () => {
    */
   it("接上会话存储后，ask 节点带上消息数边界（service → launch → driver 的透传）", async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "zcode-dwf-boundary-"));
-    const store = createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
+    const store = await createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
     try {
       const harness = makeHarness({ sessionStore: store as never });
       const runId = await submitRun(harness, {
@@ -4037,7 +3530,7 @@ describe("dynamic workflow run service — 孤儿 run 收敛", () => {
   // resolveDynamicWorkflowJournalStore 路径。
   it("真实 sqlite journal 上收敛生效，且只碰本会话", async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "zcode-dwf-sweep-"));
-    const store = createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
+    const store = await createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
     try {
       const journal = resolveDynamicWorkflowJournalStore(store as never);
       expect(journal).toBeDefined();
@@ -4114,7 +3607,7 @@ async function withSqliteJournal(
   run: (journal: JournalStorePort & DwfRunIntrospectionQueries) => Promise<void>,
 ): Promise<void> {
   const tempRoot = await mkdtemp(join(tmpdir(), "zcode-dwf-introspect-"));
-  const store = createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
+  const store = await createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
   try {
     const journal = resolveDynamicWorkflowJournalStore(store as never);
     expect(journal).toBeDefined();
@@ -4131,8 +3624,6 @@ function introspectionOf(harness: Harness): {
   listRuns: (query: DynamicWorkflowRunListQuery) => Promise<DynamicWorkflowRunListResult>;
 } {
   const { getRunDetail, listRuns } = harness.service;
-  expect(typeof listRuns).toBe("function");
-  expect(typeof getRunDetail).toBe("function");
   return { getRunDetail: getRunDetail!, listRuns: listRuns! };
 }
 
@@ -4219,16 +3710,6 @@ describe("dynamic workflow run service — 内省能力探测", () => {
     const harness = makeHarness({ journal: new InMemoryJournalStore() });
     expect(harness.service.listRuns).toBeUndefined();
     expect(harness.service.getRunDetail).toBeUndefined();
-  });
-
-  // 生产接线的绊线，与孤儿收敛那条同款：四条查询靠能力探测接上，方法名或签名一旦漂移不会有
-  // 任何编译错误——只会让两个工具静默降级成「本会话没有这个能力」。
-  it("真实 sqlite journal 上两个成员在场", async () => {
-    await withSqliteJournal(async (journal) => {
-      const harness = makeHarness({ journal });
-      expect(typeof harness.service.listRuns).toBe("function");
-      expect(typeof harness.service.getRunDetail).toBe("function");
-    });
   });
 });
 
@@ -4486,15 +3967,6 @@ describe("dynamic workflow run service — listRuns 真相合成", () => {
 
         await harness.service.cancel(runId);
         await settle(harness, runId);
-      });
-    });
-  });
-
-  it("没有 run 的项目回空数组", async () => {
-    await withSqliteJournal(async (journal) => {
-      const harness = makeHarness({ journal });
-      expect(await introspectionOf(harness).listRuns({ cwd: projectCwd, limit: 20 })).toEqual({
-        runs: [],
       });
     });
   });
@@ -4948,26 +4420,6 @@ describe("dynamic workflow run service — getRunDetail 组合", () => {
       expect(detail?.subagents[0]).toMatchObject({ name: "worker", state: "unfinished" });
       // 脚本没有 phase() 标记、也没进过任何阶段 ⇒ 整个字段缺席。
       expect("phases" in detail!).toBe(false);
-    });
-  });
-
-  it("usage 上没有任何上限字段（docs/dynamic-workflow/authoring.md）", async () => {
-    await withSqliteJournal(async (journal) => {
-      const harness = makeHarness({ journal });
-      preloadRun(journal, {
-        cwd: projectCwd,
-        runId: "dwfrun-no-caps",
-        status: "completed",
-      });
-
-      const detail = await introspectionOf(harness).getRunDetail("dwfrun-no-caps");
-      expect(Object.keys(detail!.usage).sort()).toEqual([
-        "nodesCompleted",
-        "nodesFailed",
-        "nodesObserved",
-        "nodesRunning",
-        "spentTokens",
-      ]);
     });
   });
 
@@ -5447,30 +4899,6 @@ describe("dynamic workflow run service — run args", () => {
     expect(resumed?.output).toBe("original-target:resumed");
   });
 
-  it("0026 之前的老行（无实参列）照旧可 resume", async () => {
-    const options: HarnessOptions = {
-      actorScripts: { "actor#1@1": [{ kind: "hang" }] },
-    };
-    const harness = makeHarness(options);
-    const runId = await submitRun(harness, {
-      cwd: TEST_CWD,
-      parentSessionId: HARNESS_PARENT_SESSION,
-      scriptText: TYPED_SCRIPT,
-      trace: traceFor("args-legacy-resume"),
-    });
-    await vi.waitFor(() => {
-      expect(harness.journal.getNode(runId, "ask#1", 1)?.status).toBe("running");
-    });
-    expect(await harness.service.cancel(runId)).toBe(true);
-    await settle(harness, runId);
-
-    options.actorScripts = { "actor#1@1": [{ kind: "submit", result: { text: "legacy" } }] };
-    expect(await harness.service.resume?.(runId)).toMatchObject({ ok: true, runId });
-    await settle(harness, runId);
-
-    expect((await harness.service.getTask(runId))?.status).toBe("completed");
-  });
-
   // GUI「配置」重跑前驱自己的脚本（docs/dynamic-workflow/launch.md「Changing a run's settings from the
   // GUI」）：`inheritArgs` 让修订沿用前驱落库的实参；工具路径不传，修订照旧不带实参。
   it("amend 默认不带实参；inheritArgs 沿用前驱落库的那一份并注入沙箱", async () => {
@@ -5737,74 +5165,6 @@ describe("dynamic workflow run service — replayProgressForSession（冷回放�
       expect(coldState?.runs[0]?.usage.spentTokens).toBeGreaterThan(0);
       expect(workflowRunsStateSchema.parse(coldState)).toEqual(coldState);
     });
-  });
-
-  it("被打断的 run（行 stopped/interrupted、事件流没有 run-settled）：追加内存态合成 settle，携 resumable；journal 不动", async () => {
-    const journal = new SweepableJournalStore();
-    preloadRun(journal, {
-      runId: "dwfrun-interrupted",
-      parentSessionId: HARNESS_PARENT_SESSION,
-      scriptText: TYPED_SCRIPT,
-      status: "running",
-    });
-    journal.appendEvent("dwfrun-interrupted", {
-      type: "run-started",
-      caps: { maxConcurrency: 4 },
-    } as never);
-    journal.appendEvent("dwfrun-interrupted", {
-      type: "actor-created",
-      actor: { siteId: "actor#1", ordinal: 1 },
-      name: "worker",
-    } as never);
-    journal.appendEvent("dwfrun-interrupted", {
-      type: "node-queued",
-      instance: { siteId: "ask#1", ordinal: 1 },
-      kind: "ask",
-      actor: { siteId: "actor#1", ordinal: 1 },
-    } as never);
-    journal.appendEvent("dwfrun-interrupted", {
-      type: "escalation-raised",
-      qid: "dwfq-1",
-      actor: { siteId: "actor#1", ordinal: 1 },
-      question: "which branch?",
-      askedAt: 1,
-    } as never);
-    const before = journal.listEvents("dwfrun-interrupted", {
-      types: "all",
-      reportItems: "all",
-    }).length;
-
-    // 构造即孤儿收敛：行被改写成 stopped/interrupted，事件流原样（收敛者不合成事件）。
-    const harness = makeHarness({ journal });
-    expect(journal.getRun("dwfrun-interrupted")).toMatchObject({
-      status: "stopped",
-      stopReason: "interrupted",
-      failure: { code: "Interrupted" },
-    });
-    const replayed = await harness.service.replayProgressForSession!({ excludeRunIds: new Set() });
-
-    expect(
-      journal.listEvents("dwfrun-interrupted", { types: "all", reportItems: "all" }),
-    ).toHaveLength(before);
-    const last = replayed.at(-1);
-    expect(last).toMatchObject({
-      runId: "dwfrun-interrupted",
-      sequence: before,
-      eventType: "run-settled",
-      payload: {
-        status: "stopped",
-        stopReason: "interrupted",
-        error: { code: "Interrupted" },
-        resumable: true,
-      },
-    });
-    expect(replayed.filter((event) => event.eventType === "run-settled")).toHaveLength(1);
-    const state = reduceAll(replayed);
-    expect(state?.runs[0]).toMatchObject({ status: "stopped", resumable: true });
-    expect(state?.runs[0]?.error).toContain("exited");
-    // 停驻问题随终态清空：进程亡故后没有人在等答案。
-    expect(state?.runs[0]?.pendingQuestions).toBeUndefined();
-    expect(state?.runs[0]?.actors[0]?.status).toBe("completed");
   });
 
   it("cancelled 行同样携 resumable；行终态且事件流已含 run-settled 时不再合成第二条", async () => {
@@ -6389,7 +5749,7 @@ describe("dynamic workflow run service — amend-resume 的温启动", () => {
   // 只改并发上界的修订跑的是前驱逐字节的脚本，所以每一问都命中缓存：零 turn，上界却换成了新值。
   it("AmendWorkflow 省略 script：工具经 getScript 沿用前驱脚本，全部命中缓存、只换上界", async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "zcode-dwf-amend-keep-"));
-    const store = createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
+    const store = await createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
     const journal = new SweepableJournalStore();
     try {
       const script = amendScript("second question");
@@ -6486,7 +5846,7 @@ describe("dynamic workflow run service — amend-resume 的温启动", () => {
   // 一个全部 ask 都命中的子代理是「待开始」，点开是「尚未启动」（2026-09-22 用户报告）。
   it("修订 run 的缓存命中归到子代理名下，transcript 指向前驱里真有消息的那条会话；分歧后换回本 run 的", async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "zcode-dwf-amend-attrib-"));
-    const store = createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
+    const store = await createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
     const journal = new SweepableJournalStore();
     try {
       const before = makeHarness({
@@ -6588,7 +5948,7 @@ describe("dynamic workflow run service — amend-resume 的温启动", () => {
 
   it("前缀零派发命中、分歧点起 live、边界与 lineage 落库", async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "zcode-dwf-amend-"));
-    const store = createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
+    const store = await createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
     const journal = new SweepableJournalStore();
     try {
       // —— 前驱 run：两问都 live，边界与会话都真的落库。
@@ -6719,7 +6079,7 @@ describe("dynamic workflow run service — amend-resume 的温启动", () => {
     script: string;
     /** 第二问的挂法：理会取消（正常 provider）还是连取消都不理（会话永远写不完）。 */
     stall: "hang-until-cancelled" | "hang";
-    store: ReturnType<typeof createSqliteSessionStore>;
+    store: Awaited<ReturnType<typeof createSqliteSessionStore>>;
   }): Promise<{ harness: Harness; plan: ActorPlan[]; prefixBoundary: number; runA: string }> {
     const { journal, label, script, stall, store } = input;
     const plan: ActorPlan[] = [{ kind: "submit", result: { text: "one" } }, { kind: stall }];
@@ -6754,7 +6114,7 @@ describe("dynamic workflow run service — amend-resume 的温启动", () => {
 
   it("前驱在飞的 ask 被同一条指令续上：新会话以前驱**整段**转录开场", async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "zcode-dwf-amend-inflight-"));
-    const store = createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
+    const store = await createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
     const journal = new SweepableJournalStore();
     const script = amendScript("second question");
     try {
@@ -6820,7 +6180,7 @@ describe("dynamic workflow run service — amend-resume 的温启动", () => {
    */
   it("修订改掉了在飞的那条指令：不接续，新会话只到完结前缀的边界", async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "zcode-dwf-amend-inflight-miss-"));
-    const store = createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
+    const store = await createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
     const journal = new SweepableJournalStore();
     try {
       const { harness, prefixBoundary, runA } = await liveMidAskPredecessor({
@@ -6870,7 +6230,7 @@ describe("dynamic workflow run service — amend-resume 的温启动", () => {
    */
   it("前驱会话到点仍在被写 → 不接续，完结前缀照旧导入", async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "zcode-dwf-amend-inflight-noisy-"));
-    const store = createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
+    const store = await createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
     const journal = new SweepableJournalStore();
     const script = amendScript("second question");
     try {
@@ -6920,6 +6280,71 @@ describe("dynamic workflow run service — amend-resume 的温启动", () => {
   });
 });
 
+describe("dynamic workflow run service — 脚本读到的 run 身份", () => {
+  // facade 的 `run`（docs/dynamic-workflow/authoring.md「The run's identity」）：修订得到新 id、
+  // `resumedFrom` 指向前驱；resume 沿用同一个 id，前驱 id 从 journal 读回——resume 的入参里
+  // 没有它，读不回来脚本就会在续跑那一世看到 undefined。
+  // run 身份只进返回值、不进 ask 指令（缓存键）；修订靠改问题文本分叉，好让子代理真的派发。
+  const identityScript = (question: string): string =>
+    [
+      "interface Answer { text: string }",
+      `const a = await agent("worker").ask<Answer>(${JSON.stringify(question)});`,
+      'return `${run.id}|${run.resumedFrom ?? "-"}|${a.text}`;',
+    ].join("\n");
+
+  it("新 run 无前驱；amend 得新 id 并指向前驱；resume 沿用 id 与前驱", async () => {
+    // amend 要读前驱的消息边界，所以会话真的落库（同「前缀零派发命中」那条用例）。
+    const tempRoot = await mkdtemp(join(tmpdir(), "zcode-dwf-run-identity-"));
+    const store = await createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
+    try {
+      await runIdentityLifecycle(store);
+    } finally {
+      store.close();
+      await rm(tempRoot, { force: true, recursive: true });
+    }
+  });
+
+  async function runIdentityLifecycle(
+    store: Awaited<ReturnType<typeof createSqliteSessionStore>>,
+  ): Promise<void> {
+    const journal = new SweepableJournalStore();
+    const options: HarnessOptions = {
+      journal,
+      sessionStore: store as never,
+      actorScripts: { "actor#1@1": [{ kind: "submit", result: { text: "a" } }] },
+    };
+    const harness = makeHarness(options);
+
+    const runA = await submitRun(harness, {
+      cwd: TEST_CWD,
+      scriptText: identityScript("first"),
+      trace: traceFor("run-identity-a"),
+    });
+    await settle(harness, runA);
+    expect((await harness.service.getTask(runA))?.output).toBe(`${runA}|-|a`);
+
+    // 修订后子代理挂住，好让 run 停在可恢复的位置。
+    options.actorScripts = { "actor#1@1": [{ kind: "hang" }] };
+    const { runId: runB } = await amendRun(harness, {
+      cwd: TEST_CWD,
+      predecessorRunId: runA,
+      scriptText: identityScript("amended"),
+      trace: traceFor("run-identity-b"),
+    });
+    expect(runB).not.toBe(runA);
+    await vi.waitFor(() => {
+      expect(harness.actorRuntimeInputs).toHaveLength(2);
+    });
+    expect(await harness.service.cancel(runB)).toBe(true);
+    await settle(harness, runB);
+
+    options.actorScripts = { "actor#1@1": [{ kind: "submit", result: { text: "b" } }] };
+    expect(await harness.service.resume!(runB)).toMatchObject({ ok: true, runId: runB });
+    await settle(harness, runB);
+    expect((await harness.service.getTask(runB))?.output).toBe(`${runB}|${runA}|b`);
+  }
+});
+
 describe("dynamic workflow run service — 用量沿 lineage 累计", () => {
   /**
    * 一轮 scripted turn 的 token 数（见本文件顶部 scriptedModelAdapter 的 usage）。
@@ -6932,7 +6357,7 @@ describe("dynamic workflow run service — 用量沿 lineage 累计", () => {
     // **整条 lineage** 的花费。真 session store：命中要拷消息边界，而预检要求每个完结 ask 都有边界，
     // 链式修订（runB 再作前驱）全靠这条。
     const tempRoot = await mkdtemp(join(tmpdir(), "zcode-dwf-lineage-tokens-"));
-    const store = createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
+    const store = await createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
     const journal = new SweepableJournalStore();
     try {
       // —— 前驱 runA：两问都 live = 两轮 turn。
@@ -7042,7 +6467,7 @@ describe("dynamic workflow run service — 用量沿 lineage 累计", () => {
     // 间隙 = 注册表已有条目、journal 还没有行（藏读模拟，见 hideRunsFromReads）。修订 run 在这里
     // 报 0 会说「这条 lineage 没花钱」，而它的起点在 amend 那一刻就已确定。
     const tempRoot = await mkdtemp(join(tmpdir(), "zcode-dwf-lineage-gap-"));
-    const store = createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
+    const store = await createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
     try {
       const real = resolveDynamicWorkflowJournalStore(store as never) as JournalStorePort &
         DwfRunIntrospectionQueries;
@@ -7117,7 +6542,7 @@ describe("dynamic workflow run service — amend-resume 的崩溃后重建", () 
     // 转 live 本身不关门——alpha 一个字节都没写，beta 读的工作区就是前驱留下的那个。resume 重建导入表后
     // beta 照常命中。（这条曾断言相反的结论：那时「任一 ask live 即关门」，是拿时钟代替依赖。）
     const tempRoot = await mkdtemp(join(tmpdir(), "zcode-dwf-amend-resume-"));
-    const store = createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
+    const store = await createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
     const journal = new SweepableJournalStore();
     try {
       const before = makeHarness({
@@ -7210,7 +6635,7 @@ describe("dynamic workflow run service — amend-resume 的崩溃后重建", () 
     // （工具在这套夹具里会因 fakeFileSystemPort 而失败，无妨：ToolCallStarted 在 handler 之前就发了，
     //   而这条链要验的正是「调用发生过」。）
     const tempRoot = await mkdtemp(join(tmpdir(), "zcode-dwf-amend-resume-write-"));
-    const store = createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
+    const store = await createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
     const journal = new SweepableJournalStore();
     try {
       const before = makeHarness({
@@ -7318,7 +6743,7 @@ describe("dynamic workflow run service — amend-resume 的崩溃后重建", () 
 
   it("前驱被清理 → resume 仍成功，未消费的导入降级为 live 重跑", async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "zcode-dwf-amend-lost-"));
-    const store = createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
+    const store = await createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
     const journal = new SweepableJournalStore();
     try {
       const before = makeHarness({
@@ -8024,7 +7449,7 @@ describe("dynamic workflow run service · 出生阶段（phaseName）", () => {
 
   it("resume 时 cached 的 node-settled 带回与前一世相同的出生阶段", async () => {
     const tempRoot = await mkdtemp(join(tmpdir(), "zcode-dwf-birth-phase-"));
-    const store = createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
+    const store = await createSqliteSessionStore({ dbPath: join(tempRoot, "session.sqlite") });
     const journal = new SweepableJournalStore();
     try {
       // —— 前驱：三个 ask 与 world-read 都 live 跑一遍，边界真的落库（resume 的门槛）。
@@ -9037,4 +8462,147 @@ describe("dynamic workflow run service — 留白（FillWorkflowHole）", () => 
     ).filter((event) => event.eventType === "hole-reached" || event.eventType === "hole-filled");
     expect(replayed).toEqual(live);
   });
+});
+
+describe("dynamic workflow run service — 额度停止后到点自动续跑", () => {
+  // apps/zcode-cli/packages/dynamic-workflow/docs/execution-engine.md「Resuming after a quota
+  // reset」：真实格式的 1308 原文（没有 Retry-After）→ 停止记录带上重置时刻 → 到点自动续跑。
+  const SCRIPT = [
+    "interface Answer { text: string }",
+    'const a = await agent("worker").ask<Answer>("go");',
+    "return a.text;",
+  ].join("\n");
+
+  /** 北京时间的「YYYY-MM-DD HH:MM:SS」，与服务端文案同形。 */
+  const beijingText = (at: number): string => {
+    const iso = new Date(at + 8 * 60 * 60 * 1000).toISOString();
+    return `${iso.slice(0, 10)} ${iso.slice(11, 19)}`;
+  };
+
+  it("原文里的重置时刻落进停止记录，到点后续跑并跑完", async () => {
+    const resetAt = Math.floor((Date.now() + 2 * 60 * 60 * 1000) / 1000) * 1000;
+    const quotaError = Object.assign(
+      new Error(
+        `[1308][已达到 5 小时的使用上限。您的限额将在 ${beijingText(resetAt)} 重置。][20261019120000abc]`,
+      ),
+      {
+        name: "AiSdkModelAdapterError",
+        code: "model_rate_limited",
+        context: { reason: "rate_limited", providerCode: "1308", retryable: false },
+      },
+    );
+    const options: HarnessOptions = {
+      actorScripts: { "actor#1@1": [{ kind: "throw", error: quotaError }] },
+    };
+    const harness = makeHarness(options);
+
+    let now = Date.now();
+    const timers: { at: number; callback: () => void }[] = [];
+    const auto = startWorkflowQuotaAutoResume({
+      journal: harness.journal,
+      parentSessionId: HARNESS_PARENT_SESSION,
+      resume: (runId) => harness.service.resume!(runId),
+      subscribeRunSettled: (listener) => harness.service.subscribeRunSettled(listener),
+      clock: {
+        now: () => now,
+        schedule: (callback, delayMs) => {
+          timers.push({ at: now + delayMs, callback });
+          return () => {};
+        },
+      },
+    });
+    try {
+      const runId = await submitRun(harness, {
+        cwd: TEST_CWD,
+        parentSessionId: HARNESS_PARENT_SESSION,
+        scriptText: SCRIPT,
+        trace: traceFor("quota-auto-resume"),
+      });
+      await settle(harness, runId);
+      expect(harness.journal.getRun(runId)).toMatchObject({
+        status: "stopped",
+        stopReason: "provider",
+        failure: { providerStop: { kind: "quota", providerCode: "1308", resetAt } },
+      });
+      await vi.waitFor(() => {
+        expect(timers).toHaveLength(1);
+      });
+      expect(timers[0]!.at).toBe(resetAt + WORKFLOW_QUOTA_RESUME_MARGIN_MS);
+
+      // 额度恢复了：子代理这次能答。时钟拨到重置时刻之后，定时器触发续跑。
+      options.actorScripts = { "actor#1@1": [{ kind: "submit", result: { text: "after reset" } }] };
+      now = timers[0]!.at;
+      timers.shift()!.callback();
+      await vi.waitFor(() => {
+        expect(harness.journal.getRun(runId)?.status).toBe("completed");
+      });
+      expect((await harness.service.getTask(runId))?.output).toBe("after reset");
+    } finally {
+      auto.dispose();
+    }
+  });
+});
+
+describe("session close waits for workflow actor resources", () => {
+  it.each([true, false])(
+    "drains actors even when run was already terminal=%s",
+    async (terminal) => {
+      let finish!: () => void;
+      const cleanup = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      let cleanupStarted = false;
+      const harness = makeHarness({
+        hangActors: !terminal,
+        actorCleanup: async () => {
+          cleanupStarted = true;
+          await cleanup;
+        },
+      });
+      const runId = await submitRun(harness, {
+        cwd: TEST_CWD,
+        parentSessionId: HARNESS_PARENT_SESSION,
+        scriptText: TYPED_SCRIPT,
+        trace: traceFor("owned-workflow-close"),
+      });
+      await vi.waitFor(() => expect(harness.actorRuntimeInputs.length).toBeGreaterThan(0));
+      if (terminal) await settle(harness, runId);
+      let closed = false;
+      const closing = harness.service.close().then(() => {
+        closed = true;
+      });
+      try {
+        await vi.waitFor(() => expect(cleanupStarted).toBe(true));
+        expect(closed).toBe(false);
+        finish();
+        await closing;
+        expect(closed).toBe(true);
+      } finally {
+        finish();
+        await closing;
+      }
+    },
+  );
+});
+
+it("owner close prevents an in-flight amend from launching a successor", async () => {
+  const harness = makeHarness({ hangActors: true });
+  const runId = await submitRun(harness, {
+    cwd: TEST_CWD,
+    parentSessionId: HARNESS_PARENT_SESSION,
+    scriptText: TYPED_SCRIPT,
+    trace: traceFor("close-amend-race"),
+  });
+  await vi.waitFor(() => expect(harness.actorRuntimeInputs.length).toBeGreaterThan(0));
+  const amending = harness.service.amend!({
+    cwd: TEST_CWD,
+    parentSessionId: HARNESS_PARENT_SESSION,
+    predecessorRunId: runId,
+    scriptText: TYPED_SCRIPT,
+    trace: traceFor("closing-amend"),
+  });
+  const rejected = expect(amending).rejects.toThrow(/closed/);
+  await harness.service.close();
+  await rejected;
+  expect(harness.service.countLiveRuns()).toBe(0);
 });

@@ -1,18 +1,15 @@
 import { describe, expect, it } from "vitest";
-import {
-  ModelRetryBudget,
-  modelNetworkStatusEventJsonSchema,
-  type ModelTextRequest,
-} from "../src/model/index.js";
+import { ModelRetryBudget, modelNetworkStatusEventJsonSchema } from "../src/model/index.js";
 import {
   getCurrentModelInvocationContext,
   runWithModelInvocationContext,
 } from "../src/model/invocation-context.js";
 
-// docs/dynamic-workflow/concurrency.md "Unbounded retries for workflow traffic": retry budget tiers are a runtime-only field;
-// status events express unbounded as maxAttempts = 0, hence the protocol schema's lower bound 0.
+// docs/dynamic-workflow/concurrency.md「Unbounded retries for workflow traffic」：重试预算档位是 runtime-only 字段；
+// 状态事件用 maxAttempts = 0 表示无上限，协议 schema 的下界因此是 0。
 describe("ModelRetryBudget", () => {
-  it("exposes the three budget tiers", () => {
+  it("exposes default, unbounded and single-attempt budget tiers", () => {
+    // 合入加速失败回退后新增单次预算；保留工作流无界预算，不能让旧枚举断言排斥新档位。
     expect(ModelRetryBudget).toEqual({
       Default: "default",
       Unbounded: "unbounded",
@@ -21,12 +18,6 @@ describe("ModelRetryBudget", () => {
   });
 
   it("is a runtime-only request field and stays out of the model request JSON schema", async () => {
-    const request: ModelTextRequest = {
-      model: "test/model",
-      messages: [],
-      modelRetryBudget: ModelRetryBudget.Unbounded,
-    };
-    expect(request.modelRetryBudget).toBe("unbounded");
     const { modelTextRequestJsonSchema } = await import("../src/model/index.js");
     const properties = (modelTextRequestJsonSchema as { properties: Record<string, unknown> })
       .properties;
@@ -39,7 +30,7 @@ describe("ModelRetryBudget", () => {
       modelNetworkStatusEventJsonSchema as { properties: Record<string, { minimum?: number }> }
     ).properties;
     expect(properties.maxAttempts?.minimum).toBe(0);
-    // attempt still starts at 1: only the budget total carries the unbounded sentinel.
+    // attempt 仍从 1 起：只有预算总数才有「无上限」这个哨兵。
     expect(properties.attempt?.minimum).toBe(1);
   });
 

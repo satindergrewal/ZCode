@@ -160,6 +160,13 @@ export const TERMINAL_RUN_STATUSES: ReadonlySet<RunStatus> = new Set<RunStatus>(
  // defaultConcurrency likewise comes from the caller (reading it probes core count = IO): absent = "no default verdict this read".
  * absent means this read judges no ceiling and `maxConcurrency` is omitted wholesale - see
  */
+/** run 的引擎是否在本进程手里：`fillHole` 的放行判定与快照的 `liveInThisProcess` 共用这一条。 */
+export function isRunLiveInThisProcess(
+  entry: RunRegistryEntry | undefined,
+): entry is RunRegistryEntry & { control: NonNullable<RunRegistryEntry["control"]> } {
+  return entry !== undefined && entry.terminal === undefined && entry.control !== undefined;
+}
+
 export function snapshotOf(
   taskId: string,
   runs: Map<string, RunRegistryEntry>,
@@ -201,15 +208,21 @@ export function snapshotOf(
   // Ownership: AmendWorkflow's resolveInput reads the snapshot to decide is-this-session's-run;
   // lineage endpoint pointers in lineageFields.
   const parentSessionId = entry?.parentSessionId ?? record?.parentSessionId;
+  // run 自己的名字：行一旦落库 journal 就是权威，只在 submit → createRun 的间隙读注册表副本。
+  // 这里曾漏掉 name，GUI「配置」（dynamic-workflow-run-settings.ts）读快照取名永远是空，
+  // 设置轮文字、合成的 AmendWorkflow 与后继 run 的通知都退成了 run id（launch.md「The settings turn」）。
+  const name = record?.name ?? entry?.name;
 
   return {
     runId: taskId,
     taskId,
     startedAt: entry?.startedAt ?? new Date(0),
     status,
+    ...(name === undefined ? {} : { name }),
     ...(terminal ? { runStatus } : {}),
     ...(stopReason === undefined ? {} : { stopReason }),
     ...(parentSessionId === undefined ? {} : { parentSessionId }),
+    ...(terminal ? {} : { liveInThisProcess: isRunLiveInThisProcess(entry) }),
     ...lineageFields(entry?.resumedFrom ?? record?.resumedFrom, supersededByOf(entry, record)),
     // In-memory copy wins over journal, same rule as every gap field above: in the few microtasks between submit -> createRun
     // the row does not exist yet, and AmendWorkflow's resolveInput reads this snapshot exactly then.

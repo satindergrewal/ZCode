@@ -99,6 +99,10 @@ export function createBashPermissionRulePolicy(
   const exactCommands = command === rawCommand ? [rawCommand] : [command, rawCommand];
   const analysis = analyzeBashCommand(command);
   const safe = isAnalysisSafeForPrefix(analysis);
+  // CMD/未知 shell 的 Bash AST 可能漏掉实际执行的后续命令，只保留完整命令的明确授权。
+  // 此限制只收紧 allow，不能让已有 deny/ask 规则失效。
+  const dialect = context?.bashShellSelection?.dialect;
+  const allowParsedRules = dialect !== "cmd" && dialect !== "legacy-shell";
   const allSubjectGroups = safe ? analysis.commands.map(buildInvocationRuleSubjects) : [];
   const requiredCommands = safe
     ? analysis.commands.filter(
@@ -106,7 +110,11 @@ export function createBashPermissionRulePolicy(
       )
     : [];
   const requiredSubjectGroups = requiredCommands.map(buildInvocationRuleSubjects);
-  const suggestedPermissionUpdates = buildSuggestedUpdates(rawCommand, safe, requiredCommands);
+  const suggestedPermissionUpdates = buildSuggestedUpdates(
+    rawCommand,
+    safe && allowParsedRules,
+    requiredCommands,
+  );
 
   return {
     evaluateRules(behavior, rules) {
@@ -116,7 +124,7 @@ export function createBashPermissionRulePolicy(
         exactCommands,
         requiredSubjectGroups,
         rules,
-        safe,
+        safe: safe && (behavior !== "allow" || allowParsedRules),
       });
     },
     suggestedPermissionUpdates,
@@ -126,9 +134,9 @@ export function createBashPermissionRulePolicy(
 function buildInvocationRuleSubjects(invocation: BashCommandInvocation): string[] {
   const rawSubject = normalizeInvocation(invocation);
   const stablePrefix = resolveStableCommandPrefix(invocation);
-  // Saving a rule strips global flags like --dir/-C, but the legacy evaluator compared the raw invocation,
-  // so a saved `pnpm run lint:*` never matched again. Keep the raw subject for legacy wildcards and add
-  // the stable action subject from the same resolver.
+  // 保存规则会移除 --dir/-C 等全局 flag，但旧 evaluator 只拿原始 invocation
+  // 比较，导致 UI 明明保存了 `pnpm run lint:*`，下一轮仍无法命中。保留 raw subject
+  // 兼容历史 wildcard，同时加入相同 resolver 得出的稳定 action subject。
   return stablePrefix && stablePrefix !== rawSubject ? [rawSubject, stablePrefix] : [rawSubject];
 }
 

@@ -71,9 +71,8 @@ export function getNextTerminalSessionIndex(
       .filter((index): index is number => typeof index === "number") ?? [],
   );
 
-  // A monotonically growing nextIndex misnumbers after closing #2 and creating anew (3 instead of 2).
-  // The number lives in the session descriptor; derive the lowest free slot from existing sessions
-  // so the two never drift.
+  // 把 nextIndex 作为只增不减的派生状态保存，会让关闭编号 2 后再新建错误地得到 3。
+  // 编号事实已经存在于 session descriptor 中，创建时从现存 session 推导最小空位，避免两份状态漂移。
   for (let index = 1; ; index += 1) {
     if (!usedIndices.has(index)) {
       return index;
@@ -109,7 +108,7 @@ export function closeTerminalSession(
   state: TerminalPanelState,
   sessionId: string,
 ): TerminalPanelState {
-  if (getTerminalSessionCloseAction(state, sessionId) !== "close-session") {
+  if (getTerminalSessionCloseAction(state, sessionId) === "none") {
     return state;
   }
 
@@ -122,11 +121,15 @@ export function closeTerminalSession(
   const closingIndex = workspace.sessionIds.indexOf(sessionId);
   const nextSessionIds = workspace.sessionIds.filter((id) => id !== sessionId);
   const fallbackSessionId = nextSessionIds[Math.max(0, closingIndex - 1)] ?? nextSessionIds[0];
+  const { [sessionId]: _closedSession, ...nextSessions } = state.sessions;
   if (!fallbackSessionId) {
-    return state;
+    const { [session.workspaceKey]: _closedWorkspace, ...nextWorkspaces } = state.workspaces;
+    return {
+      sessions: nextSessions,
+      workspaces: nextWorkspaces,
+    };
   }
 
-  const { [sessionId]: _closedSession, ...nextSessions } = state.sessions;
   return {
     sessions: nextSessions,
     workspaces: {
@@ -158,17 +161,10 @@ export function exitTerminalSession(
     };
   }
 
-  // When the PTY exits on its own, the last tab must not just hide the panel and keep state as a
-  // manual close would. Drop the session/workspace records too; ensure lazily creates a new PTY
-  // if the workspace reopens.
-  const { [sessionId]: _exitedSession, ...nextSessions } = state.sessions;
-  const { [session.workspaceKey]: _exitedWorkspace, ...nextWorkspaces } = state.workspaces;
+  const action = session.workspaceKey === activeWorkspaceKey ? "close-panel" : "close-session";
   return {
-    state: {
-      sessions: nextSessions,
-      workspaces: nextWorkspaces,
-    },
-    action: session.workspaceKey === activeWorkspaceKey ? "close-panel" : "close-session",
+    state: closeTerminalSession(state, sessionId),
+    action,
   };
 }
 

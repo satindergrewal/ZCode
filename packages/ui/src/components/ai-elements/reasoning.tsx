@@ -6,21 +6,17 @@
  */
 "use client";
 
+import { SummaryPreviewContext } from "@/v4/conversationRowContext.js";
+
 import { useControllableState } from "@radix-ui/react-use-controllable-state";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "../ui/collapsible.js";
 import { cn } from "../lib/utils.js";
-import { TID_CHAT_REASONING_CONTENT, TID_CHAT_REASONING_TRIGGER } from "@zcode/shared";
+import { TID_CHAT_REASONING_CONTENT, TID_CHAT_REASONING_TRIGGER } from "@zcode/shared/test-ids";
 import { BrainIcon, ChevronRightIcon } from "lucide-react";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { QueuedSummaryContent } from "@/ToolCallBlocks/QueuedSummaryContent.js";
 import type { ComponentProps, CSSProperties, ReactNode } from "react";
-import {
-  EMPTY_SCROLL_MASK_STATE,
-  getVerticalScrollMaskStyle,
-  resolveVerticalScrollMaskState,
-  type ScrollMetrics,
-  type ScrollMaskState,
-} from "@/mentions/components/scrollMask.js";
+import { useBottomFollowingScroll } from "@/mentions/components/scrollMask.js";
 import {
   createContext,
   memo,
@@ -61,7 +57,6 @@ export type ReasoningProps = ComponentProps<typeof Collapsible> & {
 
 const MS_IN_S = 1000;
 const REASONING_CONTENT_COLLAPSE_UNMOUNT_DELAY_MS = 300;
-const REASONING_BOTTOM_LOCK_DISTANCE_PX = 2;
 
 export function shouldAutoCollapseReasoning({
   autoCollapseKey,
@@ -73,18 +68,6 @@ export function shouldAutoCollapseReasoning({
   userInteracted: boolean;
 }) {
   return autoCollapseKey != null && autoCollapseKey !== previousAutoCollapseKey && !userInteracted;
-}
-
-export function getReasoningBottomDistance({
-  clientHeight,
-  scrollHeight,
-  scrollTop,
-}: ScrollMetrics) {
-  return Math.max(0, scrollHeight - clientHeight - scrollTop);
-}
-
-export function isReasoningScrollAtBottom(metrics: ScrollMetrics) {
-  return getReasoningBottomDistance(metrics) <= REASONING_BOTTOM_LOCK_DISTANCE_PX;
 }
 
 export const Reasoning = memo(
@@ -99,11 +82,12 @@ export const Reasoning = memo(
     children,
     ...props
   }: ReasoningProps) => {
-    const isOpenControlled = open !== undefined;
+    const preview = useContext(SummaryPreviewContext);
+    const isOpenControlled = preview || open !== undefined;
     const [isOpen, setIsOpen] = useControllableState<boolean>({
       defaultProp: defaultOpen,
       onChange: onOpenChange,
-      prop: open,
+      prop: preview ? false : open,
     });
     const [duration, setDuration] = useControllableState<number | undefined>({
       defaultProp: undefined,
@@ -139,9 +123,8 @@ export const Reasoning = memo(
         startTimeRef.current = Date.now();
       }
 
-      // Collapsed state shows the streaming summary; a hidden elapsed time must not
-      // re-render the whole reasoning block every second. On expand, backfill from the
-      // same start time and keep updating.
+      // 收起态展示流式摘要，不需要为了隐藏的耗时每秒触发整块 reasoning 重渲染；
+      // 展开时再按同一个开始时间补算并持续更新时间。
       if (!isOpen) {
         return;
       }
@@ -166,7 +149,7 @@ export const Reasoning = memo(
         return;
       }
 
-      // The output boundary only supplements auto-collapse; after a manual toggle, automatic rules must not override the user.
+      // 输出边界是结束收起的补充信号；用户手动操作后，自动规则不能覆盖选择。
       if (
         shouldAutoCollapseReasoning({
           autoCollapseKey,
@@ -192,9 +175,8 @@ export const Reasoning = memo(
         return;
       }
 
-      // Collapsing must not unmount children immediately: Radix's height animation needs
-      // the real content height during closed. Let the 300ms collapse finish, then drop
-      // the heavy DOM.
+      // 思考内容收起时不能立刻卸载 children。Radix 的高度动画需要
+      // closed 阶段仍能读到真实内容高度；先让 300ms 收起动画跑完，再卸载重 DOM。
       contentUnmountDelayRef.current = window.setTimeout(() => {
         setShouldRenderContent(false);
         contentUnmountDelayRef.current = null;
@@ -224,7 +206,8 @@ export const Reasoning = memo(
     return (
       <ReasoningContext.Provider value={contextValue}>
         <Collapsible
-          className={cn("not-prose flex flex-col", className)}
+          // 分组预览把思考块放进 flex 摘要，默认 min-width:auto 会撑开视口，令溢出测量失效。
+          className={cn("not-prose min-w-0 flex flex-col", className)}
           onOpenChange={handleOpenChange}
           open={isOpen}
           {...props}
@@ -292,6 +275,7 @@ export const ReasoningTrigger = memo(
     streamingText = "",
     ...props
   }: ReasoningTriggerProps) => {
+    const preview = useContext(SummaryPreviewContext);
     const { isStreaming, isOpen, duration } = useReasoning();
     const { intl } = useZCodeIntl();
     const streamingSummary =
@@ -299,21 +283,23 @@ export const ReasoningTrigger = memo(
     const streamingSummaryRef = useRef<HTMLSpanElement | null>(null);
     const streamingSummaryTextRef = useRef<HTMLSpanElement | null>(null);
     const [isStreamingSummaryOverflowing, setIsStreamingSummaryOverflowing] = useState(false);
+    const streamingSummaryText = streamingSummary?.text;
 
     useEffect(() => {
       const viewport = streamingSummaryRef.current;
-      if (!viewport || !streamingSummary) {
+      if (!viewport || !streamingSummaryText) {
         return;
       }
 
       const syncSummaryViewport = () => {
-        setIsStreamingSummaryOverflowing((current) => {
-          const next = isReasoningSummaryOverflowing(viewport);
-          return current === next ? current : next;
-        });
-        // Past the available width, plain overflow-hidden pins the old prefix and clips
-        // newest tokens on the right. After each growth, push the single-line viewport to
-        // the end so older text slides left.
+        const next = isReasoningSummaryOverflowing(viewport);
+        // #185：连续同步更新时，函数 updater 即使返回旧值也可能留下待处理更新。
+        // 溢出状态未变就不 dispatch；只有遮罩实际切换时才更新 React state。
+        if (next !== isStreamingSummaryOverflowing) {
+          setIsStreamingSummaryOverflowing(next);
+        }
+        // 流式摘要超过可用宽度后，普通 overflow-hidden 会固定显示旧前缀，
+        // 最新 token 被裁在右侧。每次内容增长后把单行视口推到末尾，让旧内容向左移。
         scrollReasoningSummaryToEnd(viewport);
       };
 
@@ -327,32 +313,33 @@ export const ReasoningTrigger = memo(
         resizeObserver.observe(streamingSummaryTextRef.current);
       }
       return () => resizeObserver.disconnect();
-    }, [streamingSummary?.text]);
+    }, [streamingSummaryText, isStreamingSummaryOverflowing]);
 
+    // 末尾思考完成后，未闭合的收起组头仍需扫光；保留真实完成文案和耗时。
+    const thoughtLabelClassName = cn(
+      "font-normal text-foreground-subtle",
+      preview && "animated-gradient-text animated-gradient-text-foreground",
+    );
     const thinkingMessage =
       getThinkingMessage?.(isStreaming, duration) ??
       (isStreaming && !isOpen ? (
-        <span className="animated-gradient-text font-medium">
+        <span className="animated-gradient-text animated-gradient-text-foreground font-normal text-foreground-subtle">
           {intl.formatMessage({ id: "chat.reasoning.thinking" })}
         </span>
       ) : duration === undefined ? (
         <span className="inline-flex items-center gap-2">
-          {/* Finished-state Thinking used semibold, heavier than sibling tool type labels;
-              unified on medium to keep the timeline's type hierarchy consistent. */}
-          <span className="font-medium text-foreground-subtlest">
+          <span className={thoughtLabelClassName}>
             {intl.formatMessage({ id: "chat.reasoning.thought" })}
           </span>
-          <span className="font-normal text-foreground-subtlest">·</span>
           <span className="font-normal text-foreground-subtlest">
             {intl.formatMessage({ id: "chat.reasoning.durationFewSeconds" })}
           </span>
         </span>
       ) : (
         <span className="inline-flex items-center gap-2">
-          <span className="font-medium text-foreground-subtlest">
+          <span className={thoughtLabelClassName}>
             {intl.formatMessage({ id: "chat.reasoning.thought" })}
           </span>
-          <span className="font-normal text-foreground-subtlest">·</span>
           <span className="font-normal text-foreground-subtlest">
             {intl.formatMessage(
               { id: "chat.reasoning.durationSeconds" },
@@ -362,32 +349,29 @@ export const ReasoningTrigger = memo(
         </span>
       ));
 
-    return (
-      <CollapsibleTrigger
-        data-testid={TID_CHAT_REASONING_TRIGGER}
-        className={cn(
-          "group/reasoning inline-flex max-w-full min-w-0 items-center gap-2 self-start text-ui-base transition-colors",
-          className,
-        )}
-        {...props}
-      >
+    const summaryClassName = cn(
+      "summary-hover-text group/reasoning inline-flex max-w-full min-w-0 items-center gap-2 self-start text-ui-base transition-colors",
+      className,
+    );
+    const summaryContent = (
+      <>
         {children ?? (
           <>
-            {/* Thinking persists through long streams; a spinning loader would hold
-            render resources the whole time. Keep the text shimmer while running, the icon
-            stays a static thinking glyph. */}
-            <BrainIcon className="size-4 shrink-0 text-foreground-subtlest" />
-            {/* The right streaming summary is the shrinkable content; if the label also
-                shrinks, long summaries wrap it into multiple lines. Fix the label width;
-                the summary takes the rest. */}
+            {/* thinking 会在长流式回复里持续存在，旋转 loader 会长期占用渲染资源；
+            运行态保留文案扫光，图标固定为静态思考语义。 */}
+            <BrainIcon
+              data-summary-leading-icon
+              className="size-4 shrink-0 text-foreground-subtle group-hover/reasoning:text-foreground"
+            />
+            {/* 右侧流式摘要是可伸缩内容；如果左侧标签也参与 flex shrink，
+                长摘要会把思考状态标签挤成多行。固定语义标签宽度，只让摘要占剩余空间。 */}
             <span className="shrink-0 whitespace-nowrap" data-reasoning-label="true">
               {thinkingMessage}
             </span>
-            {streamingSummary ? <span className="shrink-0 text-foreground-subtlest">·</span> : null}
             {streamingSummary ? (
               <span
                 ref={streamingSummaryRef}
-                className="min-w-0 flex-1 overflow-hidden whitespace-nowrap text-foreground-subtle"
+                className="min-w-0 flex-1 overflow-hidden whitespace-nowrap text-foreground-subtlest"
                 data-reasoning-streaming-mask={isStreamingSummaryOverflowing ? "both" : "none"}
                 data-reasoning-streaming-line="true"
                 data-reasoning-streaming-roll="true"
@@ -405,20 +389,33 @@ export const ReasoningTrigger = memo(
                       {streamingSummary.text}
                     </span>
                   }
-                  enabled
+                  enabled={!preview}
                 />
               </span>
             ) : null}
-            <ChevronRightIcon
-              className={cn(
-                "size-4 shrink-0 text-foreground-subtlest transition-opacity transition-transform",
-                isOpen
-                  ? "rotate-90 opacity-100"
-                  : "rotate-0 opacity-0 group-hover/reasoning:opacity-100",
-              )}
-            />
+            {!preview ? (
+              <ChevronRightIcon
+                data-summary-chevron
+                className={cn(
+                  "size-4 shrink-0 text-foreground-subtlest transition-opacity transition-transform",
+                  isOpen
+                    ? "rotate-90 opacity-100"
+                    : "rotate-0 opacity-0 group-hover/reasoning:opacity-100",
+                )}
+              />
+            ) : null}
           </>
         )}
+      </>
+    );
+    if (preview) return <div className={summaryClassName}>{summaryContent}</div>;
+    return (
+      <CollapsibleTrigger
+        data-testid={TID_CHAT_REASONING_TRIGGER}
+        className={summaryClassName}
+        {...props}
+      >
+        {summaryContent}
       </CollapsibleTrigger>
     );
   },
@@ -433,108 +430,13 @@ export const ReasoningContent = memo(
   ({ className, children, forceMount, variant = "default", ...props }: ReasoningContentProps) => {
     const { isOpen, shouldRenderContent } = useReasoning();
     const shouldRenderChildren = isOpen || shouldRenderContent || Boolean(forceMount);
-    const scrollRef = useRef<HTMLDivElement | null>(null);
-    const contentRef = useRef<HTMLDivElement | null>(null);
-    const autoFollowBottomRef = useRef(true);
-    const [scrollMaskState, setScrollMaskState] =
-      useState<ScrollMaskState>(EMPTY_SCROLL_MASK_STATE);
-    const updateScrollMaskState = useCallback(() => {
-      const scrollNode = scrollRef.current;
-      if (!scrollNode) {
-        setScrollMaskState(EMPTY_SCROLL_MASK_STATE);
-        return;
-      }
-
-      setScrollMaskState(
-        resolveVerticalScrollMaskState({
-          clientHeight: scrollNode.clientHeight,
-          scrollHeight: scrollNode.scrollHeight,
-          scrollTop: scrollNode.scrollTop,
-        }),
-      );
-    }, []);
-    const scrollToReasoningBottom = useCallback(() => {
-      const scrollNode = scrollRef.current;
-      if (!scrollNode) {
-        return;
-      }
-
-      scrollNode.scrollTop = scrollNode.scrollHeight;
-      updateScrollMaskState();
-    }, [updateScrollMaskState]);
-    const handleScroll = useCallback(() => {
-      const scrollNode = scrollRef.current;
-      if (!scrollNode) {
-        return;
-      }
-
-      autoFollowBottomRef.current = isReasoningScrollAtBottom({
-        clientHeight: scrollNode.clientHeight,
-        scrollHeight: scrollNode.scrollHeight,
-        scrollTop: scrollNode.scrollTop,
-      });
-      updateScrollMaskState();
-    }, [updateScrollMaskState]);
-
-    useEffect(() => {
-      if (!shouldRenderChildren) {
-        autoFollowBottomRef.current = true;
-        setScrollMaskState(EMPTY_SCROLL_MASK_STATE);
-        return;
-      }
-
-      const scrollNode = scrollRef.current;
-      if (!scrollNode || typeof ResizeObserver === "undefined") {
-        if (autoFollowBottomRef.current) {
-          scrollToReasoningBottom();
-        } else {
-          updateScrollMaskState();
-        }
-        return;
-      }
-
-      // Streaming appends change scrollHeight; observe container and content sizes. Stick
-      // to the latest thought by default; pause when the user leaves the bottom and resume
-      // only when they return.
-      const syncScrollPosition = () => {
-        if (autoFollowBottomRef.current) {
-          scrollToReasoningBottom();
-          return;
-        }
-        updateScrollMaskState();
-      };
-      syncScrollPosition();
-      const resizeObserver = new ResizeObserver(syncScrollPosition);
-      resizeObserver.observe(scrollNode);
-      if (contentRef.current) {
-        resizeObserver.observe(contentRef.current);
-      }
-
-      return () => {
-        resizeObserver.disconnect();
-      };
-    }, [scrollToReasoningBottom, shouldRenderChildren, updateScrollMaskState]);
-
-    useEffect(() => {
-      if (!shouldRenderChildren) {
-        return;
-      }
-      if (autoFollowBottomRef.current) {
-        scrollToReasoningBottom();
-        return;
-      }
-      updateScrollMaskState();
-    }, [children, scrollToReasoningBottom, shouldRenderChildren, updateScrollMaskState]);
-
-    const scrollMaskStyle = getVerticalScrollMaskStyle(scrollMaskState);
-    const scrollMaskData =
-      scrollMaskState.showTop && scrollMaskState.showBottom
-        ? "both"
-        : scrollMaskState.showTop
-          ? "top"
-          : scrollMaskState.showBottom
-            ? "bottom"
-            : "none";
+    const {
+      scrollRef,
+      contentRef,
+      onScroll: handleScroll,
+      maskData: scrollMaskData,
+      maskStyle: scrollMaskStyle,
+    } = useBottomFollowingScroll(shouldRenderChildren, children);
 
     return (
       <CollapsibleContent
@@ -551,22 +453,19 @@ export const ReasoningContent = memo(
               ref={scrollRef}
               className={cn(
                 "max-h-60 space-y-2 overflow-auto text-ui-base text-foreground-subtlest",
-                // CUA Group already draws the parent boundary; nested guides/indent on child thoughts would duplicate the hierarchy.
+                // CUA Group 已提供清晰的父级边界；子思考继续显示左导线与缩进会形成重复层级。
                 variant === "default" && "ml-2 border-border border-l pl-3.5",
               )}
               data-reasoning-scroll-mask={scrollMaskData}
               onScroll={handleScroll}
               style={scrollMaskStyle}
             >
-              {/* The thought block used to mount Radix content on open with forceMount:
-                  the first frame was already open, so the height animation never ran from
-                  closed and it looked like a jump. Match the tool detail: CollapsibleContent
-                  owns presence/height only, heavy content unmounts on a delay; spacing lives
-                  inside the animated content so the parent's gap/padding removal cannot
-                  jolt the last frame.
-                  Perf: thought bodies get very long and stream in; rendering them through
-                  MessageResponse/Streamdown re-runs Markdown parsing and plugins per chunk,
-                  degrading with length. Render plain text, preserving newlines. */}
+              {/* 思考块之前打开时把 Radix content 一起按需挂载并强制 forceMount，
+                  content 首帧已经是 open 状态，高度动画来不及从 closed 状态过渡，看起来像突然展开。
+                  这里和工具详情保持一致：CollapsibleContent 只负责 Presence/高度动画，重内容单独延迟卸载；
+                  间距放在动画内容内部，避免 closed 动画结束时父级 gap/padding 被移除造成末帧跳动。
+                  性能修复：thought 内容可能非常长且会流式追加，展开后如果继续走 MessageResponse/Streamdown，
+                  每次 chunk 都会重跑 Markdown 解析和插件渲染，字数越多越卡；这里按纯文本展示并保留换行。 */}
               <div
                 ref={contentRef}
                 className="min-w-0 whitespace-pre-wrap break-words text-foreground-subtlest"

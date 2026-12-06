@@ -1,5 +1,5 @@
 import { CodingPlanEntryButton } from "@/settings/CodingPlanEntryButton.js";
-import { Loader2Icon, RocketIcon } from "lucide-react";
+import { LoaderCircle, RocketIcon } from "lucide-react";
 import type { UsageEntitlementSnapshot, UsageQuotaLimit } from "@zcode/shared";
 import { cn } from "@/components/lib/utils.js";
 import {
@@ -14,10 +14,10 @@ import { formatQuotaModelDisplayName } from "@/settings/model-provider-section/q
 
 export interface ChatStartPlanBalanceConfig {
   loading: boolean;
-  /** Silent access refresh on context-panel hover-expand (semantics of Coding Plan's onAccess). */
+  /** hover 打开 context 面板时发起的静默 access 刷新（与 Coding Plan 段 onAccess 语义一致）。 */
   onAccess?: () => Promise<void> | void;
   onUpgradeClick?: () => void;
-  /** In-flight hover-refresh promise; silent refreshes never set entitlement.loading, spinners follow this. */
+  /** hover 触发的本次刷新 promise 进行中；静默刷新不置 entitlement.loading，spinner 需要跟随它。 */
   refreshing?: boolean;
   snapshot: UsageEntitlementSnapshot | null;
 }
@@ -75,9 +75,9 @@ export function hasChatStartPlanBalance(config: ChatStartPlanBalanceConfig | und
   return (
     config.loading ||
     getVisibleStartPlanLimits(config.snapshot).length > 0 ||
-    // Start Plan and Coding Plan connect exclusively; a hover-refresh bound to Coding Plan config alone
-    // leaves Start Plan no first-request entry while no cached snapshot renders (trigger hidden).
-    // Treat onAccess presence as refreshable and keep the trigger (as in hasChatCodingPlanUsageRemaining).
+    // Start Plan 与 Coding Plan 连接方式互斥，hover 刷新入口不能只挂在 Coding Plan
+    // 配置上；首次无缓存快照时本段（含触发器）不渲染，用户没有 hover 入口发起第一次余额请求。
+    // onAccess 存在即视为可按需刷新，保留触发器（对齐 hasChatCodingPlanUsageRemaining 的兜底）。
     Boolean(config.onAccess)
   );
 }
@@ -86,8 +86,8 @@ function ChatStartPlanBalanceMeter({ limit, locale }: { limit: UsageQuotaLimit; 
   const total = resolveLimitTotal(limit);
   const remaining = resolveLimitRemaining(limit);
   const remainingRatio = total > 0 ? Math.max(0, Math.min(1, remaining / total)) : 0;
-  // Bucket refresh time comes only from that bucket's expires_at (nextResetTime); no plan renewTime or
-  // global-aggregate fallback, or multi-plan setups copy one timestamp into every bucket.
+  // 桶刷新时间只来自本桶 expires_at（nextResetTime）；不再用套餐级 renewTime
+  // 或全局聚合时间兜底，否则多套餐下会把同一时间复制进每个桶。
   const renewTime = formatStartPlanBucketResetTime(locale, limit.nextResetTime);
 
   return (
@@ -102,8 +102,8 @@ function ChatStartPlanBalanceMeter({ limit, locale }: { limit: UsageQuotaLimit; 
         </div>
       </div>
       <div className="h-1.5 overflow-hidden rounded-full bg-surface-hover">
-        {/* Fix: align with the Coding Plan bar; width eases to the new value after the silent refresh
-            instead of snapping invisibly; motion-reduce fallback kept. */}
+        {/* 修复原因：与 Coding Plan 额度条对齐，hover 静默刷新返回后宽度平滑过渡到新值，
+            原先瞬间跳变导致"已刷新"完全无感；同时保留 motion-reduce 无障碍降级。 */}
         <div
           className="h-full rounded-full bg-success transition-[width] duration-500 ease-out motion-reduce:transition-none"
           style={{ width: `${remainingRatio * 100}%` }}
@@ -140,9 +140,9 @@ export function ChatStartPlanBalancePanel({
             {intl.formatMessage({ id: "settings.modelProvider.startPlan.balance.title" })}
           </span>
           {config.loading || config.refreshing === true ? (
-            // A cached-snapshot silent refresh never sets entitlement.loading; the spinner also
-            // follows the hover promise (refreshing), same as the Coding Plan section.
-            <Loader2Icon className="size-3.5 shrink-0 animate-spin text-foreground-subtle" />
+            // 静默 access 刷新有缓存快照时不会把 entitlement.loading 置 true，
+            // spinner 还要跟随 hover 触发的本次 promise（refreshing），与 Coding Plan 段语义一致。
+            <LoaderCircle className="size-3.5 shrink-0 animate-spin text-foreground-subtle" />
           ) : null}
         </div>
         {config.onUpgradeClick ? (

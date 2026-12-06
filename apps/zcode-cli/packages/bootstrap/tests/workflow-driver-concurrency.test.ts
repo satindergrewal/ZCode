@@ -6,7 +6,7 @@
  *   - 模型侧错误的收容（apps/zcode-cli/packages/dynamic-workflow/docs/execution-engine.md）：确定性错误 → stopRun(ProviderStop)；
  *     context_exceeded → ContextLimit；瞬态 → 退避后续跑；非模型错误 → DriverError；
  *   - run 级 stall 时钟（决策 4）：20 分钟无一次成功 → runStalled 恰好一次；
- *   - 端口缺席即 runtimeFactory 不收 admission、driver 无 acquireSlot。
+ *   - 端口缺席即 runtimeFactory 不收 admission。
  * 用最小 stub runtime（可控 executeTurn + 可注入会话事件），不跑真模型。
  */
 
@@ -59,6 +59,7 @@ function stubRuntime(executeTurn: () => Promise<unknown>) {
       };
     },
     getModelRef: () => MODEL,
+    close: async () => {},
     closeBrowserSession: async () => {},
     /** 执行器在 handler 之前发的 ToolCallStarted（带解析后的副作用能力）。 */
     emitToolStarted(flags: Record<string, unknown>, sessionId = sessionIdOfRuntime) {
@@ -438,12 +439,11 @@ describe("workflow driver — per-actor 准入（§4，决策 34/36）", () => {
     await expect(pending).rejects.toThrow("cancelled");
   });
 
-  it("端口缺席：runtimeFactory 不收 admission，driver 无 acquireSlot，不订阅", async () => {
+  it("端口缺席：runtimeFactory 不收 admission", async () => {
     const runtime = stubRuntime(() => new Promise(() => {}));
     const { driver, factoryInputs } = makeDriver({ runtime });
     await driver.createActorSession(ACTOR, {});
     expect(factoryInputs).toEqual([{}]);
-    expect((driver as { acquireSlot?: unknown }).acquireSlot).toBeUndefined();
   });
 });
 

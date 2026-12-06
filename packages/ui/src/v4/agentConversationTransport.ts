@@ -1,10 +1,11 @@
+import type { SessionLifecycleSnapshot } from "@zcode/shared";
 import { sendWithConversationDelayE2E } from "@/v4/conversationTransportDelayE2E.js";
-import { getLocalTtftObserver } from "@/v4/telemetry/localTtftObserver.js";
+import { getLocalTtftObserver } from "@/v4/telemetry/local-ttft/contract.js";
 import { calibrateLocalTtftClock, localTtftNow } from "@zcode/shared";
-/* oxlint-disable eslint(max-lines) - the transport keeps upload, chunked reads, and runtime lifecycle inside one host boundary. */
-// Desktop/host implementation of ConversationTransport: bridges to the IZCodeAgentService v4 forwarding surface
-// (dependency-injection principle - the data layer never knows host details;
-// a web direct-ws-relay deployment just swaps the implementation).
+/* oxlint-disable eslint(max-lines) -- transport 将上传、分块读取和 runtime 生命周期保持在同一 host 边界。 */
+// ConversationTransport 的 desktop/host 实现：桥到 IZCodeAgentService 的 v4 转发面
+// （依赖注入原则——数据层不感知 host 细节，
+// web 直连 ws relay 时换一个实现即可）。
 import type { IZCodeAgentService } from "@zcode/services";
 import {
   conversationTopicFrameSchema,
@@ -47,7 +48,7 @@ import {
 export interface AgentConversationTransportTarget {
   workspacePath: string;
   workspaceIdentity?: string;
-  /** Desktop local media protocol URL; Web/remote get none and keep chunked reads. */
+  /** Desktop 本地媒体协议 URL；Web/remote 不注入，因此保持分片读取。 */
   createLocalMediaPreviewUrl?: (path: string) => string;
 }
 
@@ -77,6 +78,8 @@ type ConversationV4AgentService = Pick<
   | "attachmentAbortV4"
   | "attachmentPreviewSourceV4"
   | "attachmentReadV4"
+  | "getSessionLifecycle"
+  | "onDynamicSessionLifecycle"
   | "onDynamicConversationFrame"
   | "onDynamicLocalTtftFacts"
   | "onAgentRuntimeRestarted"
@@ -84,8 +87,8 @@ type ConversationV4AgentService = Pick<
   Partial<Pick<IZCodeAgentService, "onAgentRuntimeLifecycle">>;
 
 /**
- * The v4 conversation transport surface over one host connection (= one workspace).
- * connectionId is filled in host-side; this layer only handles workspace targeting and the frame-listener lifecycle.
+ * 一条 host 连接（= 一个 workspace）上的 v4 conversation 传输面。
+ * connectionId 由 host 侧补齐；这里只负责 workspace 定位与帧监听生命周期。
  */
 export function createAgentConversationTransport(
   agentService: ConversationV4AgentService,
@@ -146,8 +149,8 @@ export function createAgentConversationTransport(
       try {
         if (!target.workspaceIdentity?.trim()) {
           getLocalTtftObserver()?.receive(target.workspacePath, frame, deliveryKind);
-          // Bug cause: calibration was only refreshed as a side effect of ensureHandshake; while queued/slow sends waited with no transport calls,
-          // the first output saw a calibration older than 60s and the cross-process phase was dropped entirely. Refresh expiry on every content frame.
+          // Bug 原因：校准只在 ensureHandshake 顺带刷新，排队/慢发送等待期间没有传输调用，
+          // 首输出时校准已超过 60 秒有效期，跨进程阶段被整体丢弃。内容帧到达即刷新过期校准。
           calibrate();
         }
       } catch (error) {
@@ -168,11 +171,86 @@ export function createAgentConversationTransport(
   let runtimeRestartUpstream: { dispose(): void } | null = null;
   let runtimeLifecycleUpstream: { dispose(): void } | null = null;
   let runtimeGeneration = 0;
+  const sessionGenerations = new Map<string, number>();
+  const sessionLifecycleListeners = new Set<(snapshot: SessionLifecycleSnapshot) => void>();
+  let sessionLifecycleUpstream: { dispose(): void } | null = null;
   const targetWorkspaceKey = target.workspaceIdentity?.trim() || target.workspacePath;
   const lifecycleContext = {
     workspaceKey: targetWorkspaceKey,
     workspacePath: target.workspacePath,
     ...(target.workspaceIdentity ? { workspaceIdentity: target.workspaceIdentity } : {}),
+  };
+
+  // Bug 原因：上游回调若创建在 onX(listener) 内，会与退订闭包共享作用域，
+  // Set.delete 后仍保留首个 listener 及其已关闭 store。上游创建只捕获 transport 本身。
+  const attachSessionLifecycleUpstream = () => {
+    sessionLifecycleUpstream ??= agentService.onDynamicSessionLifecycle(workspace)((snapshot) => {
+      if (snapshot.state === "stopping") {
+        const topic = `conversation/${snapshot.sessionId}`;
+        sessionGenerations.set(topic, (sessionGenerations.get(topic) ?? 0) + 1);
+        for (const [id, subscriptionTopic] of topicBySubscriptionId) {
+          if (subscriptionTopic !== topic) continue;
+          barrier.forget(id);
+          decoder.discard(topic, id);
+          topicBySubscriptionId.delete(id);
+        }
+      }
+      for (const callback of sessionLifecycleListeners) callback(snapshot);
+    });
+  };
+  const attachFrameUpstream = () => {
+    if (!upstream) {
+      if (!target.workspaceIdentity?.trim())
+        ttftUpstream = agentService.onDynamicLocalTtftFacts?.(workspace)((facts) => {
+          try {
+            getLocalTtftObserver()?.checkpoint(target.workspacePath, facts);
+            // CLI 在 admitted/execution/各准备阶段都会发检查点：排队输入开始执行时
+            // 就能在首输出前拿到 60 秒内的新校准，不需要额外定时器或协议。
+            calibrate();
+          } catch (error) {
+            logger.debug("[local-ttft] checkpoint failed", { error });
+          }
+        });
+      upstream = agentService.onDynamicConversationFrame(workspace)((frame) =>
+        barrier.accept(frame),
+      );
+      logger.lifecycle.info("v4 conversation frame upstream attached", {
+        ...lifecycleContext,
+        event: "v4.conversation.frames.upstream_attached",
+        listenerCount: listeners.size,
+        module: "ui.v4.conversation_transport",
+        runtimeGeneration,
+        status: "completed",
+      });
+    }
+  };
+  const attachRuntimeRestartUpstream = () => {
+    runtimeRestartUpstream ??= agentService.onAgentRuntimeRestarted((event) => {
+      if (event.workspaceKey !== targetWorkspaceKey) return;
+      if (!target.workspaceIdentity?.trim())
+        getLocalTtftObserver()?.interrupt(target.workspacePath);
+      runtimeGeneration += 1;
+      // runtime generation 可复用 subId/ordinal；ownership 与 assembler 必须原子失效。
+      barrier.clear();
+      decoder.clear();
+      topicBySubscriptionId.clear();
+      for (const restartListener of runtimeRestartListeners) restartListener("runtimeRestart");
+    });
+  };
+  const attachRuntimeLifecycleUpstream = () => {
+    runtimeLifecycleUpstream ??=
+      agentService.onAgentRuntimeLifecycle?.((event) => {
+        if (event.workspaceKey !== targetWorkspaceKey) return;
+        if (event.state === "unavailable" && !target.workspaceIdentity?.trim())
+          getLocalTtftObserver()?.interrupt(target.workspacePath);
+        // 只转发、不动 runtimeGeneration/barrier/decoder/topicBySubscriptionId：那是
+        // onRuntimeRestart 的语义（新 runtime 已存在、可安全重订阅）。unavailable 时
+        // 旧 CLI 已死不会再有帧到达，而提前递增 generation 会让随后 restart 的
+        // ownership 判定错位。available 与 restart 同刻到达，清理由那一路完成。
+        for (const lifecycleListener of runtimeLifecycleListeners) {
+          lifecycleListener(event.state);
+        }
+      }) ?? null;
   };
 
   const decodeBase64Chunk = (value: string): Uint8Array => {
@@ -184,6 +262,20 @@ export function createAgentConversationTransport(
     return bytes;
   };
   return {
+    getSessionLifecycle(sessionId) {
+      return agentService.getSessionLifecycle({ ...workspace, sessionId });
+    },
+    onSessionLifecycle(listener) {
+      sessionLifecycleListeners.add(listener);
+      attachSessionLifecycleUpstream();
+      return () => {
+        sessionLifecycleListeners.delete(listener);
+        if (sessionLifecycleListeners.size === 0) {
+          sessionLifecycleUpstream?.dispose();
+          sessionLifecycleUpstream = null;
+        }
+      };
+    },
     async subscribe(params: SubscribeParams): Promise<V4ConversationSubscribeResult> {
       const sessionId = parseConversationTopic(params.topic);
       if (!sessionId) {
@@ -204,15 +296,22 @@ export function createAgentConversationTransport(
         await ensureHandshake();
         pending = barrier.begin(params.topic);
         const subscribeRuntimeGeneration = runtimeGeneration;
+        const subscribeSessionGeneration = sessionGenerations.get(params.topic) ?? 0;
         const result = await agentService.subscribeConversationV4({
           ...workspace,
           sessionId,
           ...(params.base ? { base: params.base } : {}),
           ...(params.visibility ? { visibility: params.visibility } : {}),
+          ...(params.retryInitialization
+            ? { retryInitialization: params.retryInitialization }
+            : {}),
         });
-        if (subscribeRuntimeGeneration !== runtimeGeneration) {
-          // A late ACK from the old runtime may reuse the new runtime subId; here we may only
-          // drop the local pending entry, never blindly unsubscribe the same-name subscription on the new runtime.
+        if (
+          subscribeRuntimeGeneration !== runtimeGeneration ||
+          subscribeSessionGeneration !== (sessionGenerations.get(params.topic) ?? 0)
+        ) {
+          // 旧 runtime 的迟到 ACK 可能复用新 runtime 的 subId；此处只能
+          // 丢本地 pending，不能向新 runtime 盲退订同名 subscription。
           barrier.cancel(pending);
           logger.lifecycle.warn("v4 conversation subscription ACK became stale", {
             ...lifecycleContext,
@@ -229,8 +328,8 @@ export function createAgentConversationTransport(
         try {
           barrier.bind(pending, result.ack.subscriptionId);
         } catch (error) {
-          // Once the pre-ACK physical batch goes out of range it is already incomplete: revoke the host
-          // subscription and hand a definite fault to the caller; never return an activatable ACK.
+          // ACK 前 physical batch 一旦越界就已经不完整，必须撤销 host
+          // subscription 并把明确 fault 交给调用方，不能返回一个可 activate 的 ACK。
           try {
             await agentService.unsubscribeConversationV4({
               ...workspace,
@@ -290,8 +389,8 @@ export function createAgentConversationTransport(
       await ensureHandshake();
       const topic = topicBySubscriptionId.get(params.subscriptionId);
       if (!topic) throw new Error("fault.subscription.notOwned");
-      // The decoder fail-closed gate must open before the RPC; assembler ordinal tombstones survive,
-      // so a K+1 recovery arriving in the same read before the Promise continuation is admitted; <=K still drops.
+      // 必须在 RPC 前解开 decoder fail-closed 门；assembler ordinal tombstone 仍保留，
+      // 因此同 read 中早于 Promise continuation 到达的 K+1 recovery 可进入，<=K 仍丢。
       decoder.recover(topic, params.subscriptionId);
       return agentService.resyncConversationV4({
         ...workspace,
@@ -301,7 +400,7 @@ export function createAgentConversationTransport(
       });
     },
     async unsubscribe(subscriptionId: string): Promise<void> {
-      // Local ownership releases first; once the old service proxy handshake/RPC has failed, no more frames may be forwarded.
+      // 本地 ownership 先释放；旧 service proxy 的 handshake/RPC 已失败时也不能继续投帧。
       const startedAt = Date.now();
       barrier.forget(subscriptionId);
       const subscriptionTopic = topicBySubscriptionId.get(subscriptionId);
@@ -347,22 +446,34 @@ export function createAgentConversationTransport(
         throw error;
       }
     },
-    async sendCommand(envelope: CommandEnvelope): Promise<CommandAck> {
+    async sendCommand(
+      envelope: CommandEnvelope,
+      context?: { projectId?: string | null },
+    ): Promise<CommandAck> {
       const hello = await ensureHandshake();
       const payload = envelope.payload as {
         planEnabled?: boolean;
         config?: { planEnabled?: boolean };
         firstInput?: { planEnabled?: boolean };
+        genUiContext?: unknown[];
       };
-      // Old hosts strip unknown fields; yolo + Plan must not be mis-sent as full-access execution.
+      // 旧 Host 会剥掉未知字段；不能把 yolo + Plan 错发成完全访问执行。
       if (
         hello.capabilities.independentPlanState !== true &&
         (payload.planEnabled || payload.config?.planEnabled || payload.firstInput?.planEnabled)
       ) {
         throw new Error("proto.independentPlanUnsupported");
       }
+      // 旧 Host 可能先剥掉未知字段，执行端检查无法找回已丢失的状态。
+      if (
+        envelope.type === "sendText" &&
+        payload.genUiContext?.length &&
+        hello.capabilities.genUiContext !== true
+      ) {
+        throw new Error("proto.genUiContextUnsupported");
+      }
       return sendWithConversationDelayE2E(envelope, () =>
-        agentService.sendConversationCommandV4({ ...workspace, envelope }),
+        agentService.sendConversationCommandV4({ ...workspace, ...context, envelope }),
       );
     },
     async queryCommands(params: CommandsQueryParams): Promise<CommandsQueryResult> {
@@ -388,7 +499,7 @@ export function createAgentConversationTransport(
         sessionId: params.sessionId,
       });
     },
-    // The two read-only dwf journal queries live in agentConversationTransportWorkflowRuns.ts (max-lines boundary).
+    // dwf journal 的两个只读查询拆在 agentConversationTransportWorkflowRuns.ts（max-lines 边界）。
     ...createWorkflowRunTransportMethods({ agentService, ensureHandshake, workspace }),
     async fileChanges(
       params: V4ConversationFileChangesParams,
@@ -450,7 +561,7 @@ export function createAgentConversationTransport(
 
       for (let chunkIndex = 0; ; chunkIndex += 1) {
         params.signal?.throwIfAborted();
-        // Sent-video reads previously reused the upload-transaction 64-chunk cap, breaking previews above 20MiB.
+        // 已发送视频读取曾误用上传事务的 64-chunk 上限，导致 20MiB 以上视频无法预览。
         if (chunkIndex >= PROTOCOL_V4_LIMITS.attachmentPreviewMaxChunks) {
           throw new Error("fault.attachment.previewTooManyChunks");
         }
@@ -465,8 +576,8 @@ export function createAgentConversationTransport(
           offset,
           limit: PROTOCOL_V4_LIMITS.attachmentChunkMaxBytes,
         });
-        // The legacy request-id guard only ignored late results; after the dialog closed it kept pulling
-        // up to 30MiB of video. The high-level read owns cancellation and stops as soon as each in-flight chunk returns.
+        // 旧的 request-id 保护只会忽略晚到结果，Dialog 关闭后仍会继续拉取
+        // 最多 30MiB 视频。高层读取拥有取消语义，在每个在途 chunk 返回后立即停住。
         params.signal?.throwIfAborted();
         totalBytes ??= result.totalBytes;
         mediaType ??= result.mediaType;
@@ -531,30 +642,7 @@ export function createAgentConversationTransport(
       ) => void,
     ): () => void {
       listeners.add(listener);
-      if (!upstream) {
-        if (!target.workspaceIdentity?.trim())
-          ttftUpstream = agentService.onDynamicLocalTtftFacts?.(workspace)((facts) => {
-            try {
-              getLocalTtftObserver()?.checkpoint(target.workspacePath, facts);
-              // The CLI emits checkpoints across admitted/execution/preparation stages: when queued input starts running,
-              // the first output already has a fresh <60s calibration - no extra timer or protocol.
-              calibrate();
-            } catch (error) {
-              logger.debug("[local-ttft] checkpoint failed", { error });
-            }
-          });
-        upstream = agentService.onDynamicConversationFrame(workspace)((frame) =>
-          barrier.accept(frame),
-        );
-        logger.lifecycle.info("v4 conversation frame upstream attached", {
-          ...lifecycleContext,
-          event: "v4.conversation.frames.upstream_attached",
-          listenerCount: listeners.size,
-          module: "ui.v4.conversation_transport",
-          runtimeGeneration,
-          status: "completed",
-        });
-      }
+      attachFrameUpstream();
       return () => {
         listeners.delete(listener);
         if (listeners.size === 0) {
@@ -579,17 +667,7 @@ export function createAgentConversationTransport(
     },
     onRuntimeRestart(listener) {
       runtimeRestartListeners.add(listener);
-      runtimeRestartUpstream ??= agentService.onAgentRuntimeRestarted((event) => {
-        if (event.workspaceKey !== targetWorkspaceKey) return;
-        if (!target.workspaceIdentity?.trim())
-          getLocalTtftObserver()?.interrupt(target.workspacePath);
-        runtimeGeneration += 1;
-        // Runtime generations may reuse subIds/ordinals; ownership and the assembler must invalidate atomically.
-        barrier.clear();
-        decoder.clear();
-        topicBySubscriptionId.clear();
-        for (const restartListener of runtimeRestartListeners) restartListener("runtimeRestart");
-      });
+      attachRuntimeRestartUpstream();
       return () => {
         runtimeRestartListeners.delete(listener);
         if (runtimeRestartListeners.size === 0) {
@@ -602,19 +680,7 @@ export function createAgentConversationTransport(
       ? {
           onRuntimeLifecycle(listener: (state: "available" | "unavailable") => void) {
             runtimeLifecycleListeners.add(listener);
-            runtimeLifecycleUpstream ??=
-              agentService.onAgentRuntimeLifecycle?.((event) => {
-                if (event.workspaceKey !== targetWorkspaceKey) return;
-                if (event.state === "unavailable" && !target.workspaceIdentity?.trim())
-                  getLocalTtftObserver()?.interrupt(target.workspacePath);
-                // Forward only; do not touch runtimeGeneration/barrier/decoder/topicBySubscriptionId: that is
-                // onRuntimeRestart semantics (new runtime exists, safe to re-subscribe). On unavailable the
-                // old CLI is dead and no frames come; incrementing generation early would misalign the
-                // ownership check of the subsequent restart. Cleanup is owned by that path alone.
-                for (const lifecycleListener of runtimeLifecycleListeners) {
-                  lifecycleListener(event.state);
-                }
-              }) ?? null;
+            attachRuntimeLifecycleUpstream();
             return () => {
               runtimeLifecycleListeners.delete(listener);
               if (runtimeLifecycleListeners.size === 0) {

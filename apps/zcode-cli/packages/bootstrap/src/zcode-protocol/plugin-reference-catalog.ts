@@ -1,6 +1,6 @@
-// Protocol handler for the plugin conversation-reference catalog.
-// Separate from plugins.ts (install/marketplace/enable management): this query is the read-only projection for the session/draft Picker,
-// and plugins.ts is near the max-lines gate.
+// Plugin 对话引用 catalog 的协议 handler。
+// 与 plugins.ts（安装/市场/启停等管理面）分文件：本查询是会话/草稿 Picker 的只读投影，
+// 且 plugins.ts 已接近 max-lines 门禁。
 import {
   ZCODE_OFFICIAL_PLUGIN_MARKETPLACE_ID,
   zcodeProtocolNotifications,
@@ -17,6 +17,7 @@ import {
   enrichCachedClaudeMarketplaceIconsForOverview,
   getZCodePluginsOverview,
   resolveZCodePlugins,
+  type ResolveZCodePluginsOptions,
   updateZCodePluginMarketplace,
 } from "../plugins.js";
 import {
@@ -25,9 +26,9 @@ import {
   type ZCodeProtocolAgentServerContext,
 } from "./server-types.js";
 
-// Picker authority: with a sessionId -> the identity catalog frozen at that session's creation (session-owned);
-// without -> the workspace's current catalog (new drafts). A missing session fails closed as a protocol error;
-// never silently fall back to workspace authority -- the two authorities must not blur.
+// Picker 权威：带 sessionId → 该 Session 创建时冻结的 identity catalog（session-owned）；
+// 不带 → workspace 当前 catalog（新建草稿）。session 不存在时按协议错误 fail closed，
+// 禁止静默回退 workspace authority——否则草稿/会话两种权威会被混淆。
 export async function getPluginReferenceCatalog(
   context: ZCodeProtocolAgentServerContext,
   rawParams: unknown,
@@ -36,9 +37,12 @@ export async function getPluginReferenceCatalog(
   const params = parseParams(zcodePluginsReferenceCatalogParamsSchema, rawParams);
   if (params.sessionId) {
     const record = requireSession(context, params.sessionId);
-    const displayByPluginId = resolveReferenceListingDisplayByPluginId(
-      params.workspace.workspacePath,
-    );
+    const displayByPluginId = await resolveReferenceListingDisplayByPluginId({
+      ...params.workspace,
+      workingDirectory: params.workspace.workspacePath,
+      pluginPreparation: context.deps?.pluginPreparation,
+      pluginDiscovery: context.deps?.pluginDiscovery,
+    });
     return {
       authority: "session",
       plugins: record.app
@@ -46,12 +50,19 @@ export async function getPluginReferenceCatalog(
         .plugins.map((entry) => toReferenceCatalogEntry(entry, displayByPluginId, includeCategory)),
     };
   }
-  const outcome = resolveZCodePlugins({
+  const outcome = await resolveZCodePlugins({
+    pluginPreparation: context.deps?.pluginPreparation,
+    pluginDiscovery: context.deps?.pluginDiscovery,
+    workspaceIdentity: params.workspace.workspaceIdentity,
+    remoteSessionId: params.workspace.remoteSessionId,
     workingDirectory: params.workspace.workspacePath,
   });
-  const displayByPluginId = resolveReferenceListingDisplayByPluginId(
-    params.workspace.workspacePath,
-  );
+  const displayByPluginId = await resolveReferenceListingDisplayByPluginId({
+    ...params.workspace,
+    workingDirectory: params.workspace.workspacePath,
+    pluginPreparation: context.deps?.pluginPreparation,
+    pluginDiscovery: context.deps?.pluginDiscovery,
+  });
   return {
     authority: "workspace",
     plugins: buildPluginReferenceCatalog(outcome.plugins).plugins.map((entry) =>
@@ -63,7 +74,7 @@ export async function getPluginReferenceCatalog(
 const SUGGESTED_PLUGIN_MARKETPLACE = ZCODE_OFFICIAL_PLUGIN_MARKETPLACE_ID;
 const SUGGESTED_PLUGIN_MARKETPLACE_REFRESH_TIMEOUT_MS = 10_000;
 
-/** Pre-install trusted resolution for suggested prompts; missing requires an official-catalog refresh first, and failure forbids stale-snapshot installs. */
+/** 推荐 Prompt 的安装前可信解析；missing 必须先刷新官方目录，失败时禁止旧快照安装。 */
 export async function resolveSuggestedPluginReference(
   context: ZCodeProtocolAgentServerContext,
   rawParams: unknown,
@@ -93,27 +104,39 @@ export async function resolveSuggestedPluginReference(
   ) {
     return unavailable(
       "plugin_suggested_reference_untrusted_source",
-      "The suggested plugin is not from the trusted official zcode-plugins-official source",
+      "推荐插件不是受信任的官方 zcode-plugins-official 来源",
     );
   }
 
   const workingDirectory = params.workspace.workspacePath;
-  const readState = () => {
-    const outcome = resolveZCodePlugins({ logger: context.logger, workingDirectory });
+  const readState = async () => {
+    const outcome = await resolveZCodePlugins({
+      logger: context.logger,
+      workingDirectory,
+      pluginPreparation: context.deps?.pluginPreparation,
+      pluginDiscovery: context.deps?.pluginDiscovery,
+      workspaceIdentity: params.workspace.workspaceIdentity,
+      remoteSessionId: params.workspace.remoteSessionId,
+    });
     const entry = buildPluginReferenceCatalog(outcome.plugins).plugins.find(
       (candidate) => candidate.pluginId === stableId,
     );
     return { outcome, entry };
   };
   let displayByPluginId: Map<string, PluginReferenceListingDisplay> | undefined;
-  const resolveIcon = () => {
-    // Icons come only from the official listing cached by the target Host, returned once with the trusted resolution; the UI no longer reads
-    // the workspace referenceCatalog for them. overview never waits on the network; missing icons degrade to none.
-    displayByPluginId ??= resolveReferenceListingDisplayByPluginId(workingDirectory);
+  const resolveIcon = async () => {
+    // 图标只来自目标 Host 已缓存的官方 listing，并随可信解析一次返回；UI 不再为它读取
+    // workspace referenceCatalog。overview 不等待网络，缺失时按无图标降级。
+    displayByPluginId ??= await resolveReferenceListingDisplayByPluginId({
+      ...params.workspace,
+      workingDirectory,
+      pluginPreparation: context.deps?.pluginPreparation,
+      pluginDiscovery: context.deps?.pluginDiscovery,
+    });
     return displayByPluginId.get(stableId)?.icon;
   };
-  const toResult = (entry: PluginReferenceCatalogEntry) => {
-    const icon = resolveIcon();
+  const toResult = async (entry: PluginReferenceCatalogEntry) => {
+    const icon = await resolveIcon();
     return {
       stableId,
       status: (entry.conflictingPluginIds.length > 0
@@ -130,18 +153,18 @@ export async function resolveSuggestedPluginReference(
           ? [
               diagnostic(
                 "plugin_suggested_reference_conflict",
-                "The suggested plugin has a name conflict; it cannot be auto-installed or referenced",
+                "推荐插件存在同名冲突，不能自动安装或引用",
               ),
             ]
           : [],
     };
   };
 
-  const initial = readState();
+  const initial = await readState();
   if (initial.entry) return toResult(initial.entry);
 
-  // The legacy flow returned missing results only after the official Marketplace refresh finished -- no feedback
-  // while waiting, so clicks looked dead. After the first local miss-check, mark that same operation loading immediately.
+  // 旧流程只有官方 Marketplace 刷新完成后才把 missing 结果返回 UI，网络等待期间
+  // 没有任何反馈，用户会误以为点击未生效。首次本地检查缺失后先通知同一 operation 进入 loading。
   context.notify({
     method: zcodeProtocolNotifications.pluginOperationProgress,
     params: { operationId: params.operationId, state: "refreshing" },
@@ -161,18 +184,17 @@ export async function resolveSuggestedPluginReference(
       workingDirectory,
     });
     const refreshTimeoutRequest = new Promise<never>((_, reject) => {
-      // A refresh timeout must abort the underlying network/process; ending only the protocol wait lets the old operation keep rewriting catalog snapshots.
+      // 刷新超时必须中止底层网络/进程；仅结束协议等待会让旧 operation 继续改写目录快照。
       refreshTimeout = setTimeout(() => {
         refreshTimedOut = true;
-        const timeoutError = new Error("Timed out refreshing zcode-plugins-official (10000 ms)");
+        const timeoutError = new Error("刷新 zcode-plugins-official 超时（10000 ms）");
         timeoutError.name = "TimeoutError";
         refreshController.abort(timeoutError);
         reject(timeoutError);
       }, SUGGESTED_PLUGIN_MARKETPLACE_REFRESH_TIMEOUT_MS);
     });
     const refreshed = await Promise.race([refreshRequest, refreshTimeoutRequest]);
-    if (signal?.aborted)
-      return unavailable("plugin_operation_cancelled", "The plugin operation was cancelled");
+    if (signal?.aborted) return unavailable("plugin_operation_cancelled", "插件操作已取消");
     const failure = refreshed.diagnostics.find(
       (item) => item.pluginId === SUGGESTED_PLUGIN_MARKETPLACE,
     );
@@ -185,7 +207,7 @@ export async function resolveSuggestedPluginReference(
       );
     }
     if (signal?.aborted) {
-      return unavailable("plugin_operation_cancelled", "The plugin operation was cancelled");
+      return unavailable("plugin_operation_cancelled", "插件操作已取消");
     }
     return unavailable(
       "marketplace_refresh_failed",
@@ -196,19 +218,23 @@ export async function resolveSuggestedPluginReference(
     signal?.removeEventListener("abort", abortRefresh);
   }
 
-  const afterRefresh = readState();
+  const afterRefresh = await readState();
   if (afterRefresh.entry) return toResult(afterRefresh.entry);
-  const overview = getZCodePluginsOverview({ logger: context.logger, workingDirectory });
+  const overview = await getZCodePluginsOverview({
+    logger: context.logger,
+    workingDirectory,
+    pluginPreparation: context.deps?.pluginPreparation,
+    pluginDiscovery: context.deps?.pluginDiscovery,
+    workspaceIdentity: params.workspace.workspaceIdentity,
+    remoteSessionId: params.workspace.remoteSessionId,
+  });
   const candidate = overview.availablePlugins.find((item) => item.id === stableId);
   if (
     !candidate ||
     candidate.name !== pluginName ||
     candidate.marketplace !== SUGGESTED_PLUGIN_MARKETPLACE
   ) {
-    return unavailable(
-      "plugin_suggested_reference_not_listed",
-      "Plugin not found in the refreshed official catalog",
-    );
+    return unavailable("plugin_suggested_reference_not_listed", "刷新后的官方目录中未找到该插件");
   }
   const icon = candidate.listing?.icon?.trim();
   return {
@@ -224,11 +250,11 @@ export async function resolveSuggestedPluginReference(
 }
 
 /**
- * icon/displayName(I18n) are mutable display projections of the target Host's Marketplace listing, not part of the frozen
- * session identity. Root cause: the store listing is the source of truth for icon/localized display names; plugin
- * manifest/runtime metadata does not carry them. workingDirectory only locates data along existing Host/config
- * boundaries; the join here is by stable ID, for Picker/chip display and search only --
- * reminders still consume only the core identity catalog.
+ * icon/displayName(I18n) 是目标 Host Marketplace listing 的可变展示投影，不属于冻结
+ * Session 身份。根因：商店 listing 才是原始图标/本地化显示名的事实源，plugin
+ * manifest/runtime metadata 不携带它们。workingDirectory 只用于沿既有 Host/config
+ * 边界定位数据；这里按 stable ID join，只用于 Picker/chip 展示与搜索，
+ * reminder 仍只消费 core identity catalog。
  */
 interface PluginReferenceListingDisplay {
   category?: string;
@@ -239,11 +265,11 @@ interface PluginReferenceListingDisplay {
   descriptionI18n?: Record<string, string>;
 }
 
-function resolveReferenceListingDisplayByPluginId(
-  workspacePath: string,
-): Map<string, PluginReferenceListingDisplay> {
-  enrichCachedClaudeMarketplaceIconsForOverview({ workingDirectory: workspacePath });
-  const overview = getZCodePluginsOverview({ workingDirectory: workspacePath });
+async function resolveReferenceListingDisplayByPluginId(
+  options: ResolveZCodePluginsOptions,
+): Promise<Map<string, PluginReferenceListingDisplay>> {
+  enrichCachedClaudeMarketplaceIconsForOverview(options);
+  const overview = await getZCodePluginsOverview(options);
   const displayByPluginId = new Map<string, PluginReferenceListingDisplay>();
   for (const plugin of [
     ...overview.availablePlugins,
@@ -271,8 +297,8 @@ function resolveReferenceListingDisplayByPluginId(
   return displayByPluginId;
 }
 
-// The identity/capability projection drops rootPath (runtime-internal provenance; paths never cross the protocol);
-// icon/displayName(I18n)/description(I18n) are display-only and never change the identifiers-only reminder contract.
+// 身份/能力投影显式丢弃 rootPath（仅 runtime 内部 provenance 用，路径不出协议）；
+// icon/displayName(I18n)/description(I18n) 仅供展示，不改变 identifiers-only reminder 契约。
 function toReferenceCatalogEntry(
   entry: PluginReferenceCatalogEntry,
   displayByPluginId: ReadonlyMap<string, PluginReferenceListingDisplay>,

@@ -11,7 +11,8 @@ import {
   type ReactNode,
   type SVGProps,
 } from "react";
-import { CircleCheck, Loader2, TriangleAlert } from "lucide-react";
+import { CircleCheck, LoaderCircle, TriangleAlert } from "lucide-react";
+import { type ZCodeOffPeakTask } from "@zcode/shared";
 import {
   TID_OFFPEAK_ACTION_CONTINUE,
   TID_OFFPEAK_ACTION_DELETE,
@@ -19,8 +20,7 @@ import {
   TID_OFFPEAK_CARD,
   TID_OFFPEAK_CARD_SESSION,
   TID_OFFPEAK_CARD_MENU,
-  type ZCodeOffPeakTask,
-} from "@zcode/shared";
+} from "@zcode/shared/test-ids";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -139,7 +139,7 @@ const STATUS_ICON: Record<OffPeakStatusIconKind, ComponentType<SVGProps<SVGSVGEl
   moon: AutomationIdleTimeIcon,
   // The design's Paused is a round stop icon; the old double bars read as a media-pause control.
   pause: AutomationPausedIcon,
-  spinner: Loader2,
+  spinner: LoaderCircle,
   success: CircleCheck,
   warning: TriangleAlert,
   stopped: AutomationPausedIcon,

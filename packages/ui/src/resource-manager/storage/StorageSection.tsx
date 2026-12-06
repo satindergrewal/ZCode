@@ -4,7 +4,7 @@
  * bridge); this component only holds UI selection state: the selected disk, opened category
  * details, and pending clean targets.
  */
-import { Loader2, RefreshCw } from "lucide-react";
+import { LoaderCircle, RefreshCw } from "lucide-react";
 import { useCallback, useMemo, useState } from "react";
 import {
   groupStorageRootsByVolume,
@@ -12,11 +12,13 @@ import {
   type StorageCleanResult,
   type StorageManagementBridge,
   type StorageRootId,
+} from "@zcode/shared";
+import {
   TID_RESOURCE_MANAGER_STORAGE_RESCAN,
   TID_RESOURCE_MANAGER_STORAGE_SECTION,
   TID_RESOURCE_MANAGER_STORAGE_STATUS,
   TID_RESOURCE_MANAGER_STORAGE_TOTAL,
-} from "@zcode/shared";
+} from "@zcode/shared/test-ids";
 import { Button } from "@/components/ui/button.js";
 import { toast } from "@/components/ui/toast.js";
 import { useStorageUsage } from "./useStorageUsage.js";
@@ -156,7 +158,7 @@ export function StorageSection({
           data-state={status}
           className="flex items-center gap-1.5 text-ui-caption text-foreground-subtle"
         >
-          {scanning ? <Loader2 className="size-3.5 animate-spin" aria-hidden="true" /> : null}
+          {scanning ? <LoaderCircle className="size-3.5 animate-spin" aria-hidden="true" /> : null}
           {scanning
             ? intl.formatMessage({ id: "resourceManager.storage.scanning" })
             : snapshot?.finishedAt

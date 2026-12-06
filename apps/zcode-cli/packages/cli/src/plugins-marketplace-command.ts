@@ -29,7 +29,7 @@ export async function runMarketplaceCommand(
   const base = baseOptions(deps);
   switch (action) {
     case "add": {
-      // Only one Host-level marketplaces set exists; validate spelling here merely to keep the argument surface consistent.
+      // marketplaces 只有 Host 级一份，这里仅校验拼写以保持参数面一致。
       resolveScope(flags.scope);
       const source = requireOne(rest);
       const summary = await (
@@ -48,7 +48,7 @@ export async function runMarketplaceCommand(
     }
     case "list": {
       if (rest.length > 0) throw new PluginsUsageError();
-      const overview = (await resolveDep(deps, "getPluginsOverview"))(base);
+      const overview = await (await resolveDep(deps, "getPluginsOverview"))(base);
       ctx.stdout.write(
         options.json
           ? formatJson(overview.marketplaces.map(formatMarketplaceJson))

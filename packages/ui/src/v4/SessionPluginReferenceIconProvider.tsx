@@ -29,7 +29,7 @@ function ActiveSessionPluginReferenceIconProvider({
   const catalog = usePluginReferenceCatalog(workspacePath, workspaceIdentity, sessionId, true, {
     dedupeSessionRequest: true,
     preferredRemoteSessionId: remoteSessionId ?? undefined,
-    // Timeline icons are optional garnish; fall back to Cable quietly when the Session is not ready or remote is unavailable.
+    // Timeline 图标是可选展示；Session 尚未就绪或 remote 暂不可用时安静回退 Cable。
     suppressErrorLog: true,
   });
   const iconByPluginId = useMemo(
@@ -37,19 +37,26 @@ function ActiveSessionPluginReferenceIconProvider({
     [catalog.authority, catalog.entries],
   );
   const projection = useMemo(
-    () => (catalog.authority === "session" ? { sessionId, iconByPluginId } : null),
-    [catalog.authority, iconByPluginId, sessionId],
+    () =>
+      catalog.authority === "session"
+        ? {
+            sessionId,
+            iconByPluginId,
+            nameByPluginId: new Map(catalog.entries.map((entry) => [entry.pluginId, entry.name])),
+          }
+        : null,
+    [catalog.authority, catalog.entries, iconByPluginId, sessionId],
   );
 
   return <PluginReferenceIconProvider value={projection}>{children}</PluginReferenceIconProvider>;
 }
 
 /**
- * Lazy Session-authority icon boundary for sent Plugin chips.
+ * 已发送 Plugin chip 的惰性 Session-authority 图标边界。
  *
- * Mounting the catalog hook directly under SessionPane resolves workspace services
- * even when disabled, adding dependencies and requests to every session without plugin references. As a child component,
- * data hooks mount only for messages that actually contain plugin:// once the Session snapshot is ready.
+ * 把 catalog hook 直接挂在 SessionPane 后，即使 disabled 也会先解析
+ * workspace services，导致所有无 Plugin 引用的会话产生额外依赖与请求。拆成子组件后，
+ * 只有确实含 plugin:// 用户消息或 MCP UI 工具卡片且 Session snapshot 就绪时才挂载数据 hook。
  */
 export function SessionPluginReferenceIconBoundary({
   children,

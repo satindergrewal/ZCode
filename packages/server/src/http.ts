@@ -1,8 +1,10 @@
-/* eslint-disable max-lines -- HTTP, WebSocket, and static asset routes are registered together to keep one auth order. */
+/* eslint-disable max-lines -- HTTP、WebSocket 与静态资源路由集中注册，保持同一鉴权顺序。 */
 import { randomUUID } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
-import { basename, extname, relative, resolve, sep } from "node:path";
 import { hostname } from "node:os";
+import { resolveServerOsUser } from "@zcode/shared/node";
+import * as nodePath from "node:path";
+import { basename, extname, resolve } from "node:path";
 import { Hono, type Context } from "hono";
 import { serve } from "@hono/node-server";
 import { createNodeWebSocket } from "@hono/node-ws";
@@ -22,26 +24,25 @@ import {
   ServiceCollection,
   IZCodeAgentService,
   createZCodeAgentConnectionScope,
-  IFileService,
-  IGitService,
-  ISystemService,
-  ITerminalService,
   IBotsService,
   IProviderProvisioningTargetService,
 } from "@zcode/services";
 import {
   botProviders,
   formatLogPrefix,
-  formatZodError,
-  remoteTargetSchema,
+  serverRemoteInfoOutputSchema,
   SERVER_REMOTE_PROTOCOL_VERSION,
   ZCODE_RPC_HOST_CAPABILITY_HEADER,
+  ZCODE_COMPATIBILITY_MANIFEST,
   ZCODE_VERSION,
   type BotProvider,
   type ServerRemoteInfo,
   type ServerRemoteWorkspaceInfo,
 } from "@zcode/shared";
-import { connectRemote, createRemoteBackend, type RemoteConnection } from "./remote/index.js";
+import {
+  SourceServerWorkspaceIdentityChannelServer,
+  type SourceServerWorkspaceIdentityMapper,
+} from "@zcode/services/node";
 import { createHostCapabilityStore } from "./hostCapability.js";
 
 function wrapWebSocket(ws: WebSocket): ISocket {
@@ -90,13 +91,17 @@ function setupChannelServer(
   ws: WebSocket,
   services: ServiceCollection,
   clientMode: "desktop-continuous" | "web-remote-replayable",
+  workspaceIdentityMapper?: SourceServerWorkspaceIdentityMapper,
   resourcePeers?: TopicResourcePeers,
 ) {
   const socket = wrapWebSocket(ws);
   const protocol = new SocketProtocol(socket);
   const rawServer = new ChannelServer(protocol, "server");
-  // Wrap with the logging middleware to record every RPC call uniformly
-  const server = new LoggingChannelServer(rawServer, log);
+  // 用日志中间件包装，统一记录所有 RPC 调用
+  const loggedServer = new LoggingChannelServer(rawServer, log);
+  const server = workspaceIdentityMapper
+    ? new SourceServerWorkspaceIdentityChannelServer(loggedServer, workspaceIdentityMapper)
+    : loggedServer;
   const agentService = services.getOptional(IZCodeAgentService);
   const reverseClient =
     clientMode === "desktop-continuous" && resourcePeers ? new ChannelClient(protocol) : undefined;
@@ -114,16 +119,15 @@ function setupChannelServer(
   if (connectionScope) {
     overrides.set(IZCodeAgentService.channelName, connectionScope.service);
   }
-  // Provisioning carries cross-environment credentials and is for the Desktop
-  // trusted host only; ordinary web remote/replayable clients must not reach the
-  // target-mutation API even if they know the channel name.
+  // Provisioning 携带跨 Environment 凭据，只允许 Desktop trusted host 使用；普通 Web
+  // remote/replayable 客户端即使知道频道名，也不能获得 target 写入接口。
   if (
     clientMode !== "desktop-continuous" &&
     services.getOptional(IProviderProvisioningTargetService)
   ) {
     overrides.set(IProviderProvisioningTargetService.channelName, {
       apply: async () => {
-        throw new Error("Provider Provisioning requires a trusted Desktop Host");
+        throw new Error("Provider Provisioning 仅支持受信 Desktop Host");
       },
     });
   }
@@ -136,16 +140,12 @@ function setupChannelServer(
   });
 }
 
-/** Remote connections created in web mode, keyed by random ID. */
-const remoteConnections = new Map<string, RemoteConnection>();
-
-function generateId(): string {
-  return Math.random().toString(36).slice(2) + Date.now().toString(36);
-}
-
 export interface HttpServerOptions {
   topicResourcePeers?: TopicResourcePeers;
   serverId?: string;
+  virtualProjects?: boolean;
+  migrationFailedPathCount?: number;
+  workspaceIdentityMapper?: SourceServerWorkspaceIdentityMapper;
   name?: string;
   host?: string;
   authRequired?: boolean;
@@ -160,7 +160,7 @@ function readTrimmedEnv(name: string): string | undefined {
   return value ? value : undefined;
 }
 
-function resolveServerId(options: HttpServerOptions): string {
+export function resolveHttpServerId(options: HttpServerOptions = {}): string {
   return (
     options.serverId?.trim() || readTrimmedEnv("ZCODE_SERVER_ID") || hostname() || "zcode-server"
   );
@@ -180,8 +180,8 @@ function resolveServerWorkspaces(options: HttpServerOptions): ServerRemoteWorksp
 }
 
 function createServerInfo(options: HttpServerOptions): ServerRemoteInfo {
-  return {
-    serverId: resolveServerId(options),
+  return serverRemoteInfoOutputSchema.parse({
+    serverId: resolveHttpServerId(options),
     ...(options.name?.trim() || readTrimmedEnv("ZCODE_SERVER_NAME")
       ? { name: options.name?.trim() || readTrimmedEnv("ZCODE_SERVER_NAME") }
       : {}),
@@ -189,12 +189,17 @@ function createServerInfo(options: HttpServerOptions): ServerRemoteInfo {
     protocolVersion: SERVER_REMOTE_PROTOCOL_VERSION,
     authRequired: options.authRequired ?? Boolean(readTrimmedEnv("ZCODE_SERVER_TOKEN")),
     workspaces: resolveServerWorkspaces(options),
+    compatibility: ZCODE_COMPATIBILITY_MANIFEST,
+    migration: { failedPathCount: options.migrationFailedPathCount ?? 0 },
+    identity: { osUser: resolveServerOsUser(), hostname: hostname() },
     capabilities: {
       desktopContinuous: true,
       websocketRpc: true,
+      ...(options.virtualProjects ? { virtualProjects: true } : {}),
       processResourceTelemetry: true,
+      remoteConversationTelemetry: true,
     },
-  };
+  });
 }
 
 const zcodeLiteTokenCookieName = "zcode_lite_token";
@@ -238,6 +243,13 @@ function parseCookieHeader(header: string | undefined): Map<string, string> {
 }
 
 function hasValidLiteToken(c: Context, token: string): boolean {
+  const authorization = c.req.header("authorization");
+  if (
+    authorization?.startsWith("Bearer ") &&
+    authorization.slice("Bearer ".length).trim() === token
+  ) {
+    return true;
+  }
   const url = new URL(c.req.url);
   if (url.searchParams.get("token") === token) {
     c.header(
@@ -257,9 +269,25 @@ function isStaticFallbackAllowed(pathname: string): boolean {
   return !isTokenProtectedPath(pathname);
 }
 
-function isInsideDirectory(root: string, candidate: string): boolean {
-  const diff = relative(root, candidate);
-  return diff === "" || (!diff.startsWith("..") && !diff.includes(`..${sep}`));
+// 盘符路径（"Z:/x"、"Z:\x"、"Z:x"）在 Windows 的 path.resolve 下会被当作绝对/盘符相对
+// 路径解析到另一块盘（含 subst 虚拟盘与映射的网络盘），一律拒绝，不做静态资源解析。
+const DRIVE_QUALIFIED_PATH_PATTERN = /^[a-zA-Z]:/;
+
+export function isPathDriveQualified(pathname: string): boolean {
+  return DRIVE_QUALIFIED_PATH_PATTERN.test(pathname);
+}
+
+// pathApi 可注入便于跨平台测试。Windows 跨盘时 path.relative 返回的是绝对路径（如
+// "Z:\marker.txt"），不以 ".." 开头，曾因此被误判为「在静态根内」导致越盘读取；
+// relative 结果为绝对路径的一律视为越界，posix 语义不受影响。
+export function isInsideDirectory(
+  root: string,
+  candidate: string,
+  pathApi: Pick<typeof nodePath, "relative" | "isAbsolute" | "sep"> = nodePath,
+): boolean {
+  const diff = pathApi.relative(root, candidate);
+  if (pathApi.isAbsolute(diff)) return false;
+  return diff === "" || (!diff.startsWith("..") && !diff.includes(`..${pathApi.sep}`));
 }
 
 async function resolveStaticFile(
@@ -270,6 +298,11 @@ async function resolveStaticFile(
   const root = resolve(staticRoot);
   const normalizedPathname = pathname === "/" ? "/index.html" : pathname;
   const relativePath = decodeURIComponent(normalizedPathname).replace(/^\/+/, "");
+  // 盘符路径必须在 resolve 之前拦截（含 %3A 解码后的形式），否则 Windows 上会解析到
+  // 静态根所在盘之外的路径；直接 404，也不进入 SPA fallback。
+  if (isPathDriveQualified(relativePath)) {
+    return null;
+  }
   let candidate = resolve(root, relativePath);
   if (!isInsideDirectory(root, candidate)) {
     return null;
@@ -289,8 +322,7 @@ async function resolveStaticFile(
       return candidate;
     }
   } catch {
-    // Fall back to the SPA route only after the static asset misses, keeping
-    // the 404 semantics for real missing files.
+    // 静态资源未命中时再进入 SPA fallback，保留真实文件错误的 404 语义。
   }
 
   if (!spaFallback || !isStaticFallbackAllowed(pathname)) {
@@ -334,13 +366,18 @@ export function createHttpServer(
   app.get("/api/server-info", (c) => c.json(createServerInfo(options)));
   app.post("/api/rpc-host-capability", (c) => c.json(hostCapabilities.issue()));
 
-  // Plain `/ws` is always terminal-client; browsers or any client setting the
-  // legacy mode header can no longer elevate themselves to trusted host.
+  // 普通 `/ws` 永远是 terminal-client；浏览器/任意客户端设置旧 mode header
+  // 都不能再把自己提升为 trusted host。
   app.get(
     "/ws",
     upgradeWebSocket(() => ({
       onOpen(_event, ws) {
-        setupChannelServer(ws.raw as WebSocket, services, "web-remote-replayable");
+        setupChannelServer(
+          ws.raw as WebSocket,
+          services,
+          "web-remote-replayable",
+          options.workspaceIdentityMapper,
+        );
       },
     })),
   );
@@ -351,6 +388,7 @@ export function createHttpServer(
         ws.raw as WebSocket,
         services,
         "desktop-continuous",
+        options.workspaceIdentityMapper,
         options.topicResourcePeers,
       );
     },
@@ -363,28 +401,6 @@ export function createHttpServer(
     await next();
   });
   app.get("/ws/host", upgradeTrustedHostWebSocket);
-
-  // Initiate a remote connection in web mode
-  app.post("/api/connect-remote", async (c) => {
-    const rawBody = await c.req.json();
-    const parsedBody = remoteTargetSchema.safeParse(rawBody);
-    if (!parsedBody.success) {
-      return c.json({ error: `Invalid request body: ${formatZodError(parsedBody.error)}` }, 400);
-    }
-    const body = parsedBody.data;
-
-    try {
-      const backend = await createRemoteBackend(body);
-      const connection = await connectRemote(backend);
-      const id = generateId();
-      remoteConnections.set(id, connection);
-
-      return c.json({ id });
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : String(err);
-      return c.json({ error: message }, 500);
-    }
-  });
 
   const handleBotCallback = async (c: Context) => {
     const provider = c.req.param("provider") as BotProvider;
@@ -423,9 +439,8 @@ export function createHttpServer(
       return c.json(responseBody, 401);
     }
     if (result.status === 503) {
-      // Bugfix: bot business failures must propagate the retryable status to the
-      // HTTP provider; a 200 would make the webhook/gateway believe the message
-      // was consumed, the same effect as committing the Telegram offset early.
+      // Bugfix：Bot 业务失败必须把可重试状态透传给 HTTP provider；返回 200 会让
+      // webhook/网关误以为消息已消费，效果与提前提交 Telegram offset 相同。
       return c.json(responseBody, 503);
     }
     return c.json(responseBody, 200);
@@ -434,38 +449,8 @@ export function createHttpServer(
   app.post("/api/bots/:provider", handleBotCallback);
   app.post("/api/bots/:provider/:botId", handleBotCallback);
 
-  // WebSocket endpoint for remote connections; bridges remote services to the browser
-  app.get(
-    "/ws/remote/:id",
-    upgradeWebSocket((c) => {
-      const id = c.req.param("id");
-      return {
-        onOpen(_event, ws) {
-          if (!id) {
-            ws.close(4000, "Missing remote connection id");
-            return;
-          }
-          const connection = remoteConnections.get(id);
-          if (!connection) {
-            ws.close(4004, "Remote connection not found");
-            return;
-          }
-          // A connection serves a single WS client; remove it from the map on take
-          remoteConnections.delete(id);
-
-          // Wrap the remote services in a ServiceCollection and reuse the unified
-          // exposeOnChannelServer registration.
-          const remoteServices = new ServiceCollection()
-            .register(IFileService, connection.services.fileService)
-            .register(IGitService, connection.services.gitService)
-            .register(ISystemService, connection.services.systemService)
-            .register(ITerminalService, connection.services.terminalService);
-
-          setupChannelServer(ws.raw as WebSocket, remoteServices, "web-remote-replayable");
-        },
-      };
-    }),
-  );
+  // Bug 原因：旧 `/api/connect-remote` + `/ws/remote/:id` 会在 Server 内另起临时 stdio
+  // runtime，绕过 R3 的 Window Host → Source Server attachment 主链；两个入口必须一起不可达。
 
   if (options.staticRoot?.trim()) {
     const staticRoot = options.staticRoot.trim();

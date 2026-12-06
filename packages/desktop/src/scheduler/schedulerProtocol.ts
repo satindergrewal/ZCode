@@ -15,6 +15,9 @@ export type SchedulerToMainMessage =
       mode?: string;
       workspacePath: string;
       workspaceIdentity?: string;
+      projectId?: string | null;
+      hostId?: string;
+      additionalDirectories?: string[];
     }
   | {
       // Off-peak dispatch, independent of the cron pair. First runs omit conversationId/sessionId so
@@ -29,6 +32,9 @@ export type SchedulerToMainMessage =
       serverTicketId?: string;
       workspacePath: string;
       workspaceIdentity?: string;
+      projectId?: string | null;
+      hostId?: string;
+      additionalDirectories?: string[];
     }
   | {
       type: "scheduler-log";
@@ -64,6 +70,7 @@ export type MainToSchedulerMessage =
       type: "offpeak-dispatch-result";
       offPeakTaskId: string;
       ok: boolean;
+      lifecycleManaged?: true;
       conversationId?: string;
       sessionId?: string;
       error?: string;

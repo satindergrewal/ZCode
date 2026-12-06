@@ -16,25 +16,27 @@ const nativeSearchReleasePlan = resolveNativeSearchReleasePlan({
   platform: target.os,
   arch: target.arch,
 });
-// The Windows Chrome import entry is disabled; still compiling the helper by default would add CI time and signing surface.
-// The explicit flag remains so a future re-enable reuses the existing native implementation and supply-chain checks.
+// Windows Chrome 导入入口未启用，默认构建继续编译 helper 会增加 CI 时间和发布签名面。
+// 保留显式开关，后续恢复入口时仍可复用既有原生实现和供应链校验。
 const shouldPrepareWindowsBrowserImportHelper =
   target.os === "win32" && process.env.ZCODE_ENABLE_WINDOWS_BROWSER_IMPORT === "1";
-// The Windows Computer Use Helper comes from the real producer; placeholder builds have no helper runtime and skip staging.
+// Windows Computer Use Helper 由真实 producer 提供；开源占位包没有 Helper runtime，跳过准备。
 const shouldPrepareWindowsCuaHelper =
   target.os === "win32" && isRealComputerUseProducerInstalled({ desktopPackageRoot: desktopRoot });
-// Snap data source for the CUA permission panel. macOS only; the build script self-degrades to skip without swiftc
-// (the panel fail-opens to the screen bottom, still usable), so attaching it unconditionally on darwin keeps builds resilient.
+// CUA 权限浮窗的吸附数据源。仅 macOS；缺 swiftc 时脚本内部自行降级为跳过（浮窗 fail-open
+// 到屏幕底部，仍可用），所以无条件挂在 darwin 上不会让构建变脆。
 const shouldPrepareMacosWindowBounds = target.os === "darwin";
 
-// The local desktop package bundles the agent JS build (prepare:agent-bundle), run by the app's Electron Node runtime.
-// Remote cross-platform native binaries still come from prepare:remote-assets above.
-// native-search is staged by prepare-native-search-tools.mjs: with a mirror configured it downloads the pinned digest archive, otherwise it unpackes the archive vendored in the repo; no extra flags in either case.
+// 本机桌面包不再内置 glm 原生二进制（prepare:glm），改为内置 agent 的 JS bundle（prepare:agent-bundle），
+// 运行时由 app 的 Electron Node runtime 执行。Source Server 资源由独立 stage:remote-assets 入口负责。
 const localRuntimeScripts = [
   "prepare:agent-bundle",
+  ...(target.os === "win32" ? ["prepare:windows-runtime-host"] : []),
   ...(shouldPrepareWindowsCuaHelper ? ["prepare:windows-cua-helper"] : []),
   ...(nativeSearchReleasePlan.enabled ? ["prepare:native-search"] : []),
   ...(shouldPrepareWindowsBrowserImportHelper ? ["prepare:browser-import-helper"] : []),
+  // 预装工具的 Windows 入口都由这个 shim 提供；缺失时入口无法写入。
+  ...(target.os === "win32" ? ["prepare:preinstalled-entry-shim"] : []),
   ...(shouldPrepareMacosWindowBounds ? ["prepare:macos-window-bounds"] : []),
 ];
 
@@ -51,17 +53,6 @@ function runTimedPnpmScript(scriptName) {
       `[ci][timer] prepare-runtime-assets:${scriptName} end duration_ms=${Date.now() - startMs}`,
     );
   }
-}
-
-const shouldSkipRemoteAssets = process.env.ZCODE_SKIP_REMOTE_ASSETS === "1";
-
-if (!shouldSkipRemoteAssets) {
-  runTimedPnpmScript("prepare:remote-assets");
-} else {
-  // The Windows build job's desktop installer does not need mock-cdn remote assets.
-  // prepare:remote-assets used to run unconditionally, serializing cross-platform download/pack inside the same job
-  // and stretching CI toward the 1-hour cap. The explicit flag prepares remote assets only when needed.
-  console.log("[prepare:runtime-assets] skip prepare:remote-assets (ZCODE_SKIP_REMOTE_ASSETS=1)");
 }
 
 for (const scriptName of localRuntimeScripts) {

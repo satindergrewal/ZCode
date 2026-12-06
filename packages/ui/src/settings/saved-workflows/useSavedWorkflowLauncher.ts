@@ -21,6 +21,8 @@ import { logger } from "@/logger.js";
 
 /** Target project coordinates (the workflow's own project, never the active one; invariant 7); remoteSessionId decides the connection endpoint. */
 export interface SavedWorkflowLaunchTarget {
+  projectId?: string | null;
+  hostId?: string;
   workspacePath: string;
   workspaceIdentity?: string;
   remoteSessionId?: string;
@@ -165,6 +167,7 @@ export function useSavedWorkflowLauncher(params: {
             payload: { workspaceId },
             sessionId: null,
           }),
+          { projectId: target.projectId },
         );
         if (createAck.status !== "accepted" || createAck.result?.type !== "createSession") {
           // Session not created: no start, no session, generic error.

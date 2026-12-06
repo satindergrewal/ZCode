@@ -13,15 +13,13 @@ export function resolveChatPlaceholderKey(options: {
 }): ChatPlaceholderMessageKey {
   const { compactNewTask = false, hasHistoryMessages, isTaskProcessing } = options;
 
-  // Route by semantics:
-  // 1) no history -> newTask
-  // 2) history while idle -> followUpAsk
-  // 3) history while running -> followUpQueue
+  // 首发已提交但消息投影尚未到达时仍是处理态，不能因空历史闪回新任务提示。
+  if (isTaskProcessing) return "chat.placeholder.followUpQueue";
   if (!hasHistoryMessages) {
     return compactNewTask ? "chat.placeholder.newTaskMobile" : "chat.placeholder.newTask";
   }
 
-  return isTaskProcessing ? "chat.placeholder.followUpQueue" : "chat.placeholder.followUpAsk";
+  return "chat.placeholder.followUpAsk";
 }
 
 export function shouldDeferChatPlaceholder(options: {

@@ -1,5 +1,9 @@
 # 存储管理（Storage Management）规划
 
+> Bash 输出优先写入系统 tmp，目录不可用时复用 `cli/exec`。本页统计仍仅覆盖现有 `.zcode` 数据根：
+> tmp 输出暂不计入占用数字，也不增加清理入口；历史及降级的 `cli/exec` 继续归入工具输出与临时缓存。
+> 文件读取和打开入口使用实际输出路径，不受统计范围影响。路径合同见 `tmpdir-storage-paths-spec.md`。
+
 > 状态：**已实现（2026-09-10）**。裁决记录见 §8，实现落点见 §11。
 > 位置：**资源管理器窗口 → 「存储」tab**（2026-09-10 裁决：从设置页「数据与统计」整体迁入资源管理器，与 CPU / 内存并列；设置页不再有入口）。窗口本身的架构见 `docs/electron/resource-manager.md`。
 
@@ -21,6 +25,7 @@ App 允许设置「数据存储路径」（`setting.json.dataBaseDir`），但**
 | ---------------------------------------------- | ------------------------------------------------------------------------------------------------ | ------------------------ | -------------------------------------------------------------------------------- |
 | app services（host 进程）                      | `{dataBaseDir}/.zcode`，默认 `~/.zcode`                                                          | 是                       | `packages/services/src/paths.ts` `getZCodeDataRootDir()`                         |
 | 「数据存储路径」切换时的迁移                   | 只复制 `.zcode/v2`，且是复制不是移动                                                             | —                        | `packages/services/src/paths.ts` `copyDataDirectory()`                           |
+| 切换时的凭据系统密钥                           | 复制后由 Main 把当前密钥登记到 `{新根}/.zcode/v2/credentials.json` 的系统条目，失败则路径不变    | —                        | `packages/services/src/setting/settingService.ts` `updateDataBaseDir()`          |
 | zcode-cli（agent 进程）                        | `~/.zcode/cli/config.json` 的 `storage.dir`，默认 `~/.zcode`；app **不下发** `ZCODE_STORAGE_DIR` | 否                       | `apps/zcode-cli/packages/bootstrap/src/app/create-app.ts:184`                    |
 | 模型调用轨迹 model-io                          | 直接 `homedir()/.zcode/cli/{debug,rollout}`                                                      | 否（硬编码）             | `apps/zcode-cli/packages/adapters/src/model/runner-debug.ts` `getModelIOBaseDir` |
 | hooks 信任库 / subagents / skills / commands   | 读 `~/.zcode/cli/config.json` 的 `storage.dir`                                                   | 否                       | `packages/services/src/hooks/hooksService.ts:153-173` 等                         |
@@ -28,6 +33,8 @@ App 允许设置「数据存储路径」（`setting.json.dataBaseDir`），但**
 | `v2/setting.json` 本身                         | 永远写在真实 HOME（bootstrap 文件）                                                              | 刻意不跟随               | `packages/services/src/setting/settingService.ts:36-46`                          |
 | GLM provider 的 workspace 配置目录             | `getDataBaseDir()/.zcode/cli/...`，与上面 CLI 读 `~/.zcode/cli` 两套口径并存                     | 是                       | `packages/services/src/paths.ts:295-299, 355-362`                                |
 | 轨迹查看器读 model-io                          | 同时扫 `homedir()` 与 `dataBaseDir` 两处                                                         | 两处都读                 | `packages/services/src/zcode-agent/modelTrajectoryFileTail.ts:16-22`             |
+
+凭据系统密钥的登记顺序、拒绝条件与例外边界见[系统安全存储规格](plans/2026-10-29-system-credential-storage.md#数据存储路径切换2026-11-12)。
 
 结论：存储管理必须同时扫描两个根：
 
@@ -64,13 +71,13 @@ R2 = {dataBaseDir}/.zcode           （仅在设置了数据存储路径且 ≠ 
 
 #### 1.3.1 几个易混目录的核实结果
 
-| 目录                               | 写入方                                                                                | 内容                                                                                                                                                                       | 是否被回读                                                                                                                               |
-| ---------------------------------- | ------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `cli/artifacts/<sess>/`            | `apps/zcode-cli/packages/adapters/src/storage/index.ts` `createNodeToolArtifactStore` | **不是用户附件**。是工具结果留档：超长 Bash 输出（`.txt`）、Edit/Write 的修改前后快照与 structuredPatch（`.json`）、截图（`.png`），以 `zcode-artifact://<sess>/<id>` 引用 | 是：文件变更 checkpoint 汇总/回滚（`cold-file-change-summaries.ts`）、后续轮次引用历史媒体附件（`prompt-input.ts`）、UI 查看完整工具输出 |
-| `cli/agents/<sess>/<agent>/`       | `apps/zcode-cli/packages/core/src/subagent/runner.ts`                                 | subagent 运行产物：`metadata.json`、`output.txt`、`task.output`、`transcript.jsonl`（单文件可达 64 MB）                                                                    | 仅 resume 进行中的 subagent 时按 `task.outputFile` 回读；已结束会话不再读                                                                |
-| `cli/sessions/<sess>/workflows/`   | `script-workflow-tool-port.ts`                                                        | 会话内生成的 workflow 脚本                                                                                                                                                 | 会话内                                                                                                                                   |
-| `v2/sessions/<hash>/<taskId>.json` | `packages/services/src/paths.ts` `getLegacyTaskSessionSnapshotPath`                   | 旧格式任务快照；**仍在用**：`readLegacyTaskSnapshot` 兜底读取，Claude 原生会话导入（`persistImportedClaudeTask.ts`）仍写入这里                                             | 是                                                                                                                                       |
-| `agent/sessions/`、`agent/logs/`   | 当前代码无写入方（2026-04/05 的 ACP 时代残留）                                        | 旧版会话 JSON/JSONL                                                                                                                                                        | 否                                                                                                                                       |
+| 目录                               | 写入方                                                                                | 内容                                                                                                                                                                       | 是否被回读                                                                                                                                                                                              |
+| ---------------------------------- | ------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cli/artifacts/<sess>/`            | `apps/zcode-cli/packages/adapters/src/storage/index.ts` `createNodeToolArtifactStore` | **不是用户附件**。是工具结果留档：超长 Bash 输出（`.txt`）、Edit/Write 的修改前后快照与 structuredPatch（`.json`）、截图（`.png`），以 `zcode-artifact://<sess>/<id>` 引用 | 是：文件变更 checkpoint 汇总/回滚（`cold-file-change-summaries.ts`）、后续轮次引用历史媒体附件（`prompt-input.ts`）、UI 查看完整工具输出                                                                |
+| `cli/agents/<sess>/<agent>/`       | `apps/zcode-cli/packages/core/src/subagent/runner.ts`                                 | subagent 运行产物：`metadata.json`、`output.txt`、`task.output`、`transcript.jsonl`（单文件可达 64 MB）                                                                    | 是：resume 对账、子代理会话查询、冷恢复后的 SendMessage 按父 transcript 记下的 `outputFile` 读同目录 `metadata.json`；升级前的旧 Agent part 由 resume 对账与子会话查询按回执 `output_file` 或配置目录读 |
+| `cli/sessions/<sess>/workflows/`   | `script-workflow-tool-port.ts`                                                        | 会话内生成的 workflow 脚本                                                                                                                                                 | 会话内                                                                                                                                                                                                  |
+| `v2/sessions/<hash>/<taskId>.json` | `packages/services/src/paths.ts` `getLegacyTaskSessionSnapshotPath`                   | 旧格式任务快照；**仍在用**：`readLegacyTaskSnapshot` 兜底读取，Claude 原生会话导入（`persistImportedClaudeTask.ts`）仍写入这里                                             | 是                                                                                                                                                                                                      |
+| `agent/sessions/`、`agent/logs/`   | 当前代码无写入方（2026-04/05 的 ACP 时代残留）                                        | 旧版会话 JSON/JSONL                                                                                                                                                        | 否                                                                                                                                                                                                      |
 
 ## 2. 目标 / 非目标
 
@@ -276,17 +283,17 @@ Renderer <StorageSection>                 Host StorageService                   
 
 E2E（`packages/desktop/test/e2e/settings/settings-storage-management.test.ts`，隔离 HOME 内 seed fixture）：
 
-| Case                     | Setup                                                             | Action                            | Assertion                                                           |
-| ------------------------ | ----------------------------------------------------------------- | --------------------------------- | ------------------------------------------------------------------- |
-| SM-01 scan               | HOME 下 seed `cli/debug` 2 文件、`v2/logs` 昨日+今日、`backup/x`  | 打开 设置 › 数据与统计 › 存储管理 | 出现扫描态；完成后总量 = fixture 总和；类别行与图例大小一致         |
-| SM-02 drill-down         | 同上                                                              | 点「模型调用轨迹」                | 明细列出 2 个文件与根目录 `~/.zcode`；面包屑可返回                  |
-| SM-03 clean safe         | 同上                                                              | 点轨迹行「清理」                  | 无确认框；toast 释放大小；文件已删；行大小变 0                      |
-| SM-04 clean confirm      | 同上                                                              | 点「备份」行「清理」→ 取消 / 确认 | 取消不删；确认后删除                                                |
-| SM-08 stop on leave      | seed 大量小文件                                                   | 扫描中切到其他分区再切回          | 切走后 host 收到 cancel（无进度事件）；切回重新开始且先显示上次结果 |
-| SM-09 tool outputs guard | seed 一个 mtime 为 1 小时前、一个 3 天前的 `cli/artifacts/sess_*` | 清理「工具输出与子代理产物」      | 只删 3 天前的目录                                                   |
-| SM-05 logs keep today    | 同上                                                              | 清理日志                          | 昨日文件删除，今日文件保留                                          |
-| SM-06 two roots          | `setting.json.dataBaseDir` 指向另一目录并 seed `v2`               | 打开分区                          | 磁盘卡片列出两个根目录及各自占用；同盘时仍是一张卡片                |
-| SM-07 i18n/theme         | —                                                                 | 切 en + light                     | 文案与配色正确（代表样本）                                          |
+| Case                     | Setup                                                                                                  | Action                            | Assertion                                                           |
+| ------------------------ | ------------------------------------------------------------------------------------------------------ | --------------------------------- | ------------------------------------------------------------------- |
+| SM-01 scan               | 等启动迁移完成，清空隔离 HOME 的 `backup/`，再 seed 4 KiB `cli/debug`、6 KiB `backup/` 与昨日/今日日志 | 打开资源管理器 › 存储             | 扫描完成后轨迹为 4.0 KB、备份为 6.0 KB；总量包含应用正常运行数据    |
+| SM-02 drill-down         | 同上                                                                                                   | 点「模型调用轨迹」                | 明细列出 2 个文件与根目录 `~/.zcode`；面包屑可返回                  |
+| SM-03 clean safe         | 同上                                                                                                   | 点轨迹行「清理」                  | 无确认框；toast 释放大小；文件已删；行大小变 0                      |
+| SM-04 clean confirm      | 同上                                                                                                   | 点「备份」行「清理」→ 取消 / 确认 | 取消不删；确认后删除                                                |
+| SM-08 stop on leave      | seed 大量小文件                                                                                        | 扫描中切到其他分区再切回          | 切走后 host 收到 cancel（无进度事件）；切回重新开始且先显示上次结果 |
+| SM-09 tool outputs guard | seed 一个 mtime 为 1 小时前、一个 3 天前的 `cli/artifacts/sess_*`                                      | 清理「工具输出与子代理产物」      | 只删 3 天前的目录                                                   |
+| SM-05 logs keep today    | 同上                                                                                                   | 清理日志                          | 昨日文件删除，今日文件保留                                          |
+| SM-06 two roots          | `setting.json.dataBaseDir` 指向另一目录并 seed `v2`                                                    | 打开分区                          | 磁盘卡片列出两个根目录及各自占用；同盘时仍是一张卡片                |
+| SM-07 i18n/theme         | —                                                                                                      | 切 en + light                     | 文案与配色正确（代表样本）                                          |
 
 ## 8. 裁决记录（2026-09-10）
 
@@ -440,7 +447,7 @@ desktop/src/main/zcodeDataSizeWorker.ts      改为 import services 的 fsWalker
 | desktop main      | `main/resourceManagerStorage.ts`、`main/storageScanWorker.ts`、`storageScanWorkerClient.ts`、`storageScanWorkerProtocol.ts`、`tsup.config.ts`                                                     | ipc 面 + 唯一 StorageService 实例；Worker 入口（entry `main/storageScanWorker`）与 ScanRunnerPort 实现；abort 500ms 宽限后强制 terminate；关窗取消扫描 |
 | desktop preload   | `preload/resourceManager.ts`                                                                                                                                                                      | `window.resourceManager.storage` 桥                                                                                                                    |
 | ui                | `resource-manager/ResourceManagerApp.tsx`（tab）、`resource-manager/storage/*`（含 `useStorageUsage`）、i18n `resourceManager.storage.*`                                                          | 存储 tab、磁盘卡片、类别列表、明细、确认框                                                                                                             |
-| tests             | `packages/services/test/storage*.test.ts`、`storage/contract.test.ts`、`packages/ui/test/resourceManagerStorage{Presentation,Usage}.test.ts`、`desktop/test/e2e/resource-manager-storage.test.ts` | 单测 + E2E SM-01~05                                                                                                                                    |
+| tests             | `packages/services/test/storage*.test.ts`、`storage/contract.test.ts`、`packages/ui/test/resourceManagerStorage{Presentation,Usage}.test.ts`、`desktop/test/e2e/resource-manager/storage/resource-manager-storage.test.ts` | 单测 + E2E SM-01~05                                                                                                                                    |
 
 与 §4/§10 的差异：
 

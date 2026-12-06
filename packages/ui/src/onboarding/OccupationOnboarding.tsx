@@ -1,3 +1,4 @@
+import { useSetInterfaceModeWithTelemetry } from "@/lib/appTelemetry.js";
 import { useOnboardingTelemetry } from "@/onboarding/useOnboardingTelemetry.js";
 import { OnboardingHeader } from "@/onboarding/OnboardingHeader.js";
 import { OccupationOnboardingVisual } from "@/onboarding/OccupationOnboardingVisual.js";
@@ -20,7 +21,7 @@ import { logger } from "@/logger.js";
 import { DesktopWindowControls } from "@/DesktopWindowControls.js";
 import type { OnboardingRecordEntry } from "@zcode/shared";
 
-/** Appends a local onboarding record (the host fills in userId); a hanging channel gets a 5s timeout treated as a write failure. */
+/** 追加本地引导记录（userId 由 host 补全）；channel 缺失挂起时 5 秒超时按写失败处理。 */
 async function appendOnboardingRecord(
   service: NonNullable<ReturnType<typeof useOnboardingRecordService>>,
   deviceMid: string,
@@ -40,9 +41,9 @@ export function OccupationOnboarding({
   isWindowsDesktop,
 }: {
   children: ReactNode;
-  /** Windows/Linux custom window controls: onboarding fullscreen covers the title bar, so minimize/maximize/close are provided here. */
+  /** Windows/Linux 自绘窗控：引导全屏覆盖主界面（含标题栏），需在此补最小化/最大化/关闭。 */
   showWindowControls?: boolean;
-  /** The standalone settings page does not depend on onboarding settings loading, keeping the app-level onboarding overlay off it. */
+  /** 独立设置页不依赖引导设置加载，避免应用级引导外层遮住设置内容。 */
   showChildrenWhileLoading?: boolean;
   isMacDesktop?: boolean;
   isWindowsDesktop?: boolean;
@@ -53,14 +54,15 @@ export function OccupationOnboarding({
   const shortcutBindings = useEffectiveShortcutBindings();
   const requested = useZCodeStore((state) => state.newUserOnboardingOpen);
   const setRequested = useZCodeStore((state) => state.setNewUserOnboardingOpen);
-  // Re-evaluate the trigger per user whenever the login state changes (useRootOAuthEffects setUser after success).
+  // 登录态变化（useRootOAuthEffects 登录成功后 setUser）时按 userId 重新判定是否触发引导。
   const userId = useZCodeStore((state) => state.user?.id) ?? null;
   const { intl } = useZCodeIntl();
   const t = (key: string) => intl.formatMessage({ id: `occupationOnboarding.${key}` });
   const [occupation, setOccupation] = useState<OccupationValue | null>("developer");
   const savedInterfaceMode = useZCodeStore((state) => state.interfaceMode);
   const setInterfaceMode = useZCodeStore((state) => state.setInterfaceMode);
-  // mode null means the mode page was skipped (skipping is an explicit answer; the record keeps null, not a fallback).
+  const applyInterfaceMode = useSetInterfaceModeWithTelemetry(platform, "app.onboarding");
+  // mode 为 null 表示模式页被"跳过"（跳过是显式答案，记录里保留 null 而非兜底值）。
   const [mode, setMode] = useState<InterfaceMode | null>(savedInterfaceMode);
   const [step, setStep] = useState<0 | 1 | 2>(0);
   const preferences = step === 2;
@@ -77,7 +79,6 @@ export function OccupationOnboarding({
   const [needsOnboarding, markOnboarded] = useOnboardingTrigger({
     onboardingRecord,
     userId,
-    hasStoredOccupation: Boolean(settings?.onboardingOccupation),
     loadDeviceMid,
     update,
   });
@@ -103,9 +104,7 @@ export function OccupationOnboarding({
     setRequested(false);
     if (onboardingRecord) {
       void onboardingRecord.dismissOnboarding(platform.getDeviceId()).catch((cause: unknown) => {
-        logger.warn("[occupation-onboarding] Failed to persist the close decision", {
-          error: String(cause),
-        });
+        logger.warn("[occupation-onboarding] 写入关闭决策失败", { error: String(cause) });
       });
     }
   }, [captureEnd, intl, onboardingRecord, platform, setRequested]);
@@ -129,7 +128,7 @@ export function OccupationOnboarding({
         return;
       }
       if (event.key === "Escape" && onboardingVisible && !saving) {
-        // Exit without changing preferences; the first-run onboarding persists dismissed to avoid re-showing next startup.
+        // 直接退出不改偏好；首次引导会持久化 dismissed，避免下次启动重复展示。
         event.preventDefault();
         event.stopImmediatePropagation();
         closeOnboarding();
@@ -142,7 +141,7 @@ export function OccupationOnboarding({
       event.preventDefault();
       event.stopImmediatePropagation();
       if (saving) return;
-      // Closing the debug onboarding saves no preference and does not mark first-run onboarding complete.
+      // 关闭调试引导不保存偏好，也不把首次引导标记为已完成。
       if (onboardingVisible) {
         closeOnboarding();
       } else {
@@ -161,10 +160,10 @@ export function OccupationOnboarding({
     setInterfaceMode,
     mode,
   ]);
-  // When onboarding reopens (account switch / manual shortcut), prefill from that user latest record answers
-  // instead of the hard-coded defaults; skipped pages fall back to defaults for their null fields.
+  // 引导再次打开（换账号触发 / 快捷键手动打开）时，用该用户在 record 里的最近作答预填，
+  // 而不是每次都从写死的默认选项开始；跳过页记 null 的字段落默认值。
   const [latestEntry, setLatestEntry] = useState<OnboardingRecordEntry | null>(null);
-  // A late async prefill must never override choices the user already made.
+  // 预填异步后到时不得覆盖用户已经做出的选择。
   const userEditedRef = useRef(false);
   useEffect(() => {
     if (!onboardingRecord) return;
@@ -174,9 +173,7 @@ export function OccupationOnboarding({
         if (!cancelled) setLatestEntry(entry);
       },
       (cause) => {
-        logger.warn("[occupation-onboarding] Failed to read prefilled answers", {
-          error: String(cause),
-        });
+        logger.warn("[occupation-onboarding] 读取预填作答失败", { error: String(cause) });
       },
     );
     return () => {
@@ -197,7 +194,7 @@ export function OccupationOnboarding({
     );
     const initialMode = entry?.interfaceMode ?? savedInterfaceMode;
     setMode(initialMode);
-    // Coding mode defaults proactive working memory to off; office mode restores that user previous checks.
+    // 编程模式默认关闭主动工作记忆；办公模式才恢复该用户之前的勾选。
     setMemory(initialMode === "office" && (entry?.memoryEnabled ?? true));
     setSuggestions(entry?.proactiveSuggestionsEnabled ?? initialMode === "office");
     setMigration(false);
@@ -208,7 +205,7 @@ export function OccupationOnboarding({
     userEditedRef.current = false;
     suggestionsEditedRef.current = false;
     applyLatestEntry();
-    // If onboarding is already open when latestEntry lands, re-prefill once (overrides defaults before any user input).
+    // latestEntry 异步到达时若引导已打开，重新预填一次（用户未交互前覆盖默认值）。
   }, [requested]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (!onboardingVisible || userEditedRef.current) return;
@@ -216,9 +213,9 @@ export function OccupationOnboarding({
     // eslint-disable-line react-hooks/exhaustive-deps
   }, [latestEntry]);
   if (!settings) return showChildrenWhileLoading ? <>{children}</> : null;
-  // Render nothing while deciding, so onboarding neither flashes and vanishes nor flashes before the main UI.
-  // Only a suspected first run (no occupation in settings either) waits for the record decision; existing users
-  // (with onboardingOccupation) enter the main UI without the RPC, preventing black screens.
+  // 判定进行中先不渲染，避免引导闪现后立即消失（判定为需引导）或先闪引导再进主界面。
+  // 只有疑似首跑（settings 里也没有职业）才等待记录判定；存量用户（已有
+  // onboardingOccupation）不等 RPC 直接进主界面，杜绝黑屏。
   if (!requested && needsOnboarding === null && !settings.onboardingOccupation) return null;
   if (!onboardingVisible) return <>{children}</>;
   const save = async (skip = false) => {
@@ -228,28 +225,29 @@ export function OccupationOnboarding({
     setSaving(true);
     setError(false);
     try {
-      if (mode) setInterfaceMode(mode);
-      logger.info("[occupation-onboarding] Preferences saved", { interfaceMode: mode });
+      // 卡片是草稿；实际应用才报切换，后续偏好保存失败重试也不重报同值。
+      if (mode) applyInterfaceMode(mode);
+      logger.info("[occupation-onboarding] 保存偏好", { interfaceMode: mode });
       await update({
-        // Settings keeps its existing semantics: skipping falls back to conservative defaults (occupation other / extras off);
-        // the skipped-as-answer distinction lives only in onboarding-record.json.
+        // settings 侧保持既有语义：跳过落保守默认值（职业 other / 偏好关），
+        // "跳过也算答案"的区分度只体现在 onboarding-record.json 里。
         onboardingOccupation: occupation ?? "other",
         memoryEnabled: skip ? false : memory,
         proactiveSuggestionsEnabled: !skip && mode === "office" && suggestions,
       });
       reportEnd();
-      // A successful save ends this onboarding; a local-record failure must not leave a re-reportable onboarding screen.
+      // 保存成功就是本次引导的终点；本地记录失败不应留下可再次上报的引导页面。
       setStep(0);
       setDismissed(true);
       setRequested(false);
-      if (!skip && migration) requestOnboardingDialog("migration");
-      logger.info("[occupation-onboarding] Preference save finished", { interfaceMode: mode });
+      if (!skip && migration) requestOnboardingDialog();
+      logger.info("[occupation-onboarding] 偏好保存完成", { interfaceMode: mode });
       if (onboardingRecord) {
         try {
-          // Append the local onboarding record (the host completes userId from the login state) for a later server upload.
-          // appendRecord goes over RPC and hangs without the channel, leaving save spinning forever; guarded by a timeout.
-          // Skipping is an explicit answer: a skipped page records null (occupation is already null when step 1 is skipped,
-          // mode turns null when step 2 is skipped, and both booleans record null when the preferences page is skipped).
+          // 追加本地引导记录（userId 由 host 按登录态补全），后续上传服务器。
+          // appendRecord 走 RPC，channel 缺失时会挂起导致保存按钮永远转圈，加超时保护。
+          // 跳过是显式答案：该页被跳过时记 null（occupation 在第 1 步跳过时已是 null，
+          // mode 在第 2 步跳过时置 null，偏好页整体跳过时两个布尔记 null）。
           await appendOnboardingRecord(onboardingRecord, platform.getDeviceId(), {
             occupation,
             interfaceMode: mode,
@@ -259,14 +257,12 @@ export function OccupationOnboarding({
           });
           markOnboarded();
         } catch (cause) {
-          // Preferences saved; a record-write failure only warns and never interrupts, and the next startup re-triggers from the record.
-          logger.warn("[occupation-onboarding] Failed to write the onboarding record", {
-            error: String(cause),
-          });
+          // 偏好已保存成功，记录写失败只留 warn 日志，不打断用户；下次启动按记录会再次触发引导。
+          logger.warn("[occupation-onboarding] 写入引导记录失败", { error: String(cause) });
         }
       }
     } catch (cause) {
-      logger.warn("[occupation-onboarding] Failed to save preferences", { error: String(cause) });
+      logger.warn("[occupation-onboarding] 保存偏好失败", { error: String(cause) });
       setError(true);
     } finally {
       savingRef.current = false;
@@ -280,7 +276,7 @@ export function OccupationOnboarding({
       className="relative flex h-dvh w-full min-h-0 flex-col overflow-hidden bg-background text-foreground"
     >
       <div className="pointer-events-none absolute inset-x-0 top-0 z-20 h-12 [app-region:drag]" />
-      {/* Same as Settings: counts in the workspace 4px outer spacing, 1px border and 8px padding. */}
+      {/* 与 Settings 相同，计入 Workspace 的 4px 外层留白、1px 边框和 8px 内边距。 */}
       {showWindowControls ? (
         <div className="absolute right-1 top-1 z-30 mt-px mr-px flex h-12 items-center px-2">
           <DesktopWindowControls />
@@ -296,7 +292,7 @@ export function OccupationOnboarding({
             onClose={closeOnboarding}
           />
           <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-6 py-4 sm:px-10">
-            {/* Auto margins center short content while long content scrolls normally from the top, leaving the fixed nav alone. */}
+            {/* 自动外边距让短内容居中，长内容从顶部正常滚动，不影响固定导航。 */}
             <div className="mx-auto my-auto w-full max-w-lg shrink-0">
               <section className="flex w-full flex-col">
                 <div className="w-full">
@@ -318,7 +314,7 @@ export function OccupationOnboarding({
                       saving={saving}
                       onSelect={(value) => {
                         markUserEdited();
-                        // Re-choosing the current coding mode must also clear default checks inherited from old records.
+                        // 重选当前编程模式也应清除旧记录带来的默认勾选。
                         setMemory(value === "office");
                         if (value !== mode) {
                           if (value === "office" && !suggestionsEditedRef.current)

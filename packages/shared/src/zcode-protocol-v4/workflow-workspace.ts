@@ -15,6 +15,7 @@
 // no atSeq / atLogEpoch (journal reads; nothing stale to guard). New method, skew-safe by construction.
 
 import { z } from "zod";
+import { v4ColdResumeWorkspaceSchema } from "./core.js";
 
 /** Display caps of the workspace transcript. The numbers are the contract. */
 export const WORKFLOW_WORKSPACE_LIMITS = {
@@ -87,6 +88,7 @@ export type WorkflowRunWorkspaceNode = z.infer<typeof workflowRunWorkspaceNodeSc
 // -- v4 query 1: workflowRunWorkspace (light row list) --
 export const v4ConversationWorkflowRunWorkspaceParamsSchema = z
   .object({
+    workspace: v4ColdResumeWorkspaceSchema,
     sessionId: z.string().min(1),
     runId: z.string().min(1),
   })
@@ -113,6 +115,7 @@ export type V4ConversationWorkflowRunWorkspaceResult = z.infer<
 // clipped each--a card wants "what ran, first few hundred lines", not the script's all-or-nothing.
 export const v4ConversationWorkflowRunNodeResultParamsSchema = z
   .object({
+    workspace: v4ColdResumeWorkspaceSchema,
     sessionId: z.string().min(1),
     runId: z.string().min(1),
     siteId: z.string().min(1).max(64),

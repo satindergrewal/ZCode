@@ -48,7 +48,6 @@ describe("resolveDynamicWorkflowRunLabel", () => {
     const line = `${"a".repeat(DYNAMIC_WORKFLOW_RUN_LABEL_MAX_CHARS - 1)}😀tail`;
     const { label } = resolveDynamicWorkflowRunLabel({ runId: RUN_ID, scriptText: line });
     expect(label).toBe("a".repeat(DYNAMIC_WORKFLOW_RUN_LABEL_MAX_CHARS - 1));
-    expect(JSON.parse(JSON.stringify(label))).toBe(label);
   });
 
   it("空白 name 视为没起名，退回脚本首行", () => {

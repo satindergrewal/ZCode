@@ -1,5 +1,7 @@
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { readFile } from "node:fs/promises";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { writePluginTextIfChanged } from "./helpers.js";
+import { withFileLock } from "@zcode/shared/node";
 import { ZCODE_OFFICIAL_PLUGIN_MARKETPLACE } from "@zcode/contracts";
 
 const BUNDLED_PARTITION_FILE = "bundled-marketplace.json";
@@ -11,30 +13,58 @@ interface BundledMarketplacePartition {
   version: 1;
 }
 
-export function writeBundledOfficialMarketplacePartitionSync(input: {
+export async function writeBundledOfficialMarketplacePartition(input: {
   manifest: Record<string, unknown>;
   storageRoot: string;
-}): Record<string, unknown> {
+}): Promise<Record<string, unknown>> {
   assertOfficialManifest(input.manifest);
-  writeJsonFileSync(partitionPath(input.storageRoot, BUNDLED_PARTITION_FILE), {
-    manifest: input.manifest,
-    version: 1,
-  } satisfies BundledMarketplacePartition);
-  return rebuildOfficialMarketplaceSync(input.storageRoot);
+  return publishPartition(input.storageRoot, async () => {
+    await writeJsonFile(partitionPath(input.storageRoot, BUNDLED_PARTITION_FILE), {
+      manifest: input.manifest,
+      version: 1,
+    } satisfies BundledMarketplacePartition);
+  });
 }
 
-export function writeCdnOfficialMarketplacePartitionSync(input: {
+export async function writeCdnOfficialMarketplacePartition(input: {
   manifest: Record<string, unknown>;
   storageRoot: string;
-}): Record<string, unknown> {
+}): Promise<Record<string, unknown>> {
   assertOfficialManifest(input.manifest);
-  writeJsonFileSync(partitionPath(input.storageRoot, CDN_PARTITION_FILE), input.manifest);
-  return rebuildOfficialMarketplaceSync(input.storageRoot);
+  return publishPartition(input.storageRoot, async () => {
+    await writeJsonFile(partitionPath(input.storageRoot, CDN_PARTITION_FILE), input.manifest);
+  });
 }
 
-export function loadBundledOfficialPluginRootsSync(storageRoot: string): string[] | undefined {
-  const bundledPartition = readBundledPartition(storageRoot);
-  if (!bundledPartition) return undefined;
+async function publishPartition(
+  storageRoot: string,
+  write: () => Promise<void>,
+): Promise<Record<string, unknown>> {
+  // 启动 seed 和商店刷新可来自不同进程。分片写入和合并发布同属一次事务，
+  // 使用目录文件本身的锁，不递归获取外层安装锁，也不会锁住普通查询。
+  return withFileLock(partitionPath(storageRoot, MERGED_MARKETPLACE_FILE), async () => {
+    await write();
+    return rebuildOfficialMarketplace(storageRoot);
+  });
+}
+
+export async function loadBundledOfficialPluginRoots(
+  storageRoot: string,
+): Promise<string[] | undefined> {
+  return parseBundledOfficialPluginRoots(await readBundledPartition(storageRoot), storageRoot);
+}
+
+export function bundledOfficialMarketplacePath(storageRoot: string): string {
+  return partitionPath(storageRoot, BUNDLED_PARTITION_FILE);
+}
+
+/** 插件发现与 MCP 配置加载共用：从 bundled 分片内容解析当前官方插件的缓存目录。 */
+export function parseBundledOfficialPluginRoots(
+  value: unknown,
+  storageRoot: string,
+): string[] | undefined {
+  if (!isRecord(value) || value.version !== 1 || !isRecord(value.manifest)) return undefined;
+  const bundledPartition = { manifest: value.manifest };
 
   const officialCacheRoot = resolve(storageRoot, "cache", ZCODE_OFFICIAL_PLUGIN_MARKETPLACE);
   return readPluginEntries(bundledPartition.manifest).flatMap((plugin) => {
@@ -54,9 +84,9 @@ export function loadBundledOfficialPluginRootsSync(storageRoot: string): string[
   });
 }
 
-function rebuildOfficialMarketplaceSync(storageRoot: string): Record<string, unknown> {
-  const bundledPartition = readBundledPartition(storageRoot);
-  const cdnManifest = readJsonRecord(partitionPath(storageRoot, CDN_PARTITION_FILE));
+async function rebuildOfficialMarketplace(storageRoot: string): Promise<Record<string, unknown>> {
+  const bundledPartition = await readBundledPartition(storageRoot);
+  const cdnManifest = await readJsonRecord(partitionPath(storageRoot, CDN_PARTITION_FILE));
   const bundledManifest = bundledPartition?.manifest;
   const cdnPlugins = readPluginEntries(cdnManifest);
   const cdnPluginNames = new Set(cdnPlugins.map(readPluginName).filter(isDefined));
@@ -65,22 +95,24 @@ function rebuildOfficialMarketplaceSync(storageRoot: string): Record<string, unk
     return name !== undefined && !cdnPluginNames.has(name);
   });
 
-  // Builtin and CDN plugins once had two marketplace ids; the UI treated the builtin market as
-  // sourceless and refreshed it into not-found. Persist both shards independently before merging,
-  // or the startup seed would cover the CDN catalog or vice versa. On name conflicts the
-  // refreshable CDN entry wins, but only filter the merged catalog, never delete the builtin cache.
+  // 内置插件与 CDN 插件曾使用两个 marketplace id，UI 会把内置市场当成
+  // 无 source 的独立市场并在刷新时报 not found。两个分片必须独立持久化后再合并，
+  // 否则应用启动时的 seed 会覆盖 CDN 目录，或 CDN 刷新会覆盖内置目录。同名时以
+  // 可刷新的 CDN 市场条目为准，但只过滤合并目录，不删除应用内置缓存。
   const merged = {
     ...(bundledManifest ?? {}),
     ...(cdnManifest ?? {}),
     name: ZCODE_OFFICIAL_PLUGIN_MARKETPLACE,
     plugins: [...cdnPlugins, ...bundledPlugins],
   };
-  writeJsonFileSync(partitionPath(storageRoot, MERGED_MARKETPLACE_FILE), merged);
+  await writeJsonFile(partitionPath(storageRoot, MERGED_MARKETPLACE_FILE), merged);
   return merged;
 }
 
-function readBundledPartition(storageRoot: string): BundledMarketplacePartition | undefined {
-  const value = readJsonRecord(partitionPath(storageRoot, BUNDLED_PARTITION_FILE));
+async function readBundledPartition(
+  storageRoot: string,
+): Promise<BundledMarketplacePartition | undefined> {
+  const value = await readJsonRecord(partitionPath(storageRoot, BUNDLED_PARTITION_FILE));
   if (!value || value.version !== 1 || !isRecord(value.manifest)) return undefined;
   return {
     manifest: value.manifest,
@@ -124,27 +156,17 @@ function partitionPath(storageRoot: string, fileName: string): string {
   return join(storageRoot, "marketplaces", ZCODE_OFFICIAL_PLUGIN_MARKETPLACE, fileName);
 }
 
-function readJsonRecord(path: string): Record<string, unknown> | undefined {
+async function readJsonRecord(path: string): Promise<Record<string, unknown> | undefined> {
   try {
-    const value = JSON.parse(readFileSync(path, "utf8")) as unknown;
+    const value = JSON.parse(await readFile(path, "utf8")) as unknown;
     return isRecord(value) ? value : undefined;
   } catch {
     return undefined;
   }
 }
 
-function writeJsonFileSync(path: string, value: unknown): void {
-  const contents = `${JSON.stringify(value, null, 2)}\n`;
-  mkdirSync(dirname(path), { recursive: true });
-  try {
-    // The official catalog rebuilds every startup; rewriting identical bytes raises the odds of
-    // antivirus/indexer locks on Windows. Skip only byte-identical single-file writes;
-    // read failure or changed content still writes with the original failure semantics.
-    if (readFileSync(path, "utf8") === contents) return;
-  } catch {
-    // Missing or temporarily unreadable file: write anyway, letting real update failures surface.
-  }
-  writeFileSync(path, contents, "utf8");
+async function writeJsonFile(path: string, value: unknown): Promise<void> {
+  await writePluginTextIfChanged(path, `${JSON.stringify(value, null, 2)}\n`);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

@@ -13,7 +13,9 @@ import { filePartToContentBlock } from "../src/agent/file-part-hydration.js";
 import {
   MessageHistoryImpl,
   countContextPrefixMessages,
+  createRuntimeUserEntry,
   realUserRuntimeMetadata,
+  systemReminderAttachmentEntry,
 } from "../src/agent/message-history.js";
 import { hydrateMessageHistoryFromSession } from "../src/agent/session-history-hydrator.js";
 import { buildRuntimeUserEntriesFromTurn } from "../src/runtime/helpers/conversation.js";
@@ -424,6 +426,175 @@ describe("session history hydrator", () => {
     ]);
   });
 
+  it("restores entry time from the persisted rows", async () => {
+    // 静默提醒按条目时间计时（meta-user-context.md「Silent-turn reminder」）：assistant 用 time.completed，
+    // 缺失时用 time.created；其余条目用 time.created。同一条 assistant 拆出的条目与它的工具结果共用这条时间。
+    const sessionID = createSessionId("hydrate-entry-time");
+    const userID = createMessageId("user-entry-time");
+    const assistantID = createMessageId("assistant-entry-time");
+    const reminderID = createMessageId("reminder-entry-time");
+    const pendingID = createMessageId("assistant-entry-time-pending");
+    const assistant = (
+      id: ReturnType<typeof createMessageId>,
+      time: { created: number; completed?: number },
+      parts: MessageWithParts["parts"],
+    ): MessageWithParts => ({
+      info: {
+        id,
+        sessionID,
+        role: "assistant",
+        time,
+        parentID: userID,
+        modelID,
+        providerID,
+        mode: "build",
+        agent: "zcode-agent",
+        path: { cwd: "/tmp/project", root: "/tmp/project" },
+        cost: 0,
+        tokens: emptyTokens(),
+      },
+      parts,
+    });
+    const history = new MessageHistoryImpl();
+    await hydrateMessageHistoryFromSession({
+      history,
+      messages: [
+        userMessage(sessionID, userID, "inspect the code", 1_000),
+        assistant(assistantID, { created: 2_000, completed: 5_000 }, [
+          {
+            id: createPartId("entry-time-tool"),
+            callID: "inspect_1",
+            messageID: assistantID,
+            sessionID,
+            state: {
+              input: { path: "a.ts" },
+              output: "file body",
+              status: "completed",
+              title: "Read",
+              metadata: { schemaVersion: 1 },
+              time: { start: 3_000, end: 4_000 },
+            },
+            tool: "Read",
+            type: "tool",
+          },
+        ]),
+        {
+          info: {
+            id: reminderID,
+            sessionID,
+            role: "user",
+            time: { created: 6_000 },
+            agent: "zcode-agent",
+            synthetic: true,
+            visibility: "model-only",
+          },
+          parts: [
+            {
+              id: createPartId("entry-time-reminder"),
+              messageID: reminderID,
+              sessionID,
+              synthetic: true,
+              text: "The user hasn't heard from you in a while.",
+              type: "text",
+              metadata: { runtimeMessage: { source: "silent_turn_reminder" } },
+            },
+          ],
+        },
+        assistant(pendingID, { created: 7_000 }, [
+          {
+            id: createPartId("entry-time-text"),
+            messageID: pendingID,
+            sessionID,
+            text: "Still inspecting.",
+            type: "text",
+          },
+        ]),
+      ],
+    });
+
+    expect(
+      history
+        .toRuntimeEntries()
+        .map((entry) => [
+          entry.kind === "attachment" ? entry.metadata.source : entry.message.role,
+          entry.time,
+        ]),
+    ).toEqual([
+      ["user", 1_000],
+      ["assistant", 5_000],
+      ["tool", 5_000],
+      ["silent_turn_reminder", 6_000],
+      ["assistant", 7_000],
+    ]);
+  });
+
+  it("restores is_error for completed error results from the persisted marker only", async () => {
+    const sessionID = createSessionId("hydrate-completed-error-marker");
+    const userID = createMessageId("user-completed-error-marker");
+    const assistantID = createMessageId("assistant-completed-error-marker");
+    const history = new MessageHistoryImpl();
+    history.init("system prompt");
+    const completedBash = (callID: string, output: string, metadata: Record<string, unknown>) => ({
+      id: createPartId(callID),
+      callID,
+      messageID: assistantID,
+      sessionID,
+      state: {
+        input: { command: "exit 3" },
+        output,
+        status: "completed" as const,
+        title: "Bash",
+        metadata: { schemaVersion: 1, ...metadata },
+        time: { start: 3, end: 4 },
+      },
+      tool: "Bash",
+      type: "tool" as const,
+    });
+
+    await hydrateMessageHistoryFromSession({
+      history,
+      messages: [
+        userMessage(sessionID, userID, "run the command", 1),
+        {
+          info: {
+            id: assistantID,
+            sessionID,
+            role: "assistant",
+            time: { created: 2 },
+            parentID: userID,
+            modelID,
+            providerID,
+            mode: "build",
+            agent: "zcode-agent",
+            path: { cwd: "/tmp/project", root: "/tmp/project" },
+            cost: 0,
+            tokens: emptyTokens(),
+          },
+          parts: [
+            completedBash("bash_marked", "Exit code 3\nAUDIT_FAIL", { providerIsError: true }),
+            // 修复前存下的 part 没有标记：按成功结果回放，不按 `Exit code` 文字推断。
+            completedBash("bash_legacy", "Exit code 3\nAUDIT_FAIL", {}),
+          ],
+        },
+      ],
+    });
+
+    expect(providerMessages(history)).toContainEqual({
+      role: "tool",
+      content: "Exit code 3\nAUDIT_FAIL",
+      isError: true,
+      toolCallId: "bash_marked",
+      toolName: "Bash",
+    });
+    expect(providerMessages(history)).toContainEqual({
+      role: "tool",
+      content: "Exit code 3\nAUDIT_FAIL",
+      isError: false,
+      toolCallId: "bash_legacy",
+      toolName: "Bash",
+    });
+  });
+
   it("rebuilds supported tool media and keeps unsupported binary attachments textual", async () => {
     const sessionID = createSessionId("hydrate-tool-video-attachment");
     const userID = createMessageId("user-tool-video-attachment");
@@ -734,6 +905,65 @@ describe("session history hydrator", () => {
     ]);
   });
 
+  it("restores the signature repair marker from assistant metadata", async () => {
+    const sessionID = createSessionId("hydrate-repair-marker");
+    const history = new MessageHistoryImpl();
+    history.init("system prompt");
+    const assistant = (id: string, parentID: ReturnType<typeof createMessageId>, text: string) => ({
+      info: {
+        id: createMessageId(id),
+        sessionID,
+        role: "assistant" as const,
+        time: { created: 2 },
+        parentID,
+        modelId: modelID,
+        providerId: providerID,
+        mode: "build",
+        agent: "zcode-agent",
+        path: { cwd: "/tmp/project", root: "/tmp/project" },
+        cost: 0,
+        tokens: emptyTokens(),
+      },
+      parts: [
+        {
+          id: createPartId(`${id}-reasoning`),
+          messageID: createMessageId(id),
+          sessionID,
+          text: `${text} thinking`,
+          type: "reasoning" as const,
+          metadata: { anthropic: { signature: `sig_${id}` } },
+          time: { start: 2, end: 3 },
+        },
+        {
+          id: createPartId(`${id}-text`),
+          messageID: createMessageId(id),
+          sessionID,
+          text,
+          type: "text" as const,
+        },
+      ],
+    });
+    const repaired = assistant("assistant-repaired", createMessageId("user-first"), "repaired");
+    const repairedWithMarker = {
+      ...repaired,
+      info: { ...repaired.info, metadata: { signedReasoningReset: true } },
+    };
+
+    await hydrateMessageHistoryFromSession({
+      history,
+      messages: [
+        userMessage(sessionID, createMessageId("user-first"), "first", 1),
+        repairedWithMarker,
+        userMessage(sessionID, createMessageId("user-second"), "second", 3),
+        assistant("assistant-later", createMessageId("user-second"), "later"),
+      ],
+    });
+
+    const assistants = providerMessages(history).filter((message) => message.role === "assistant");
+    // 冷恢复后标记必须回到同一条 assistant，投影才会继续去掉修复前的签名 thinking。
+    expect(assistants.map((message) => message.signedReasoningReset)).toEqual([true, undefined]);
+  });
+
   it("resumes from the latest compaction message instead of replaying stale history", async () => {
     const sessionID = createSessionId("hydrate-compact");
     const oldUserID = createMessageId("old-user");
@@ -782,47 +1012,6 @@ describe("session history hydrator", () => {
     ]);
   });
 
-  it("hydrates persisted background task notifications as user-role task notifications", async () => {
-    const sessionID = createSessionId("hydrate-background-task-notice");
-    const userID = createMessageId("background-task-notice");
-    const history = new MessageHistoryImpl();
-    history.init("system prompt");
-
-    await hydrateMessageHistoryFromSession({
-      history,
-      messages: [
-        {
-          info: {
-            id: userID,
-            sessionID,
-            role: "user",
-            time: { created: 1 },
-            agent: "zcode-agent",
-            model: { providerID, modelID },
-          },
-          parts: [
-            {
-              id: createPartId("background-task-notice-text"),
-              messageID: userID,
-              metadata: { source: "background_task" },
-              sessionID,
-              synthetic: true,
-              text: "<task-notification>\n<status>completed</status>\n</task-notification>",
-              type: "text",
-            },
-          ],
-        },
-      ],
-    });
-
-    const content = String(providerMessages(history)[1]?.content);
-    expect(providerMessages(history)[1]?.role).toBe("user");
-    expect(content).not.toContain("<system-reminder>");
-    expect(content).toContain("<task-notification>");
-    expect(content).toContain("</task-notification>");
-    expect(content).not.toContain("</system-reminder>");
-  });
-
   it("hydrates persisted synthetic background task notifications as direct user entries", async () => {
     const sessionID = createSessionId("hydrate-background-task-metadata");
     const userID = createMessageId("background-task-metadata");
@@ -864,6 +1053,13 @@ describe("session history hydrator", () => {
       },
     });
     expect(hydratedEntry?.metadata?.source).not.toBe("task_status");
+    expect(providerMessages(history)).toEqual([
+      { role: "system", content: "system prompt" },
+      {
+        role: "user",
+        content: "<task-notification>\n<status>completed</status>\n</task-notification>",
+      },
+    ]);
     expect(JSON.stringify(providerMessages(history))).not.toContain("projectionPolicy");
   });
 
@@ -1258,8 +1454,14 @@ describe("session history hydrator", () => {
       '<plugin_reference>\nPlugins:\n- id: "demo@mkt-a"\n  skills: ["demo:search"]\n  mcp_servers: []\n</plugin_reference>';
     const liveHistory = new MessageHistoryImpl();
     liveHistory.init("system prompt");
-    liveHistory.addUser("use the referenced plugin", realUserRuntimeMetadata());
-    liveHistory.addAttachment("plugin_reference", reminder);
+    // live 条目加入历史的时间与持久化行的时间相同。
+    liveHistory.addEntries([
+      {
+        ...createRuntimeUserEntry("use the referenced plugin", realUserRuntimeMetadata()),
+        time: 1,
+      },
+      { ...systemReminderAttachmentEntry("plugin_reference", reminder), time: 2 },
+    ]);
 
     await hydrateMessageHistoryFromSession({
       history,
@@ -1619,7 +1821,6 @@ describe("session history hydrator", () => {
           'Called the Read tool with the following input: {"file_path":"docs/notes.md"}\nResult of calling the Read tool:\n1\t# Notes\n2\tRemember SR6.',
       },
     ]);
-    expect(JSON.stringify(providerMessages(history))).not.toContain("<system-reminder>");
   });
 
   it("restores an attachment-only text turn with the same live and hydrated provider history", async () => {
@@ -1651,7 +1852,13 @@ describe("session history hydrator", () => {
     } satisfies ResolvedTurnAttachment;
     const liveHistory = new MessageHistoryImpl();
     liveHistory.init("system prompt");
-    liveHistory.addEntries(buildRuntimeUserEntriesFromTurn("", [resolvedAttachment]));
+    // live 条目加入历史的时间与持久化行的时间相同。
+    liveHistory.addEntries(
+      buildRuntimeUserEntriesFromTurn("", [resolvedAttachment]).map((entry) => ({
+        ...entry,
+        time: 1,
+      })),
+    );
 
     const hydratedHistory = new MessageHistoryImpl();
     hydratedHistory.init("system prompt");
@@ -1881,7 +2088,13 @@ describe("session history hydrator", () => {
     } satisfies ResolvedTurnAttachment;
     const liveHistory = new MessageHistoryImpl();
     liveHistory.init("system prompt");
-    liveHistory.addEntries(buildRuntimeUserEntriesFromTurn("", [resolvedAttachment]));
+    // live 条目加入历史的时间与持久化行的时间相同。
+    liveHistory.addEntries(
+      buildRuntimeUserEntriesFromTurn("", [resolvedAttachment]).map((entry) => ({
+        ...entry,
+        time: 1,
+      })),
+    );
 
     const hydratedHistory = new MessageHistoryImpl();
     hydratedHistory.init("system prompt");
@@ -2034,11 +2247,11 @@ describe("session history hydrator", () => {
       {
         role: "user",
         content: [
+          { type: "text", text: "inspect if needed" },
           {
             type: "text",
             text: "[Attached application/octet-stream: /tmp/project/assets/demo.mp4]",
           },
-          { type: "text", text: "inspect if needed" },
         ],
       },
     ]);
@@ -2107,7 +2320,6 @@ describe("session history hydrator", () => {
         ].join("\n"),
       },
     ]);
-    expect(JSON.stringify(messages)).not.toContain("<system-reminder>");
   });
 
   it("keeps a source-less inline image with a data URL on the existing projection path", async () => {

@@ -60,17 +60,32 @@ function createSkillPort(): SkillPort {
 }
 
 function createMcpPort(statuses: Record<string, McpServerStatus>): McpPort {
+  const tools = [
+    {
+      serverName: "plugin:demo:main",
+      toolName: "lookup",
+      inputSchema: { type: "object", properties: {} },
+      annotations: { readOnlyHint: true },
+    },
+  ];
   return {
+    getToolSnapshot: () =>
+      Object.fromEntries(
+        Object.entries(statuses).map(([name, status]) => [
+          name,
+          {
+            status,
+            tools:
+              status.status === "connected"
+                ? tools.filter((tool) => tool.serverName === name)
+                : undefined,
+            toolsVersion: "1",
+          },
+        ]),
+      ),
     connectConfiguredServers: async () => ({
       statuses,
-      tools: [
-        {
-          serverName: "plugin:demo:main",
-          toolName: "lookup",
-          inputSchema: { type: "object", properties: {} },
-          annotations: { readOnlyHint: true },
-        },
-      ],
+      tools,
     }),
     connectServer: async () => ({
       status: "connected",
@@ -79,7 +94,7 @@ function createMcpPort(statuses: Record<string, McpServerStatus>): McpPort {
       updatedAt: "now",
     }),
     disconnectServer: async () => undefined,
-    // 注意：reminder 的 connected 判定读取 live status()，不是启动快照——断线语义靠它成立。
+    // 端口状态与工具快照来自同一份内存记录。
     status: async () => statuses,
     listTools: async () => [],
     callTool: async () => ({ content: [{ type: "text", text: "ok" }] }),

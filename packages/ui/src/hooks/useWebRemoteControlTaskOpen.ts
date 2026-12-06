@@ -1,4 +1,3 @@
-import { useCallback, useMemo, useState } from "react";
 import type {
   WebRemoteControlMobileNavigationIntent,
   WebRemoteControlTaskTarget,
@@ -33,11 +32,7 @@ interface OpenWebRemoteControlTaskOptions {
 }
 
 function isDisconnectedRemoteWorkspaceBridgeError(message: string): boolean {
-  // Match the desktop main copy verbatim (webRemoteControlManager): keep fragments stable.
-  return (
-    message.includes("remote workspace is not connected") ||
-    message.includes("reconnect before creating a bridge")
-  );
+  return message.includes("远程工作区尚未连接") || message.includes("请先重连");
 }
 
 export async function openWebRemoteControlTask({
@@ -67,16 +62,16 @@ export async function openWebRemoteControlTask({
     if (markTaskReadOnOpen && typeof task.unreadAt === "number" && switcher.markTaskRead) {
       const logReadFailure = (err: unknown) => {
         const message = err instanceof Error ? err.message : String(err);
-        // A failed read must not block opening; the authoritative tasks-index snapshot restores the dot.
-        logger.warn("[useWebRemoteControlTaskOpen] failed to mark phone task read", {
+        // 未读写入失败不能阻止用户打开任务；返回首页后由权威 tasks-index 快照恢复蓝点。
+        logger.warn("[useWebRemoteControlTaskOpen] 标记手机端 task 已读失败", {
           error: message,
           taskId: task.taskId,
           workspaceKey: taskWorkspaceKey,
         });
       };
       try {
-        // Fix: the dot comes from the desktop push and this Root's query cache may lag;
-        // express user-seen explicitly, not via desktop selection cache hits.
+        // 修复原因：手机端项目侧栏的未读来自 Host 的 task 行快照，当前 Root 的 query cache
+        // 可能尚未水合。这里显式表达“用户已查看”，不能继续依赖桌面选择逻辑的 cache 命中。
         void switcher.markTaskRead(task).catch(logReadFailure);
       } catch (err) {
         logReadFailure(err);
@@ -87,7 +82,7 @@ export async function openWebRemoteControlTask({
       await switcher.updateMobileViewState?.(taskWorkspaceKey, task.taskId);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      logger.error("[useWebRemoteControlTaskOpen] failed to update phone seen state", {
+      logger.error("[useWebRemoteControlTaskOpen] 更新手机端查看状态失败", {
         error: message,
         taskId: task.taskId,
         workspaceKey: taskWorkspaceKey,
@@ -101,7 +96,7 @@ export async function openWebRemoteControlTask({
   onSwitchingChange?.(true);
   setSwitchingTaskKey?.(rowKey);
   setError?.(null);
-  logger.info("[useWebRemoteControlTaskOpen] switching remote workspace", {
+  logger.info("[useWebRemoteControlTaskOpen] 开始切换远控 workspace", {
     taskId: task.taskId,
     workspaceKey: taskWorkspaceKey,
   });
@@ -109,14 +104,19 @@ export async function openWebRemoteControlTask({
   try {
     await switcher.switchWorkspace(taskWorkspaceKey, {
       taskId: task.taskId,
+      ...(task.hostId ? { taskHostId: task.hostId } : {}),
       ...(mobileNavigationIntent ? { mobileNavigationIntent } : {}),
       ...(markTaskReadOnOpen && typeof task.unreadAt === "number"
         ? { markTaskReadExpectedUnreadAt: task.unreadAt }
         : {}),
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    logger.error("[useWebRemoteControlTaskOpen] failed to open remote task", {
+    // bridge requester 拒绝的是保留 reason 的普通对象；直接 String 会丢掉错误文本。
+    const message =
+      err && typeof err === "object" && "message" in err && typeof err.message === "string"
+        ? err.message
+        : String(err);
+    logger.error("[useWebRemoteControlTaskOpen] 打开远程 task 失败", {
       error: message,
       taskId: task.taskId,
       workspaceKey: taskWorkspaceKey,
@@ -124,77 +124,12 @@ export async function openWebRemoteControlTask({
     setSwitchingTaskKey?.(null);
     onSwitchingChange?.(false);
     if (isDisconnectedRemoteWorkspaceBridgeError(message)) {
-      // Bugfix: after a phone reconnect the list may lag the new remoteSessionId and task open
-      // gets rejected by desktop main; return home to show reconnect state instead of
-      // a chat-page error.
+      // Bugfix: 手机端重连后 workspace list 可能还没同步到新的 remoteSessionId，
+      // 此时打开 task 会被 desktop main 拒绝创建 bridge。这里退回项目侧栏首页，
+      // 让用户看到断开态和重连按钮，而不是停在聊天页错误提示里。
       onNavigateHome?.();
       return;
     }
     setError?.(message);
   }
-}
-
-export function useWebRemoteControlTaskOpen({
-  activeTaskId,
-  activeWorkspaceIdentity,
-  activeWorkspacePath,
-  markTaskReadOnOpen,
-  mobileNavigationIntent,
-  onNavigateHome,
-  onNavigateToChat,
-  onSelectTask,
-  onSwitchingChange,
-  onTaskOpen,
-  switcher,
-}: Omit<OpenWebRemoteControlTaskOptions, "setError" | "setSwitchingTaskKey" | "task">) {
-  const [switchingTaskKey, setSwitchingTaskKey] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const activeWorkspaceKey = useMemo(
-    () =>
-      resolveWebRemoteControlWorkspaceKey({
-        workspacePath: activeWorkspacePath,
-        workspaceIdentity: activeWorkspaceIdentity,
-      }),
-    [activeWorkspaceIdentity, activeWorkspacePath],
-  );
-  const openTask = useCallback(
-    (task: WebRemoteControlTaskTarget) => {
-      void openWebRemoteControlTask({
-        activeTaskId,
-        activeWorkspaceIdentity,
-        activeWorkspacePath,
-        markTaskReadOnOpen,
-        mobileNavigationIntent,
-        onNavigateHome,
-        onNavigateToChat,
-        onSelectTask,
-        onSwitchingChange,
-        onTaskOpen,
-        setError,
-        setSwitchingTaskKey,
-        switcher,
-        task,
-      });
-    },
-    [
-      activeTaskId,
-      activeWorkspaceIdentity,
-      activeWorkspacePath,
-      markTaskReadOnOpen,
-      mobileNavigationIntent,
-      onNavigateHome,
-      onNavigateToChat,
-      onSelectTask,
-      onSwitchingChange,
-      onTaskOpen,
-      switcher,
-    ],
-  );
-
-  return {
-    activeWorkspaceKey,
-    error,
-    openTask,
-    switchingTaskKey,
-  };
 }

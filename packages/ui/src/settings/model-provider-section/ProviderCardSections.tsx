@@ -1,10 +1,9 @@
-/* eslint-disable max-lines -- provider cards still centralize tightly coupled sections during migration; remove when split. */
+/* eslint-disable max-lines -- 模型供应商卡片仍在迁移期集中维护多个紧耦合区块，后续拆分时再移除。 */
 import {
   useCallback,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
-  type RefObject,
   type ReactNode,
 } from "react";
 import type {
@@ -21,7 +20,7 @@ import {
   TID_MODEL_PROVIDER_NAME_EDIT_BUTTON,
   TID_MODEL_PROVIDER_NAME_INPUT,
   testId,
-} from "@zcode/shared";
+} from "@zcode/shared/test-ids";
 import { InfoIcon, LockKeyholeIcon, Plus, Pencil, Trash2, MoreHorizontal } from "lucide-react";
 import { Button } from "@/components/ui/button.js";
 import { Input } from "@/components/ui/input.js";
@@ -73,7 +72,6 @@ export function ProviderCardHeader({
   logo,
   editingName,
   nameValue,
-  nameInputRef,
   nameEditable = true,
   onNameChange,
   onNameBlur,
@@ -89,7 +87,6 @@ export function ProviderCardHeader({
   logo?: ProviderConfigObject["logo"];
   editingName: boolean;
   nameValue: string;
-  nameInputRef: RefObject<HTMLInputElement | null>;
   nameEditable?: boolean;
   onNameChange: (value: string) => void;
   onNameBlur: () => void;
@@ -112,7 +109,7 @@ export function ProviderCardHeader({
         {editingName ? (
           <Input
             {...TECHNICAL_INPUT_ATTRIBUTES}
-            ref={nameInputRef}
+            autoFocus
             data-testid={TID_MODEL_PROVIDER_NAME_INPUT}
             type="text"
             size="lg"
@@ -150,10 +147,11 @@ export function ProviderCardHeader({
             <DropdownMenuContent
               align="end"
               onCloseAutoFocus={(event) => {
-                // After rename, focus goes to the input; the menu closing must not steal it back for the trigger.
+                // 退场动画中的菜单仍会因鼠标移动抢焦点，必须关闭后再挂载并聚焦输入框。
                 if (renameRequestedRef.current) {
                   event.preventDefault();
                   renameRequestedRef.current = false;
+                  onStartEditName();
                 }
               }}
             >
@@ -162,7 +160,6 @@ export function ProviderCardHeader({
                   data-testid={TID_MODEL_PROVIDER_NAME_EDIT_BUTTON}
                   onSelect={() => {
                     renameRequestedRef.current = true;
-                    onStartEditName();
                   }}
                 >
                   <Pencil className="size-3.5" />
@@ -340,7 +337,7 @@ function createEmptyModel(): ProviderSettingsFormModel {
     modelId: "",
     builtin: false,
     personalConfig: {},
-    // An empty id has no resolved model config; hardcoded levels would read as smart recommendations.
+    // 空 ID 尚未解析模型配置，硬编码档位会被误认为智能推荐。
     config: {
       properties: { supportsToolCall: true },
     },
@@ -430,7 +427,7 @@ export function ProviderModelsSection({
 
   const handleAddDialogOpenChange = useCallback(
     (open: boolean) => {
-      // Close/reopen during save lets the old request kill the new draft; wait for this submit before ending the edit.
+      // 保存中的关闭/再打开会让旧请求结束掉新草稿，等待本次提交完成再结束编辑。
       if (addSavingRef.current) return;
       if (!open) {
         cancelAddDialog();
@@ -452,7 +449,7 @@ export function ProviderModelsSection({
         setAddDraftErrorField(result.field);
         return false;
       }
-      // Fire-and-close lost input on failure; the save completing is the end boundary.
+      // 过去只发起异步添加就关闭弹窗，失败后输入也丢了；以实际保存完成作为结束边界。
       await onAddModel(result.model);
       setAddDialogOpen(false);
       editor.reset(createEmptyModel());

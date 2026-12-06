@@ -6,24 +6,21 @@ import type {
   OAuthSessionCallbackResult,
   UserInfo,
 } from "@zcode/shared";
-import {
-  DesktopCommandIds,
-  resolveProviderFamilyDomainFromOAuthProvider,
-  ZCODE_JWT_INVALID_BROADCAST_CHANNEL,
-} from "@zcode/shared";
+import { ZCODE_JWT_INVALID_BROADCAST_CHANNEL } from "@zcode/shared";
 import type { IServiceAccessor } from "@zcode/services";
 import { useAlertDialog } from "@/hooks/useAlertDialog.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import { reportAppTelemetryEvent, resolveProviderTelemetryLabel } from "@/lib/appTelemetry.js";
 import { logger } from "@/logger.js";
-import { setProviderFamilyDomain } from "@/lib/providerFamilyDomainSettings.js";
 import type { ModelProviderFamilyConnectionSelection } from "@/lib/modelProviderFamilyConnectionSelection.js";
 import {
   refreshLatestModelProviderFamilySelectionAfterLogin,
   refreshRestoredOAuthProviderFamilyAfterStartup,
 } from "@/root/oauthProviderFamilySelectionRefresh.js";
-import { applyCachedOAuthSessionRestoreResult } from "@/root/oauthCachedSessionRestore.js";
-import { markZcodeJwtInvalidRestart } from "@/root/zcodeJwtInvalidRestartMarker.js";
+import {
+  applyCachedOAuthSessionRestoreResult,
+  requestOAuthReauthentication,
+} from "@/root/oauthCachedSessionRestore.js";
 import { shouldApplyOAuthPollingFailure } from "@/root/oauthLoginAttemptGuard.js";
 import { useAccountConnectionLossNotification } from "@/root/useAccountConnectionLossNotification.js";
 
@@ -37,42 +34,25 @@ export async function handleOAuthCallbackSuccess(params: {
   ) => Promise<ModelProviderFamilyConnectionSelection | null>;
   refreshAppSettings?: () => Promise<void>;
   refreshProviderState: () => Promise<void>;
-  setProviderFamilyDomain: (provider: OAuthProviderId) => Promise<void>;
   setUser: (user: UserInfo | null) => void;
   setOAuthError: (error: string | null) => void;
 }) {
   const loginProvider = resolveProviderTelemetryLabel(params.result.provider);
   params.setUser(params.result.userInfo);
   params.setOAuthError(null);
-  await params.setProviderFamilyDomain(params.result.provider);
   if (params.refreshLatestModelProviderFamilySelection) {
-    let selection: ModelProviderFamilyConnectionSelection | null = null;
     try {
-      selection = await params.refreshLatestModelProviderFamilySelection(params.result.provider);
+      await params.refreshLatestModelProviderFamilySelection(params.result.provider);
+      // 没有新选择时也可能已纠正账号用不了的 domain；设置缓存只在显式刷新时更新，所以总是刷新。
+      await params.refreshAppSettings?.();
     } catch (error) {
-      // A failed background selectedKey correction only affects the default-connection display; never roll back a completed OAuth login.
-      logger.warn("[Root] Failed to refresh the provider family selectedKey after OAuth login", {
-        provider: params.result.provider,
-        error,
+      // 账号已完成登录；自动初始化冲突或权益查询失败不能回滚主身份。
+      logger.warn("[Root] OAuth 登录后保留既有连接，初始化未完成", {
+        name: error instanceof Error ? error.name : "unknown",
       });
     }
-    const selectedConnection = selection ? JSON.stringify(selection) : "";
-    if (selection && params.refreshAppSettings) {
-      try {
-        // settingService persists selectedKey directly, while the input and context hover
-        // read the renderer settings snapshot. After login, refresh the snapshot before the plan-based
-        // model availability/quota refresh, or the UI keeps the stale selectedKey until settings opens or the app restarts.
-        await params.refreshAppSettings();
-      } catch (error) {
-        logger.warn("[Root] Failed to refresh the app settings snapshot after OAuth login", {
-          provider: params.result.provider,
-          selectedConnection,
-          error,
-        });
-      }
-    }
   }
-  // Once selectedKey and account state settle, refresh Account Source and the registry together.
+  // selectedKey 与账号状态收敛后统一刷新 Account Source 与 Registry。
   await params.refreshProviderState();
   if (loginProvider) {
     void reportAppTelemetryEvent(
@@ -88,7 +68,7 @@ export async function handleOAuthCallbackSuccess(params: {
       "Root",
     );
   }
-  logger.info("[Root] OAuth login succeeded:", params.result.userInfo.username);
+  logger.info("[Root] OAuth 登录成功:", params.result.userInfo.username);
 }
 
 export function useRootOAuthEffects({
@@ -128,12 +108,11 @@ export function useRootOAuthEffects({
   useEffect(() => {
     let disposed = false;
     async function restoreOAuthSessionInBackground() {
-      logger.info("[Root] Restoring the OAuth local session in the background");
+      logger.info("[Root] 后台启动 OAuth 本地会话恢复");
       let hasRestoredUser = false;
       try {
-        // zai/bigmodel OAuth tokens are short-lived; remote validation at startup would
-        // bounce expired-token users straight to signed-out, contradicting signed-in-until-explicit-sign-out.
-        // Read only the user_info cached at login; the displayed state keys off explicit sign-out, not token expiry.
+        // 启动只读缓存及本地有效期；业务 token 已明确过期时直接重新登录，
+        // 不把无 exp 的历史凭据或暂时断网误判成退出。
         const result = await services.oauthService.restoreCachedSessionState();
 
         if (disposed) {
@@ -145,6 +124,8 @@ export function useRootOAuthEffects({
           setUser,
           requestAlert,
           onReauthenticationRequired,
+          shouldReauthenticate: async () =>
+            !disposed && (await services.oauthService.getActiveProvider()) === null,
           copy: {
             title: intl.formatMessage({ id: "login.expired.title" }),
             description: intl.formatMessage({ id: "login.expired.description" }),
@@ -152,20 +133,27 @@ export function useRootOAuthEffects({
           },
         });
       } catch (error) {
-        logger.error("[Root] Failed to restore the OAuth local session:", error);
+        logger.error("[Root] 恢复 OAuth 本地登录态失败:", error);
         if (disposed) {
           return;
         }
       }
 
-      // Restore runs in the background; on a slow network, without an explicit restoring state the
-      // sidebar renders user=null as signed-out while the login dialog still sees the local activeProvider,
-      // a split signed-out-outside/logged-in-inside view.
-      // Settle the state right after the restore flow: footer shows loading, then the final sign-in state.
+      // 启动恢复是异步后台流程，慢网时如果不单独暴露“恢复中”状态，
+      // sidebar 会先按 user=null 渲染成“登录”，而登录弹窗又还能读到本地 activeProvider，
+      // 用户就会看到“外面未登录、弹窗里已登录提供方”的分裂展示。
+      // 这里在恢复主流程结束后立刻落定状态，让 footer 先显示 loading，再收敛到最终登录态。
       setIsRestoringOAuthSession(false);
 
       try {
         if (hasRestoredUser) {
+          try {
+            await services.oauthService.refreshAccountProfile();
+          } catch (error) {
+            logger.warn("[Root] 补充账号关联失败，保留当前登录", {
+              name: error instanceof Error ? error.name : "unknown",
+            });
+          }
           const activeProvider = await services.oauthService.getActiveProvider();
           if (disposed) return;
           await refreshRestoredOAuthProviderFamilyAfterStartup({
@@ -175,14 +163,12 @@ export function useRootOAuthEffects({
           });
         }
 
-        // Keep OAuth session restore and the provider runtime refresh in the background, off the first-paint network path.
+        // OAuth 会话恢复与 Provider Runtime 刷新保持后台执行，避免首屏等待网络链路。
         await refreshProviderState();
       } catch (error) {
-        // A failed startup refresh must not skip later subscriptions, or account-invalid coordination stops forever once offline.
-        // Keep the current facts and let normal Provider View updates drive; no retry loop.
-        logger.warn("[Root] Startup account config refresh failed; watching later updates", {
-          error,
-        });
+        // 启动刷新失败不能跳过后续订阅，否则网络恢复后账号失效协调也永久停止。
+        // 保留当前事实，继续由 Provider View 的正常更新驱动，不另起重试循环。
+        logger.warn("[Root] 启动账号配置刷新失败，继续观察后续更新", { error });
       }
     }
 
@@ -204,37 +190,37 @@ export function useRootOAuthEffects({
 
   useEffect(() => {
     let disposed = false;
+    let promptPending = false;
     const disposable = services.broadcastService.onMessage((message) => {
-      if (message.channel !== ZCODE_JWT_INVALID_BROADCAST_CHANNEL || disposed) {
+      if (message.channel !== ZCODE_JWT_INVALID_BROADCAST_CHANNEL || disposed || promptPending) {
         return;
       }
-      void (async () => {
-        const confirmed = await requestAlert({
+      promptPending = true;
+      // 业务 token 撤销后仍显示头像并要求重启会阻断恢复；与启动过期共用 Welcome 登录入口。
+      void requestOAuthReauthentication({
+        setUser,
+        requestAlert,
+        onReauthenticationRequired: () => {
+          if (!disposed) onReauthenticationRequired();
+        },
+        shouldReauthenticate: async () =>
+          !disposed && (await services.oauthService.getActiveProvider()) === null,
+        copy: {
           title: intl.formatMessage({ id: "login.expired.title" }),
           description: intl.formatMessage({ id: "login.expired.description" }),
-          actionLabel: intl.formatMessage({ id: "login.expired.restart" }),
+          actionLabel: intl.formatMessage({ id: "login.expired.action" }),
+        },
+      })
+        .catch((error) => logger.error("[Root] 登录失效恢复提示失败", { error }))
+        .finally(() => {
+          promptPending = false;
         });
-        if (disposed) {
-          return;
-        }
-        if (!confirmed) {
-          onReauthenticationRequired();
-          return;
-        }
-        markZcodeJwtInvalidRestart();
-        if (typeof window !== "undefined" && !("zcode" in window)) {
-          // Web has no Electron RelaunchApp; reload right after writing the marker, avoiding a zombie login state.
-          window.location.reload();
-          return;
-        }
-        await platform.executeDesktopCommand(DesktopCommandIds.RelaunchApp);
-      })();
     });
     return () => {
       disposed = true;
       disposable.dispose();
     };
-  }, [intl, onReauthenticationRequired, platform, requestAlert, services.broadcastService]);
+  }, [intl, onReauthenticationRequired, requestAlert, services.broadcastService, setUser]);
 
   useEffect(() => {
     if (!oauthPollingActive) {
@@ -264,12 +250,6 @@ export function useRootOAuthEffects({
               refreshLatestModelProviderFamilySelectionAfterLogin({ provider, services }),
             refreshAppSettings,
             refreshProviderState,
-            setProviderFamilyDomain: async (provider) => {
-              const domain = resolveProviderFamilyDomainFromOAuthProvider(provider);
-              if (domain) {
-                await setProviderFamilyDomain(services.settingService, domain);
-              }
-            },
             setUser,
             setOAuthError,
           });
@@ -290,7 +270,7 @@ export function useRootOAuthEffects({
             oauthLoginSucceededRef.current,
             ownSuccessHandlerFailed ? false : oauthLoginSuccessInFlightRef.current,
           );
-          logger.warn("[Root] OAuth polling failure verdict", {
+          logger.warn("[Root] OAuth polling 失败判定", {
             succeeded: oauthLoginSucceededRef.current,
             successInFlight: oauthLoginSuccessInFlightRef.current,
             shouldApplyFailure,
@@ -298,7 +278,7 @@ export function useRootOAuthEffects({
           if (shouldApplyFailure) {
             setOAuthError(intl.formatMessage({ id: "login.oauth.loginFailure" }));
           }
-          logger.error("[Root] OAuth polling handling failed:", error);
+          logger.error("[Root] OAuth 轮询处理失败:", error);
         })
         .finally(() => {
           pollInFlight = false;
@@ -325,17 +305,17 @@ export function useRootOAuthEffects({
     const disposeOAuth = platform.onOAuthCallback(async (url) => {
       try {
         const result = await services.oauthService.handleCallback(url);
-        // Canceling or switching flows invalidates received callbacks; an empty result is normal, not a login error.
+        // 取消或切换 flow 会使已接收的回调失效，正常空结果不能被当作登录异常。
         if (!result) {
-          logger.info("[Root] Ignored a stale OAuth callback");
+          logger.info("[Root] 已忽略失效 OAuth 回调");
           return;
         }
         if (result.kind === "attribution") {
-          logger.info("[Root] Cached OAuth login attribution params:", result.provider);
+          logger.info("[Root] OAuth 登录归因参数已缓存:", result.provider);
           return;
         }
         if (result.kind === "duplicate") {
-          logger.info("[Root] Ignored a late OAuth deep link after polling completed");
+          logger.info("[Root] 已忽略 polling 完成后的迟到 OAuth deep link");
           return;
         }
 
@@ -351,13 +331,6 @@ export function useRootOAuthEffects({
             }),
           refreshAppSettings,
           refreshProviderState,
-          setProviderFamilyDomain: async (provider) => {
-            const domain = resolveProviderFamilyDomainFromOAuthProvider(provider);
-            if (!domain) {
-              return;
-            }
-            await setProviderFamilyDomain(services.settingService, domain);
-          },
           setUser,
           setOAuthError,
         });
@@ -367,9 +340,9 @@ export function useRootOAuthEffects({
         setOAuthPollingActive(false);
         markOAuthSuccess(result.provider);
       } catch (err) {
-        // Raw OAuth errors used to go straight into the UI, exposing provider/token failure details.
-        // The login page keeps one uniform retryable message; details go to the logger for diagnosis.
-        // After polling succeeds, late/duplicate deep links can arrive; their failure must not overwrite the completed login.
+        // 之前把底层 OAuth 错误原文写入 UI，用户会看到 provider/token 等具体失败原因。
+        // 登录页只保留统一可重试提示，具体原因继续进入 logger 便于排查。
+        // polling 成功后可能收到迟到/重复的 deep-link；该回调失败不能覆盖已完成的登录态。
         const ownSuccessHandlerFailed = oauthLoginSuccessOwnerRef.current === "deep-link";
         if (ownSuccessHandlerFailed) {
           oauthLoginSuccessOwnerRef.current = null;
@@ -381,7 +354,7 @@ export function useRootOAuthEffects({
               oauthLoginSucceededRef.current,
               oauthLoginSuccessInFlightRef.current,
             ) && !oauthPollingActive;
-        logger.warn("[Root] OAuth deep-link failure verdict", {
+        logger.warn("[Root] OAuth deep-link 失败判定", {
           succeeded: oauthLoginSucceededRef.current,
           successInFlight: oauthLoginSuccessInFlightRef.current,
           pollingActive: oauthPollingActive,
@@ -390,7 +363,7 @@ export function useRootOAuthEffects({
         if (shouldApplyFailure) {
           setOAuthError(intl.formatMessage({ id: "login.oauth.loginFailure" }));
         }
-        logger.error("[Root] OAuth callback handling failed:", err);
+        logger.error("[Root] OAuth 回调处理失败:", err);
       }
     });
     platform.notifyRendererReady();

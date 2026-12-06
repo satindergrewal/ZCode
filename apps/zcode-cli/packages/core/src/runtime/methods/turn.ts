@@ -1,7 +1,23 @@
-import { beginLocalTurnPreparation, type LocalTtftDetail } from "@zcode/contracts";
+import {
+  PLUGIN_DISCOVERY_INPUT,
+  beginLocalTurnPreparation,
+  type LocalTtftDetail,
+} from "@zcode/contracts";
 import { runtimeInputMetadata } from "../../agent/runtime-input-presentation.js";
+import {
+  buildLifecycleHookContextEntry,
+  commitPendingSessionStartContext,
+  stageSessionStartContext,
+} from "./hooks.js";
+import { refreshWorkspaceTrustAdmission } from "./mcp.js";
 import { withConversationQuotes } from "../helpers/conversation-quotes.js";
-import { ensureGroupTaskPermissionScope } from "./input-intent-persistence.js";
+import {
+  ensureGroupTaskPermissionScope,
+  readFirstMessageAttribution,
+  telemetryInputOrigin,
+  TELEMETRY_INPUT_ORIGIN_ATTRIBUTE,
+} from "./input-intent-persistence.js";
+import { prepareOffPeakTurn } from "../off-peak/runtime.js";
 import {
   CoreErrorType,
   HookEventName,
@@ -14,12 +30,13 @@ import {
   runWithContextAsync,
   traceContextToLogContext,
   TurnMachineImpl,
-  formatLocalIsoDate,
 } from "../deps.js";
 import type {
   HookRunResult,
   MessageId,
   MessagePart,
+  Model,
+  ModelSelection,
   QueryId,
   SessionEvent,
   SessionGoal,
@@ -31,9 +48,9 @@ import {
   createTurnAbortScope,
   throwIfTurnAborted,
   createTurnFailureError,
+  isExternalTurnFault,
   isTurnCancellationError,
   appendTurnOutcomeEvent,
-  buildDateChangeReminderBody,
   buildRuntimeUserEntriesFromTurn,
   buildUserContentFromTurn,
   logResolvedTurnAttachments,
@@ -47,8 +64,9 @@ import type { AgentRuntimeInternal } from "../internal.js";
 import { createRuntimeCommandId } from "../command-queue.js";
 import type { PromptRuntimeCommand } from "../command-queue.js";
 import { enqueueCancellableRuntimeCommand } from "./runtime-command-submit.js";
-import { buildReferencedSessionContextReminderBody } from "../../session-context/read-session-context.js";
+import { buildReferencedSessionContextReminderBody } from "../../session-context/references.js";
 import { runRegularTurnLoop } from "./turn-loop.js";
+import { appendInterruptMarker } from "./interrupt-marker.js";
 import {
   maybeStartDeferredSessionTitleGeneration,
   maybeStartSessionTitleGeneration,
@@ -70,13 +88,22 @@ import { scheduleProjectMemoryExtraction } from "../helpers/project-memory-extra
 import { appendBrowserTurnScreenshot } from "./browser-turn-screenshot.js";
 import { clearBrowserTurnState } from "../../repl/browser-turn-state.js";
 import {
+  acceptSubmissionModelSelection,
+  captureHighspeedFallbackSelection,
   applySubmissionExecutionState,
   createTurnModel,
   resolveExecutionModelRetryBudget,
 } from "./turn-model.js";
 import { rebuildContextPrefix } from "./context-refresh.js";
+import {
+  matchExecutionSelectionCreationFallback,
+  resolveExecutionFallbackCandidates,
+} from "./turn-execution-fallback.js";
 
 const TARGET_RUN_HEARTBEAT_MS = 15_000;
+const MODEL_CREATION_FAILED_MESSAGE = "Model creation failed";
+const MODEL_CREATION_TURN_PHASE = "model_creation";
+const TURN_EXECUTION_FAILED_MESSAGE = "Turn execution failed";
 
 export async function executeTurn(
   this: AgentRuntimeInternal,
@@ -84,8 +111,25 @@ export async function executeTurn(
   attachments?: TurnState["attachments"],
   options?: ExecuteTurnOptions,
 ): Promise<TurnResult> {
+  if (options?.modelExecution) {
+    options = {
+      ...options,
+      modelExecution: captureHighspeedFallbackSelection(this, options.modelExecution),
+    };
+  }
   return await enqueueCancellableRuntimeCommand<TurnResult, PromptRuntimeCommand>(this, {
     abortSignal: options?.abortSignal,
+    onCommandAccepted: () => {
+      // 原始 executeTurn 与协议 admission 共用接纳语义；Loop 开始后不再倒写旧选择。
+      void acceptSubmissionModelSelection(
+        this,
+        options?.intent,
+        options?.traceContext ?? this.rootTraceContext,
+        options?.modelExecution,
+      ).catch((error) => {
+        this.logger?.warn("Accepted model selection projection failed", { error: String(error) });
+      });
+    },
     createCommand: ({ reject, resolve }) => ({
       attachments,
       createdAt: new Date(),
@@ -118,7 +162,8 @@ export async function executeTurnCommand(
   const turnId = startReservation?.turnId ?? createTurnId();
   const queryId = options?.queryId ?? (options?.inputId as QueryId | undefined) ?? createQueryId();
   const displayInput = options?.displayInput ?? input;
-  const turnTraceContext =
+  const inputOrigin = telemetryInputOrigin(options?.intent, options?.traceContext?.attributes);
+  const baseTurnTraceContext =
     startReservation?.traceContext ??
     createChildTraceContext(options?.traceContext ?? this.rootTraceContext, {
       queryId,
@@ -128,6 +173,15 @@ export async function executeTurnCommand(
         turnNumber: this.turnNumber,
       },
     });
+  const turnTraceContext = inputOrigin
+    ? {
+        ...baseTurnTraceContext,
+        attributes: {
+          ...baseTurnTraceContext.attributes,
+          [TELEMETRY_INPUT_ORIGIN_ATTRIBUTE]: inputOrigin,
+        },
+      }
+    : baseTurnTraceContext;
   const traceId = turnTraceContext.traceId;
   const turnStartedAtMs = Date.now();
   const targetRunInputID = options?.inputId ?? String(turnId);
@@ -196,7 +250,20 @@ export async function executeTurnCommand(
       const executionStartedAt = performance.timeOrigin + performance.now();
       beginLocalTurnPreparation(turnTraceContext, "execution")();
       throwIfTurnAborted(turnAbortSignal);
-      let admittedModel;
+      let admittedModel: Model | undefined;
+      let effectiveExecutionSelection = admittedModelSelection;
+      let effectiveRequestDependencies = options?.modelExecution?.requestDependencies;
+      let creationFallback:
+        | {
+            reason: "highspeed_selection_unavailable";
+            fromModelSelection: ModelSelection;
+            toModelSelection: ModelSelection;
+          }
+        | undefined;
+      // 普通轮创建模型失败后仍要保留已接纳输入；这里只记下原始错误，由主生命周期落库并收尾。
+      let creationFailure: { error: unknown } | undefined;
+      // 创建期退回声明命中但所有候选都无法创建：TurnError 归因要带上该事实，Renderer 才能作废匹配卡。
+      let creationFallbackUnavailable = false;
       try {
         admittedModel =
           rewindCommand === null
@@ -226,7 +293,112 @@ export async function executeTurnCommand(
           logEvent: "turn.failed",
           logLabel: "Turn",
         });
-        throw coreError;
+        const selectionFallback = options?.modelExecution?.selectionFallback;
+        if (creationFallbackMatch && admittedModelSelection && selectionFallback) {
+          const skippedCandidates: Array<{
+            source: string;
+            providerId: string;
+            modelId: string;
+            error: string;
+          }> = [];
+          const candidates = resolveExecutionFallbackCandidates({
+            declaredTarget: selectionFallback.target,
+            executionProviderId: admittedModelSelection.providerId,
+            sessionSelection: highspeedFallbackSelection,
+          });
+          for (const candidate of candidates) {
+            try {
+              admittedModel = createTurnModel(this, { selection: candidate.selection });
+              effectiveExecutionSelection = candidate.selection;
+              effectiveRequestDependencies = undefined;
+              creationFallback = {
+                reason: creationFallbackMatch.reason,
+                fromModelSelection: admittedModelSelection,
+                toModelSelection: candidate.selection,
+              };
+              this.logger?.warn(
+                "Execution model selection was unavailable; falling back before the request",
+                {
+                  ...traceContextToLogContext(turnTraceContext),
+                  event: "model.execution_selection.creation_fallback",
+                  module: "core.runtime",
+                  status: "completed",
+                  reason: creationFallbackMatch.reason,
+                  fromProviderId: admittedModelSelection.providerId,
+                  fromModelId: admittedModelSelection.modelId,
+                  toProviderId: candidate.selection.providerId,
+                  toModelId: candidate.selection.modelId,
+                  toSource: candidate.source,
+                  ...(skippedCandidates.length > 0 ? { skippedCandidates } : {}),
+                  errorMessage: error instanceof Error ? error.message : String(error),
+                },
+              );
+              break;
+            } catch (fallbackError) {
+              // Highspeed 已确认不可用后，若普通模型也无法创建，用户应看到可操作的普通模型错误，
+              // 不能继续暴露隐藏执行 Provider 的 Registry 错误。
+              reportedCreationError = fallbackError;
+              skippedCandidates.push({
+                source: candidate.source,
+                providerId: candidate.selection.providerId,
+                modelId: candidate.selection.modelId,
+                error:
+                  fallbackError instanceof Error ? fallbackError.message : String(fallbackError),
+              });
+            }
+          }
+          if (!creationFallback) {
+            creationFallbackUnavailable = true;
+            this.logger?.warn(
+              "Execution model selection was unavailable and no fallback model could be created",
+              {
+                ...traceContextToLogContext(turnTraceContext),
+                event: "model.execution_selection.creation_fallback_unavailable",
+                module: "core.runtime",
+                status: "failed",
+                reason: creationFallbackMatch.reason,
+                fromProviderId: admittedModelSelection.providerId,
+                fromModelId: admittedModelSelection.modelId,
+                skippedCandidates,
+                errorMessage: error instanceof Error ? error.message : String(error),
+              },
+            );
+          }
+        }
+        // Bug 根因：Provider/Model 在 Registry 中短暂缺失时，旧逻辑在请求前直接结束 Turn，
+        // 请求期 selectionFallback 永远没有机会运行。成功创建声明目标后继续既有 Turn 主链。
+        if (!admittedModel) {
+          if (compactInstructions === null) {
+            // Bug 根因：edit/retry 的 branch cut 已提交后，Registry 仍可能在 Core 创建模型前变化；
+            // 已接纳输入必须提升为 TurnStarted + 持久消息，否则只剩历史截断，重启也无法恢复文本。
+            // CR-01：上一版复制了一份落库流程并在主 try 外执行，附件、取消或存储失败会直接穿出，
+            // TurnStarted 之后没有终态，原始创建错误也被覆盖。这里只记下错误，落库与终态交给主链。
+            creationFailure = { error: reportedCreationError };
+          } else {
+            // /compact 不产生用户消息，创建失败直接写终态。
+            turnFailureHandled = true;
+            const coreError = createTurnFailureError(
+              reportedCreationError,
+              turnAbortSignal,
+              MODEL_CREATION_FAILED_MESSAGE,
+            );
+            await appendTurnOutcomeEvent(this, {
+              coreError,
+              events,
+              durationMs: Date.now() - turnStartedAtMs,
+              turnPhase: MODEL_CREATION_TURN_PHASE,
+              inputId: options?.inputId,
+              // 卡身份仍以接纳时冻结的 intent 为准，不能依赖分页窗口中的 userInput 反查。
+              highspeedCardId: options?.intent?.highspeed?.cardId,
+              highspeedFallbackUnavailable: creationFallbackUnavailable,
+              traceContext: turnTraceContext,
+              fallbackMessage: MODEL_CREATION_FAILED_MESSAGE,
+              logEvent: "turn.failed",
+              logLabel: "Turn",
+            });
+            throw coreError;
+          }
+        }
       }
       let phaseStartedAt = startTurnPhase("context_initialization");
       if (this.contextInitialized) {
@@ -238,20 +410,6 @@ export async function executeTurnCommand(
         // would construct the same Prefix twice. The branches are exclusive; one build per model step.
         await this.ensureContextInitialized(turnTraceContext, admittedModel);
       }
-      completeTurnPhase("context_initialization", phaseStartedAt);
-      throwIfTurnAborted(turnAbortSignal);
-      phaseStartedAt = startTurnPhase("session_start_hooks");
-      const sessionStartHookResult = await this.runSessionStartHooks(
-        "startup",
-        turnTraceContext,
-        turnAbortSignal,
-        admittedModel,
-      );
-      completeTurnPhase("session_start_hooks", phaseStartedAt);
-      this.injectHookAdditionalContextIntoMessageHistory(
-        HookEventName.SessionStart,
-        sessionStartHookResult.additionalContexts,
-      );
 
       if (compactInstructions !== null) {
         const compactModel = await applySubmissionExecutionState(
@@ -281,9 +439,16 @@ export async function executeTurnCommand(
           options?.inputId,
         );
       }
-      activeTurn = this.beginActiveTurn(turnId, turnTraceContext, "regular", true, {
-        ...(options?.inputId === undefined ? {} : { inputId: options.inputId }),
-      });
+      // 创建失败轮不会进入 model step，guide 无法被消费；不可 steer 时调用方会改走队列。
+      activeTurn = this.beginActiveTurn(
+        turnId,
+        turnTraceContext,
+        "regular",
+        creationFailure === undefined,
+        {
+          ...(options?.inputId === undefined ? {} : { inputId: options.inputId }),
+        },
+      );
       this.logger?.info("Turn started", {
         ...traceContextToLogContext(turnTraceContext),
         event: "turn.started",
@@ -295,6 +460,10 @@ export async function executeTurnCommand(
       turnMachine = new TurnMachineImpl(turnMachine.start());
       phaseStartedAt = startTurnPhase("session_persistence");
       await this.ensureSessionPersisted(displayInput, turnTraceContext);
+      // SessionStart（startup / resume / fork）的上下文写在本轮输入之前。
+      // 修复原因：以前只写内存，冷恢复后丢失，请求前缀改变、缓存失效。
+      await commitPendingSessionStartContext(this, turnTraceContext);
+      await this.persistPendingWorktreeCreationTimeline(turnTraceContext);
       await ensureGroupTaskPermissionScope(this.sessionStore, this.sessionId, options?.intent);
       // An execution-scoped temp Provider (off-peak jobs) owns this turn model, no
       // Session Selection write; plain Submissions apply their atomic choice at start.
@@ -318,9 +487,24 @@ export async function executeTurnCommand(
       // Workspace checkpoints hang off the user messageId; mint the id before TurnStarted
       // so the projection finds the checkpoint by turn rowId — no counted-but-empty expansion.
       const attachmentMetas = summarizeTurnAttachmentsForEvent(attachments);
+      const isFirstMessage = await readFirstMessageAttribution(
+        this.sessionStore,
+        this.sessionId,
+        options?.intent?.queueItemId ?? options?.inputId,
+        this.turnNumber,
+      ).catch((error: unknown) => {
+        this.logger?.warn("First message telemetry attribution unavailable", {
+          ...traceContextToLogContext(turnTraceContext),
+          event: "telemetry.first_message.unavailable",
+          module: "core.runtime",
+          errorMessage: error instanceof Error ? error.message : String(error),
+        });
+        return undefined;
+      });
       const turnStartedEvent = this.createEvent(
         SessionEventType.TurnStarted,
         {
+          isFirstMessage,
           executionStartedAt,
           turnNumber: this.turnNumber,
           input: displayInput,
@@ -337,6 +521,7 @@ export async function executeTurnCommand(
           foregroundExecutionId: this.activeForegroundExecution?.foregroundExecutionId,
           queryId,
           inputSource: options?.inputSource,
+          ...(inputOrigin ? { inputOrigin } : {}),
           inputVisibility: options?.inputVisibility,
           originMeta: options?.originMeta,
           ...(options?.epilogueStart === undefined ? {} : { epilogueStart: options.epilogueStart }),
@@ -434,7 +619,9 @@ export async function executeTurnCommand(
             projection,
           };
         }
-        this.injectHookAdditionalContextIntoMessageHistory(
+        // UserPromptSubmit 的上下文交给本轮第一次输入附件收集，排在 prompt 之后、输入附件批次末尾；
+        // rewind / retry 切到这条 prompt 时一起删除，不会重复。
+        const userPromptHookContext = buildLifecycleHookContextEntry(
           HookEventName.UserPromptSubmit,
           userPromptHookResult.additionalContexts,
         );
@@ -529,10 +716,23 @@ export async function executeTurnCommand(
               resolvedAttachments,
               {
                 browserAmbientContext: options?.browserAmbientContext,
+                genUiContext: options?.intent?.genUiContext,
+                // 设计模式能力信号只认 Host 在 v4 命令里可信注入的 intent.inputOrigin，不用 trace 属性兜底：
+                // 旧版 session/send（Bot 带附件时的回退路径）没有 intent.inputOrigin，也没有 Bot clientId，
+                // 将来即使有人往 trace 里写 telemetry.inputOrigin，也不会对 IM 用户声明设计模式。
+                ...(options?.intent?.inputOrigin
+                  ? { inputOrigin: options.intent.inputOrigin }
+                  : {}),
+                ...(options?.intent?.clientId ? { inputClientId: options.intent.clientId } : {}),
               },
             ).map((entry) => {
               const metadata = runtimeInputMetadata(options?.inputPresentation);
-              return entry.kind !== "attachment" && metadata ? { ...entry, metadata } : entry;
+              // 合并而不是替换：输入 entry 上还挂着页面状态（genUiState）。
+              // 修复原因：整体替换会删掉它，抢占运行中轮次的立即发送在热态请求里丢失页面状态，
+              // 冷恢复按合并恢复又带上，前后请求不一致。写法与冷恢复相同。
+              return entry.kind !== "attachment" && metadata
+                ? { ...entry, metadata: { ...entry.metadata, ...metadata } }
+                : entry;
             }),
           );
           // /init and custom slash commands expand the input into a longer internal
@@ -553,6 +753,34 @@ export async function executeTurnCommand(
                 : { epilogueStart: options.epilogueStart }),
             },
           );
+          // 提示读取跟随真实新输入，不随模型续步重复；首输入复用 MCP 初始化的读取。
+          if (
+            this.mcpTrustAdmissionRead &&
+            (options?.inputSource === undefined || options.inputSource === "workflow_launch") &&
+            runtimeInputMetadata(options?.inputPresentation)?.source !== "legacy_synthetic"
+          ) {
+            await refreshWorkspaceTrustAdmission(this, turnTraceContext);
+          }
+        }
+        if (creationFailure) {
+          // 已接纳输入已随 TurnStarted 和用户消息落库；不准备 Agent、不生成标题、不请求模型，
+          // 终态由下方 catch 统一写入。
+          throw creationFailure.error;
+        }
+        if (creationFallback) {
+          // TurnStarted 与用户消息已先落库，continuous/replayable 投影都能把退回事实关联到同一输入行。
+          const fallbackEvent = this.createEvent(
+            SessionEventType.TurnExecutionModelFallback,
+            {
+              ...(options?.inputId ? { inputId: options.inputId } : {}),
+              reason: creationFallback.reason,
+              fromModelSelection: creationFallback.fromModelSelection,
+              toModelSelection: creationFallback.toModelSelection,
+            },
+            turnTraceContext,
+          );
+          await this.appendEvent(fallbackEvent, turnTraceContext);
+          events.push(fallbackEvent);
         }
         // Config reads used to preceder input display/persistence; a failure made sent messages vanish from the UI.
         // Pin this turn's definition after the original input record; errors/cancel reuse this layer's finalization, and no title or model request starts.
@@ -571,6 +799,7 @@ export async function executeTurnCommand(
             turnTraceContext,
             {
               deferIfProviderRuntimeHeadersRefresh: true,
+              offPeakExecutionId: options?.offPeakExecutionId,
             },
           );
           shouldRetryTitleGenerationAfterTurn = !titleGenerationStarted;
@@ -607,10 +836,18 @@ export async function executeTurnCommand(
           ...(options?.automationId ? { automationId: options.automationId } : {}),
           // The off-peak identity enters loop state; the execution boundary denies OffPeakCreate.
           ...(options?.offPeakTaskId ? { offPeakTaskId: options.offPeakTaskId } : {}),
+          ...(options?.offPeakExecutionId
+            ? { offPeakExecutionId: options.offPeakExecutionId }
+            : {}),
           anomalyWarningsInjected: 0,
           backgroundSubagentResultConsumed: options?.backgroundSubagentResultConsumed === true,
           workflowResultConsumed: options?.workflowResultConsumed === true,
           completedRealToolResultBatch: false,
+          normalInputPreparationPending: "turn_input",
+          // 只解析真实持久化输入一次，不把命令展开或 model-only 续跑当作用户引用。
+          pluginReferenceInput:
+            options?.inputVisibility === "model-only" ? undefined : displayInput,
+          ...(userPromptHookContext ? { userPromptHookContext } : {}),
           currentUserMessageId: userMessageId,
           events,
           input,
@@ -624,11 +861,11 @@ export async function executeTurnCommand(
           ...(options?.modelExecution?.selectionFallback
             ? { selectionFallback: options.modelExecution.selectionFallback }
             : {}),
-          ...(options?.modelExecution?.subagents && options.intent?.modelSelection
+          ...(options?.modelExecution?.subagents && effectiveExecutionSelection
             ? {
                 subagentModelOverride: {
-                  selection: options.intent.modelSelection,
-                  requestDependencies: options.modelExecution.requestDependencies,
+                  selection: effectiveExecutionSelection,
+                  requestDependencies: effectiveRequestDependencies,
                   background: options.modelExecution.subagents.background,
                 },
               }
@@ -648,6 +885,7 @@ export async function executeTurnCommand(
             entries: [...this.messageHistory.borrowReadOnlyRuntimeEntries()],
             outputTokenContinuationCount: 0,
           },
+          pluginDiscoveryUi: options?.intent?.[PLUGIN_DISCOVERY_INPUT] === true,
           toolDisallowlist: options?.toolDisallowlist,
           traceId,
           turnAbortSignal,
@@ -732,6 +970,7 @@ export async function executeTurnCommand(
             displayInput,
             userMessageId,
             turnTraceContext,
+            options?.offPeakExecutionId,
           );
         }
         this.turnNumber++;
@@ -764,7 +1003,30 @@ export async function executeTurnCommand(
         return result;
       } catch (error) {
         turnFailureHandled = true;
-        const coreError = createTurnFailureError(error, turnAbortSignal, "Turn execution failed");
+        // CR-01：创建失败轮进入主链只为保留已接纳输入。落库中的普通失败不能覆盖模型创建错误，
+        // 只记 warn。用户取消仍收口为 cancelled；宿主 fault 只经 abort signal 传入，
+        // createTurnFailureError 会先于创建错误识别它。
+        const reportedCreationFailure =
+          creationFailure && !isTurnCancellationError(error, turnAbortSignal)
+            ? creationFailure
+            : undefined;
+        if (reportedCreationFailure && error !== reportedCreationFailure.error) {
+          this.logger?.warn("Accepted input persistence failed after model creation failed", {
+            ...traceContextToLogContext(turnTraceContext),
+            errorMessage: error instanceof Error ? error.message : String(error),
+            event: "turn.model_creation.input_persistence_failed",
+            module: "core.runtime",
+            status: "failed",
+          });
+        }
+        const fallbackMessage = reportedCreationFailure
+          ? MODEL_CREATION_FAILED_MESSAGE
+          : TURN_EXECUTION_FAILED_MESSAGE;
+        const coreError = createTurnFailureError(
+          reportedCreationFailure ? reportedCreationFailure.error : error,
+          turnAbortSignal,
+          fallbackMessage,
+        );
         const preserveQueueAutoDrainOnCancel =
           coreError.type === CoreErrorType.TurnCancelled &&
           this.activeForegroundExecution?.preserveQueueAutoDrainOnCancel === true;
@@ -777,6 +1039,15 @@ export async function executeTurnCommand(
         });
         if (finishedTarget?.targetID === startedTarget?.targetID) {
           startedTarget = finishedTarget;
+        }
+        // 停止的轮次给模型留中断标记；send-now 抢占是为了交付下一条输入，不加标记。
+        // 修复原因：宿主外部故障中止本轮时，被取消的工具结果已写成停止文字，却没有标记；
+        // 它同样是中止，与用户停止一样留标记。
+        const abortedTurn =
+          coreError.type === CoreErrorType.TurnCancelled ||
+          isExternalTurnFault(turnAbortSignal?.reason);
+        if (loopState && abortedTurn && !preserveQueueAutoDrainOnCancel) {
+          await appendInterruptMarker(this, loopState, turnTraceContext);
         }
         if (coreError.type === CoreErrorType.TurnCancelled) {
           // Queue promotion (send now / send queued now) preempts the turn on purpose:
@@ -841,10 +1112,13 @@ export async function executeTurnCommand(
           coreError,
           events,
           durationMs: Date.now() - turnMachine.state.startedAt.getTime(),
-          turnPhase: turnMachine.state.phase,
+          turnPhase: reportedCreationFailure ? MODEL_CREATION_TURN_PHASE : turnMachine.state.phase,
           inputId: options?.inputId,
+          highspeedCardId: options?.intent?.highspeed?.cardId,
+          highspeedFallbackUnavailable:
+            creationFallbackUnavailable || loopState?.highspeedFallbackUnavailable === true,
           traceContext: turnTraceContext,
-          fallbackMessage: "Turn execution failed",
+          fallbackMessage,
           logEvent: "turn.failed",
           logLabel: "Turn",
           preserveQueueAutoDrainOnCancel,
@@ -898,6 +1172,13 @@ export async function executeTurnCommand(
     this.releaseTurnStart(turnId);
     clearBrowserTurnState(this.sessionId, turnId);
     this.finishActiveTurn(activeTurn);
+    offPeakTurn.release(
+      turnAbortSignal.aborted
+        ? "stopped"
+        : events.some((event) => event.type === SessionEventType.TurnError)
+          ? "failed"
+          : "succeeded",
+    );
     turnAbortScope.dispose();
     try {
       await this.browserControlPort?.turnEnded?.({
@@ -916,27 +1197,14 @@ export async function executeTurnCommand(
   });
 }
 
-function injectDateChangeReminderIntoMessageHistory(this: AgentRuntimeInternal): void {
-  const currentDate = formatLocalIsoDate(this.now());
-  const previousDate = this.lastEmittedLocalDate;
-  this.lastEmittedLocalDate = currentDate;
-
-  if (!previousDate || previousDate === currentDate) {
-    return;
-  }
-
-  this.messageHistory.addAttachment(
-    "date_change",
-    buildDateChangeReminderBody(previousDate, currentDate),
-  );
-}
-
 function injectReferencedSessionContextReminderIntoMessageHistory(
   this: AgentRuntimeInternal,
   input: string,
   options?: ExecuteTurnOptions,
 ): void {
   if (options?.inputVisibility === "model-only") return;
+  // ReadSession 只在可信绑定了会话工具的根会话注册；子代理等运行时没有它，不提示不存在的工具。
+  if (!this.sessionControlKind) return;
   const reminderBody = buildReferencedSessionContextReminderBody(input);
   if (!reminderBody) return;
   this.messageHistory.addAttachment("referenced_session_context", reminderBody);

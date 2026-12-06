@@ -10,6 +10,8 @@ const readyMarkerNames = {
   // scheduler is now a standalone tsup target whose onSuccess calls this same marker script.
   // The old allowlist missed that target, so production builds failed with unknown target after a successful bundle.
   scheduler: ".scheduler-build-ready",
+  // 扩展进程（docs/plugins/extension-host.md §12.1）：独立 tsup target，dev.mjs 等待它就绪。
+  "extension-host": ".extension-host-build-ready",
 };
 
 if (!Object.hasOwn(readyMarkerNames, target)) {

@@ -1,4 +1,4 @@
-/* eslint-disable max-lines -- commandsService must centralize directory-source priority, IO and command parsing; splitting weakens read-order consistency */
+/* eslint-disable max-lines -- commandsService 需要集中处理目录来源优先级、读写和命令解析，拆分会削弱读取顺序的一致性 */
 import { access, lstat, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
@@ -23,6 +23,7 @@ import { DEFAULT_ENABLED_OFFICIAL_PLUGIN_IDS } from "@zcode/shared";
 import type { ICommandsService } from "./commands.js";
 import { CommandFileParser, type CommandFileFormat } from "./commandFileParser.js";
 import { readInstalledPluginRoots } from "#src/plugins/installedPluginRoots.js";
+import { updateJsonObjectFile } from "#src/fs/atomicFileUtils.js";
 
 function resolveUserHomeDir() {
   const envHome = process.env.HOME?.trim() || process.env.USERPROFILE?.trim();
@@ -93,6 +94,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+// 只用于列表展示：config.json 损坏时按空配置展示命令，不影响浏览。写入一律走 updateUserCliConfig。
 async function readUserCliConfig(): Promise<Record<string, unknown>> {
   try {
     const content = await readFile(getUserCliConfigPath(), "utf-8");
@@ -103,10 +105,15 @@ async function readUserCliConfig(): Promise<Record<string, unknown>> {
   }
 }
 
-async function writeUserCliConfig(config: Record<string, unknown>): Promise<void> {
-  const filePath = getUserCliConfigPath();
-  await mkdir(dirname(filePath), { recursive: true });
-  await writeFile(filePath, `${JSON.stringify(config, null, 2)}\n`, "utf-8");
+/**
+ * 根因：旧实现写入前用 readUserCliConfig 读取，读失败或 JSON 损坏时返回空对象，再用 writeFile
+ * 整文件写回，config.json 里的 MCP、插件等其他配置会被冲掉；writeFile 也不是原子写。
+ * 修法：写入路径改用 updateJsonObjectFile——文件损坏时报错不写，写前重读，只改 command 字段，原子替换。
+ */
+async function updateUserCliConfig(
+  update: (config: Record<string, unknown>) => Record<string, unknown>,
+): Promise<void> {
+  await updateJsonObjectFile(getUserCliConfigPath(), update);
 }
 
 function readCommandEnabledOverrides(config: Record<string, unknown>): Map<string, boolean> {
@@ -124,7 +131,8 @@ function readCommandEnabledOverrides(config: Record<string, unknown>): Map<strin
   return overrides;
 }
 
-async function readCommandEnabledOverridesFromUserConfig(): Promise<Map<string, boolean>> {
+/** 键为命令文件的绝对路径；数据同步列表也复用这份读取（只读展示，config.json 损坏时视为全部启用）。 */
+export async function readCommandEnabledOverridesFromUserConfig(): Promise<Map<string, boolean>> {
   return readCommandEnabledOverrides(await readUserCliConfig());
 }
 
@@ -152,6 +160,18 @@ function setCommandEnabledOverride(
     delete nextConfig.command;
   }
   return nextConfig;
+}
+
+/** 一次写入多条启用覆盖（数据同步新建命令时使用），写入路径与 setCommandEnabled 相同。 */
+export async function setUserCommandEnabledOverrides(
+  entries: ReadonlyArray<{ filePath: string; enabled: boolean }>,
+): Promise<void> {
+  await updateUserCliConfig((config) =>
+    entries.reduce(
+      (next, entry) => setCommandEnabledOverride(next, entry.filePath, entry.enabled),
+      config,
+    ),
+  );
 }
 
 interface PluginConfigSummary {
@@ -378,9 +398,9 @@ async function resolvePluginCommandRootDescriptors(): Promise<PluginCommandRootD
       continue;
     }
     const pluginId = `${manifest.name}@${candidate.marketplace}`;
-    // Uninstalling a built-in official plugin only writes suppressedBuiltins in the CLI config;
-    // the desktop's direct official-cache scan bypasses CLI resolve filtering, so skip suppressed
-    // entries here too or uninstalled builtins still contribute commands from cache.
+    // 内置官方插件被「卸载」后只在 CLI config 写入 suppressedBuiltins；desktop 直接扫
+    // 官方 cache 时不经过 CLI resolve 的过滤，需要在这里同样跳过，否则被卸载的内置插件
+    // 仍会从 cache 贡献命令。
     if (
       candidate.marketplace === ZCODE_OFFICIAL_PLUGIN_MARKETPLACE &&
       config.suppressedBuiltins.includes(pluginId)
@@ -398,9 +418,8 @@ async function resolvePluginCommandRootDescriptors(): Promise<PluginCommandRootD
       continue;
     }
 
-    // The command manager used to show local commands only, with plugin scans limited to the
-    // builtin official cache. Include official/self-built marketplace plugins from installed_plugins.json
-    // as read-only command sources too.
+    // 命令管理页过去只展示本地命令，且插件扫描只覆盖内置官方 cache。
+    // marketplace installed_plugins.json 里的官方/自建市场插件也要纳入只读命令来源。
     for (const rootPath of resolvePluginCommandRoots({
       manifest,
       rootPath: candidate.rootPath,
@@ -466,7 +485,7 @@ function buildCommandLocation(params: {
 }
 
 // ============================================================================
-// CommandsService implementation
+// CommandsService 实现
 // ============================================================================
 
 interface CommandsServiceOptions {
@@ -524,8 +543,8 @@ export function createCommandsService(_options?: CommandsServiceOptions): IComma
     const agentSources = getCommandAgentSources(params.agentSource);
     const enabledOverrides = await readCommandEnabledOverridesFromUserConfig();
 
-    // ZCode Agent merges all workspace dirs first, then all user dirs; interleaving project/user
-    // per directory would let user .zcode outrank workspace .agents.
+    // ZCode Agent 需要先合并所有 workspace 目录，再合并所有 user 目录；
+    // 按每个目录交错读取 project/user 会让 user .zcode 抢在 workspace .agents 前面。
     for (const agentSource of agentSources) {
       const descriptors =
         agentSource === ZCODE_COMMAND_AGENT_SOURCE
@@ -582,7 +601,7 @@ export function createCommandsService(_options?: CommandsServiceOptions): IComma
     const fileName = getCommandFileName(params.config, agentSource);
     const filePath = join(commandsRoot, fileName);
 
-    // Check whether the file already exists
+    // 检查文件是否已存在
     try {
       await access(filePath);
       throw new Error(`Command file already exists: ${fileName}`);
@@ -598,7 +617,7 @@ export function createCommandsService(_options?: CommandsServiceOptions): IComma
       descriptor.format,
     );
     await writeFile(filePath, content, "utf-8");
-    await writeUserCliConfig(setCommandEnabledOverride(await readUserCliConfig(), filePath, true));
+    await updateUserCliConfig((config) => setCommandEnabledOverride(config, filePath, true));
 
     const parsed = CommandFileParser.parseCommandFile(content, filePath, descriptor.format);
     if (!parsed) {
@@ -643,16 +662,16 @@ export function createCommandsService(_options?: CommandsServiceOptions): IComma
       ? await readFile(params.oldFilePath, "utf-8").catch(() => undefined)
       : undefined;
 
-    // Name changed: remove the old file
+    // 如果文件名变了，需要删除旧文件
     if (params.oldFilePath && params.oldFilePath !== newFilePath) {
       try {
         await rm(params.oldFilePath);
       } catch {
-        // The old file may already be gone; ignore deletion failures (ENOENT is normal).
+        // 旧文件可能已被移除，忽略删除失败（ENOENT 属正常情况）。
       }
     }
 
-    // Check whether the new file exists (excluding our own old path)
+    // 检查新文件是否已存在（排除自己的旧路径）
     if (newFilePath !== params.oldFilePath) {
       try {
         await access(newFilePath);
@@ -678,14 +697,16 @@ export function createCommandsService(_options?: CommandsServiceOptions): IComma
       params.oldFilePath !== newFilePath &&
       enabledOverrides.has(params.oldFilePath)
     ) {
-      // Disabled state keys on the command file path; a rename changes the path, so migrate the
-      // override or a just-disabled command re-enables itself.
-      const migratedConfig = setCommandEnabledOverride(
-        setCommandEnabledOverride(await readUserCliConfig(), params.oldFilePath, true),
-        newFilePath,
-        enabledOverrides.get(params.oldFilePath) ?? true,
+      // 禁用状态按命令文件路径存放；编辑命令改名会换文件路径，必须迁移 override，
+      // 否则用户刚禁用的命令会因为改名重新启用。
+      const oldFilePath = params.oldFilePath;
+      await updateUserCliConfig((config) =>
+        setCommandEnabledOverride(
+          setCommandEnabledOverride(config, oldFilePath, true),
+          newFilePath,
+          enabledOverrides.get(oldFilePath) ?? true,
+        ),
       );
-      await writeUserCliConfig(migratedConfig);
     }
 
     const parsed = CommandFileParser.parseCommandFile(content, newFilePath, descriptor.format);
@@ -721,31 +742,26 @@ export function createCommandsService(_options?: CommandsServiceOptions): IComma
     } catch (error) {
       const err = error as NodeJS.ErrnoException;
       if (err.code === "ENOENT") {
-        // Missing file counts as success
+        // 文件不存在，当作成功
       } else {
         throw error;
       }
     }
-    await writeUserCliConfig(
-      setCommandEnabledOverride(await readUserCliConfig(), params.filePath, true),
-    );
+    await updateUserCliConfig((config) => setCommandEnabledOverride(config, params.filePath, true));
   }
 
   async function setCommandEnabled(params: CommandSetEnabledParams): Promise<void> {
-    const nextConfig = setCommandEnabledOverride(
-      await readUserCliConfig(),
-      params.filePath,
-      params.enabled,
+    await updateUserCliConfig((config) =>
+      setCommandEnabledOverride(config, params.filePath, params.enabled),
     );
-    await writeUserCliConfig(nextConfig);
   }
 
   async function getPrimaryUserCommandsDirectory(params?: {
     agentSource?: CommandAgentSource;
   }): Promise<{ path: string }> {
     const path = getUserCommandsRoot(params?.agentSource);
-    // open-in-file-manager cannot reliably open a missing path on Windows; ensure the command dir
-    // exists on disk before handing the path to the system file manager.
+    // open-in-file-manager 在 Windows 上不能可靠打开不存在的路径，
+    // 这里先确保命令目录落盘，再把路径交给系统文件管理器。
     await mkdir(path, { recursive: true });
     return { path };
   }
@@ -796,7 +812,7 @@ async function discoverPluginCommands(
 }
 
 // ============================================================================
-// Helpers
+// 辅助函数
 // ============================================================================
 
 async function discoverPluginCommandsRecursive(
@@ -874,7 +890,7 @@ async function discoverPluginCommandsRecursive(
         source: "plugin",
       });
     } catch {
-      // Plugin commands are governed by plugin management; one file's parse failure must not block the rest.
+      // 插件命令本身由插件管理；单个文件解析失败不阻断其它命令展示。
     }
   }
 }
@@ -901,7 +917,7 @@ async function discoverUserCommandsRecursive(
   for (const entry of entries) {
     const fullPath = join(currentDir, entry);
 
-    // Skip hidden files and directories
+    // 跳过隐藏文件和目录
     if (entry.startsWith(".")) {
       continue;
     }
@@ -911,12 +927,12 @@ async function discoverUserCommandsRecursive(
       const stat = await lstat(fullPath);
       isDir = stat.isDirectory();
     } catch {
-      // Unreadable: skip
+      // 无法访问，跳过
       continue;
     }
 
     if (isDir) {
-      // Recurse into subdirectories
+      // 递归扫描子目录
       await discoverUserCommandsRecursive(rootDir, fullPath, commands, options);
       continue;
     }
@@ -946,7 +962,7 @@ async function discoverUserCommandsRecursive(
           });
         }
       } catch {
-        // Skip on parse failure
+        // 解析失败就跳过
       }
     }
   }
@@ -975,7 +991,7 @@ async function discoverCommandsRoot(params: {
       ...(params.projectPath ? { projectPath: params.projectPath } : {}),
     });
   } catch {
-    // On scan error, return whatever was discovered
+    // 扫描出错时返回已发现的命令
   }
   return params.commands.length - beforeCount;
 }
@@ -997,8 +1013,7 @@ async function discoverCommandsFromDirectorySources(params: {
       scope: params.scope,
       ...(params.projectPath ? { projectPath: params.projectPath } : {}),
     });
-    // .zcode is the strong-priority source: once valid commands load from it, same-scope .agents
-    // no longer participates.
+    // `.zcode` 是强优先级来源；只要读到有效命令，同 scope 的 `.agents` 就不再参与。
     if (descriptor.directorySource === "zcode" && discoveredCount > 0) {
       break;
     }

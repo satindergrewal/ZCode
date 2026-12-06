@@ -1,5 +1,5 @@
-/* oxlint-disable eslint(max-lines) -- the input shell owns Lexical sync, drag-drop, and toolbar slots; no split yet. */
-// Presentation shell: pure props, no store/protocol; the mention panel arrives via enableMentionPanel.
+/* oxlint-disable eslint(max-lines) -- 输入壳同时收口 Lexical 同步、拖拽和工具栏插槽，暂不拆组件。 */
+// 输入展示壳：纯 props 组件、无 store/协议依赖；mention 面板通过 enableMentionPanel 透传。
 import type {
   KeyboardEventHandler,
   DragEventHandler,
@@ -8,7 +8,7 @@ import type {
   ReactNode,
 } from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { TID_CHAT_SEND_BUTTON } from "@zcode/shared";
+import { TID_CHAT_SEND_BUTTON } from "@zcode/shared/test-ids";
 import { ArrowUpIcon, Hand, XIcon } from "lucide-react";
 import { ControlHintTooltip } from "@/ControlHintTooltip.js";
 import { Button } from "@/components/ui/button.js";
@@ -18,6 +18,7 @@ import {
   LexicalChatInput,
   type ChatComposerPasteEvent,
   type LexicalChatInputHandle,
+  type UserInputPresence,
 } from "@/LexicalChatInput.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
 import type { AppSlashCommand } from "@/slashCommandHelpers.js";
@@ -77,7 +78,11 @@ export function ChatPromptEditor({
   shellClassName,
   avoidIosInputFocusZoom = false,
   compactPlaceholder = false,
+  layout = "stacked",
   onChange,
+  onUserInputClear,
+  onUserInputPresenceChange,
+  onUserInputStart,
   onSubmit,
   onModifiedSubmit,
   onCancel,
@@ -89,12 +94,13 @@ export function ChatPromptEditor({
   onDrop,
   excludedSlashCommandNames,
   appSlashCommands,
+  extraPlugins,
   enableMentionPanel,
 }: {
   workspacePath: string;
   workspaceIdentity?: string;
   taskId: string | null;
-  /** Composer Skill catalog only; may be a draft prewarm session. */
+  /** 仅供 Composer Skill catalog；可为草稿的 prewarm Session。 */
   skillCatalogSessionId?: string | null;
   initialValue?: string;
   syncInitialValueOnMount?: boolean;
@@ -114,7 +120,7 @@ export function ChatPromptEditor({
   isDraggingOver?: boolean;
   dragAttachmentHint?: string;
   topContent?: ReactNode;
-  /** Inline leading content on the input row; Highspeed uses the compact Fast tag. */
+  /** 与输入正文同一行的前置内容；Highspeed 使用紧凑 Fast 标签。 */
   inputLeadingContent?: ReactNode;
   leadingActions?: ReactNode;
   attachmentAction?: {
@@ -123,7 +129,7 @@ export function ChatPromptEditor({
     testId?: string;
     menuItemTestId?: string;
   };
-  /** Inline-edit only: fixed second action between cancel and primary submit. */
+  /** 行内编辑专用：固定插在取消与主提交之间的第二动作。 */
   betweenCancelAndSubmitAction?: ReactNode;
   submitControl?: ReactNode;
   inputTestId?: string;
@@ -137,8 +143,17 @@ export function ChatPromptEditor({
   shellClassName?: string;
   avoidIosInputFocusZoom?: boolean;
   compactPlaceholder?: boolean;
+  /**
+   * stacked：输入区在上、工具栏在下；inline：[+] 输入区 [控件][发送] 排成一行，控件只显示图标
+   * （Side Pane 完整视图浮窗，docs/ui/side-pane-full-view.md）。两种布局共用同一棵 DOM 树，
+   * 切换时编辑器不重新挂载。
+   */
+  layout?: "stacked" | "inline";
   onChange?: (value: string) => void;
-  // Adapter: false = the business layer rejects/defers; Lexical keeps the draft, no reset.
+  onUserInputClear?: () => void;
+  onUserInputPresenceChange?: (presence: UserInputPresence) => void;
+  onUserInputStart?: () => void;
+  // 适配：返回 false 表示业务层拒绝/延迟本次提交，Lexical 不自行 reset（草稿保留）。
   onSubmit: (value: string) => boolean | void;
   onModifiedSubmit?: (value: string) => boolean | void;
   onCancel?: () => void;
@@ -149,13 +164,16 @@ export function ChatPromptEditor({
   onDragLeave?: DragEventHandler<HTMLDivElement>;
   onDrop?: DragEventHandler<HTMLDivElement>;
   excludedSlashCommandNames?: readonly string[];
-  /** App-local slash commands (passthrough to LexicalChatInput). */
+  /** App 层本地斜杠命令（透传 LexicalChatInput）。 */
   appSlashCommands?: readonly AppSlashCommand[];
-  /** Mention panel switch (passthrough to LexicalChatInput). */
+  /** mention 面板开关（透传 LexicalChatInput）。 */
   enableMentionPanel?: boolean;
+  /** 额外挂进编辑器的 Lexical 插件（透传 LexicalChatInput）。 */
+  extraPlugins?: ReactNode;
 }) {
   const { intl } = useZCodeIntl();
-  const toolbarRef = useComposerToolbarFit();
+  const isInline = layout === "inline";
+  const toolbarRef = useComposerToolbarFit({ iconOnly: isInline });
   const internalInputApiRef = useRef<LexicalChatInputHandle | null>(null);
   const resolvedInputApiRef = inputApiRef ?? internalInputApiRef;
   const [internalTriggerPanelContainer, setInternalTriggerPanelContainer] =
@@ -196,8 +214,8 @@ export function ChatPromptEditor({
 
     latestTextRef.current = initialValue;
     runAfterFrame(() => {
-      // On draft restore the outer state updates but Lexical text does not follow props;
-      // typing updates it per char, so compare editor text before programmatic writes.
+      // task 草稿恢复时外层 input state 已经更新，但 Lexical 内部文本不会自动跟随 props。
+      // 同时普通打字也会更新 input prop，必须先比较当前编辑器文本，避免每个字符都程序化重写编辑器。
       if (resolvedInputApiRef.current?.getMarkdown() === initialValue) {
         return;
       }
@@ -227,8 +245,8 @@ export function ChatPromptEditor({
         return;
       }
 
-      // A dialog's Esc still bubbles here through the portal;
-      // the dialog consumed it, so do not also cancel the edit.
+      // Dialog 通过 React Portal 挂载时，Esc 关闭弹窗的事件仍会沿组件树
+      // 冒泡到行内编辑 form；弹窗已消费这次交互，不能再把消息编辑一并取消。
       if (
         event.defaultPrevented ||
         (event.target instanceof Element && event.target.closest('[role="dialog"]'))
@@ -236,7 +254,7 @@ export function ChatPromptEditor({
         return;
       }
 
-      // Editing is transient; Esc equals the cancel button for a fast keyboard exit.
+      // 交互说明：用户消息 edit 是临时编辑态，Esc 应等价于点击取消，方便键盘流快速退出。
       event.preventDefault();
       onCancel();
     },
@@ -244,8 +262,8 @@ export function ChatPromptEditor({
   );
 
   const handleEditorSubmit = useCallback(
-    // Adapter: pass the result through (false = keep draft, no reset);
-    // swallowing it would clear the editor on every Enter.
+    // 适配：透传业务层返回值（false = 不 reset 编辑器，草稿保留），
+    // 吞掉返回值会让 Enter 路径总是清空。
     (value: string) => onSubmit(value),
     [onSubmit],
   );
@@ -255,8 +273,8 @@ export function ChatPromptEditor({
       const hasWorkspaceFilePayload =
         enableWorkspaceFileDrop && hasWorkspaceFileDragPayload(event.dataTransfer);
       if (hasWorkspaceFilePayload) {
-        // dragover exposes only dataTransfer.types, rarely getData;
-        // payload checks left drop working but the hover state dark.
+        // 浏览器在 dragover 阶段通常只暴露 dataTransfer.types，不保证能读到 getData 内容。
+        // 之前用完整 payload 判断，导致编辑输入框 drop 可用但 hover 状态不亮。
         event.preventDefault();
         event.dataTransfer.dropEffect = "copy";
         setWorkspaceFileDragging(true);
@@ -291,11 +309,11 @@ export function ChatPromptEditor({
         ? readWorkspaceFileDragPayload(event.dataTransfer)
         : null;
       if (workspaceFilePayload) {
-        // File-tree drags are not system files: no attachment branch.
-        // Convert to the @file mention, never plain text into contenteditable.
+        // file tree 拖拽不是系统文件，不能走附件分支；
+        // 这里统一转换成和 @ 文件一致的 mention，避免 contenteditable 插入纯文本。
         event.preventDefault();
-        // This editor nests in the ChatView drop target; stop propagation
-        // or the bottom composer takes the same mention twice.
+        // 用户消息编辑器嵌套在 ChatView drop target 内；消费后必须停止冒泡，
+        // 否则同一条 mention 还会被底部主输入框再次接收。
         event.stopPropagation();
         setInternalDragging(false);
         setWorkspaceFileDragging(false);
@@ -326,8 +344,8 @@ export function ChatPromptEditor({
     ],
   );
 
-  // Tree drops insert mentions, not attachments: dedicated copy,
-  // armed from dragstart rather than only over the input.
+  // file tree 拖进编辑框时走的是 mention 插入，不是附件上传。
+  // 这里单独使用 workspace file 文案，并从拖拽开始事件就点亮可投放状态，避免必须 over 到输入框才有反馈。
   const isWorkspaceFileDropActive = workspaceFileDragging || internalDragging;
   const isExternalFileDropActive = externalFileDragging || isDraggingOver;
   const draggingOverlayHint = isWorkspaceFileDropActive
@@ -337,33 +355,57 @@ export function ChatPromptEditor({
       : undefined;
 
   const editorNode = (
-    <LexicalChatInput
-      placeholder={placeholder}
-      disabled={disabled}
-      submitDisabled={submitDisabled}
-      allowSubmitWhenEmpty={allowSubmitWhenEmpty}
-      enterSubmits={enterSubmits}
-      onSubmit={handleEditorSubmit}
-      onModifiedSubmit={onModifiedSubmit}
-      onChange={handleTextChange}
-      onFocus={onFocus}
-      triggerPanelContainer={resolvedTriggerPanelContainer}
-      workspacePath={workspacePath}
-      workspaceIdentity={workspaceIdentity}
-      taskId={taskId}
-      skillCatalogSessionId={skillCatalogSessionId}
-      inputTestId={inputTestId}
-      editorApiRef={resolvedInputApiRef}
-      promptHistory={promptHistory}
-      avoidIosInputFocusZoom={avoidIosInputFocusZoom}
-      compactPlaceholder={compactPlaceholder}
-      onWhiteboardMentionSelected={onWhiteboardMentionSelected}
-      onPaste={onPaste}
-      excludedSlashCommandNames={excludedSlashCommandNames}
-      appSlashCommands={appSlashCommands}
-      enableMentionPanel={enableMentionPanel}
-    />
+    // 单行时输入区至少占一半宽度，上下留白与 h-7 控件对齐；两行布局下 contents 不改变原有排版。
+    <div className={isInline ? "min-w-1/2 flex-1 py-1 [&_[contenteditable]]:min-h-5" : "contents"}>
+      <LexicalChatInput
+        extraPlugins={extraPlugins}
+        placeholder={placeholder}
+        disabled={disabled}
+        submitDisabled={submitDisabled}
+        allowSubmitWhenEmpty={allowSubmitWhenEmpty}
+        enterSubmits={enterSubmits}
+        onSubmit={handleEditorSubmit}
+        onModifiedSubmit={onModifiedSubmit}
+        onChange={handleTextChange}
+        onUserInputClear={onUserInputClear}
+        onUserInputPresenceChange={onUserInputPresenceChange}
+        onUserInputStart={onUserInputStart}
+        onFocus={onFocus}
+        triggerPanelContainer={resolvedTriggerPanelContainer}
+        workspacePath={workspacePath}
+        workspaceIdentity={workspaceIdentity}
+        taskId={taskId}
+        skillCatalogSessionId={skillCatalogSessionId}
+        inputTestId={inputTestId}
+        editorApiRef={resolvedInputApiRef}
+        promptHistory={promptHistory}
+        avoidIosInputFocusZoom={avoidIosInputFocusZoom}
+        compactPlaceholder={compactPlaceholder}
+        onWhiteboardMentionSelected={onWhiteboardMentionSelected}
+        onPaste={onPaste}
+        excludedSlashCommandNames={excludedSlashCommandNames}
+        appSlashCommands={appSlashCommands}
+        enableMentionPanel={enableMentionPanel}
+      />
+    </div>
   );
+  const actionMenuNode = hasActionMenu ? (
+    <span data-composer-action-menu className="flex shrink-0 items-center">
+      <ChatPromptActionMenu
+        actionMenuTitle={actionMenuTitle}
+        excludedSlashCommandNames={excludedSlashCommandNames}
+        attachmentAction={attachmentAction}
+        disabled={disabled}
+        disabledReason={disabledReason}
+        inputApiRef={resolvedInputApiRef}
+        workspacePath={workspacePath}
+        workspaceIdentity={workspaceIdentity}
+        sessionId={taskId}
+        container={resolvedTriggerPanelContainer}
+        showPlugins={enableMentionPanel !== false}
+      />
+    </span>
+  ) : null;
 
   return (
     <form onSubmit={handleSubmit} onKeyDown={handleKeyDown} className={cn("relative", className)}>
@@ -374,11 +416,13 @@ export function ChatPromptEditor({
         />
       )}
       <div
+        data-composer-layout={layout}
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
         className={cn(
-          "relative flex flex-col gap-3 overflow-hidden rounded-2xl border border-input-border bg-input p-3 transition-colors hover:border-input-border-hover focus-within:!border-input-border-focused focus-within:bg-input-focused",
+          "relative flex flex-col gap-3 overflow-hidden rounded-2xl border-[0.5px] border-input-border bg-input p-3 shadow-(--shadow-composer-soft) transition-colors hover:border-input-border-hover focus-within:!border-input-border-focused focus-within:bg-input-focused",
+          isInline && "flex-row flex-wrap items-end gap-2 p-2",
           (isWorkspaceFileDropActive || isExternalFileDropActive) &&
             "border-brand bg-input-focused ring-1 ring-brand/30",
           shellClassName,
@@ -393,34 +437,28 @@ export function ChatPromptEditor({
           </div>
         ) : null}
 
-        {topContent}
+        {topContent ? (
+          // 单行布局下附件等内容单独占输入行上方一整行。
+          <div className={isInline ? "basis-full" : "contents"}>{topContent}</div>
+        ) : null}
+        {/* 单行布局把「+」放到输入区左侧；只有菜单按钮换位置重新挂载，编辑器位置不变。 */}
+        {isInline ? actionMenuNode : null}
         {inputLeadingContent ? (
-          <div className="flex min-w-0 items-start gap-2">
+          <div className={cn("flex min-w-0 items-start gap-2", isInline && "flex-1")}>
             <div className="shrink-0">{inputLeadingContent}</div>
             <div className="min-w-0 flex-1">{editorNode}</div>
           </div>
         ) : (
           editorNode
         )}
-        <div ref={toolbarRef} className="group/toolbar flex items-end gap-3">
+        <div
+          ref={toolbarRef}
+          className={cn("group/toolbar flex items-end gap-3", isInline && "shrink-0 gap-1.5")}
+        >
           <div className="flex min-w-0 flex-1 items-center" data-composer-leading-actions>
             <div className="flex shrink-0 items-center gap-1" data-composer-leading-content>
-              {hasActionMenu ? (
-                <ChatPromptActionMenu
-                  actionMenuTitle={actionMenuTitle}
-                  excludedSlashCommandNames={excludedSlashCommandNames}
-                  attachmentAction={attachmentAction}
-                  disabled={disabled}
-                  disabledReason={disabledReason}
-                  inputApiRef={resolvedInputApiRef}
-                  workspacePath={workspacePath}
-                  workspaceIdentity={workspaceIdentity}
-                  sessionId={taskId}
-                  container={resolvedTriggerPanelContainer}
-                  showPlugins={enableMentionPanel !== false}
-                />
-              ) : null}
-              {/* Bugfix: permission/mode used to render as leadingActions before the actions menu, inverting the specified order. */}
+              {isInline ? null : actionMenuNode}
+              {/* Bugfix：权限/模式选择曾作为 leadingActions 先于动作菜单渲染，导致常驻顺序与产品规范相反。 */}
               {leadingActions}
               {onModeSwitchContainerChange ? (
                 <span ref={onModeSwitchContainerChange} className="flex shrink-0 items-center" />
@@ -456,7 +494,7 @@ export function ChatPromptEditor({
                   disabled={submitDisabled}
                   data-testid={submitTestId ?? TID_CHAT_SEND_BUTTON}
                   aria-label={submitLabel}
-                  className="gap-1 rounded-lg bg-brand text-ui-base text-foreground-inverse hover:bg-brand/80"
+                  className="gap-1 rounded-full bg-brand text-ui-base text-foreground-inverse hover:bg-brand/80"
                 >
                   {submitting ? <Spinner className="size-4" /> : <ArrowUpIcon className="size-4" />}
                   <span className="sr-only">{submitLabel}</span>

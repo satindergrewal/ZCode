@@ -19,7 +19,7 @@ export interface NodeZCodeBuiltinProviderConfigSourceOptions {
 
 export type ApplyZCodeBuiltinReleaseResult = "updated" | "unchanged" | "stale";
 
-/** Bundled, Active/LKG, and Remote all produce the same Release, finally published as the existing Config Snapshot. */
+/** Bundled、Active/LKG 与 Remote 共用同一 Release，并最终发布为现有 Config Snapshot。 */
 export class NodeZCodeBuiltinProviderConfigSource implements ProviderSource<ProviderConfigLayerSnapshot> {
   readonly #bundledFilePath: string;
   readonly #activeFilePath: string;
@@ -33,12 +33,11 @@ export class NodeZCodeBuiltinProviderConfigSource implements ProviderSource<Prov
 
   constructor(options: NodeZCodeBuiltinProviderConfigSourceOptions) {
     const bundledFilePath = options.bundledFilePath.trim();
-    if (!bundledFilePath) throw new Error("ZCode Built-in bundledFilePath must not be empty");
+    if (!bundledFilePath) throw new Error("ZCode Built-in bundledFilePath 不能为空");
     this.#bundledFilePath = bundledFilePath;
     this.#activeFilePath = options.activeFilePath?.trim() || bundledFilePath;
-    // The legacy id was a bare publish number; two endpoints sharing it made the Registry
-    // reuse the wrong source. The Active path already encodes the normalized endpoint scope,
-    // and the worker receives that same path -- no account facts appended.
+    // 旧标识只有发布序号，不同 Endpoint 同序号会让 Registry 误复用上一来源。
+    // Active 路径已含规范化 Endpoint 隔离范围；Worker 收到同一路径，不另拼账号事实。
     this.#sourceKey = createHash("sha256").update(resolve(this.#activeFilePath)).digest("hex");
     this.#watchEnabled = options.watch !== false;
   }
@@ -54,10 +53,12 @@ export class NodeZCodeBuiltinProviderConfigSource implements ProviderSource<Prov
       await this.#ensureWatcher();
       release = await withFileLock(this.#activeFilePath, () => this.#readAndMaterializeLocked());
     } catch {
-      // Active is a discardable cache: lock, watcher, or atomic-materialize failures must not
-      // block the Bundled baseline. When the cache boundary is unusable, bypass Active; a broken
-      // Bundled itself still throws here.
-      release = selectReleaseCandidate(await readReleaseCandidate(this.#bundledFilePath), null);
+      // Active 只是可丢弃缓存，目录锁、监听或原子物化失败不能阻断
+      // Bundled 基线。缓存边界不可用时绕过 Active；Bundled 自身无效仍会在这里抛错。
+      release = selectReleaseCandidate(
+        await readBundledReleaseCandidate(this.#bundledFilePath),
+        null,
+      );
     }
     this.#observedSignature ??= signatureOf(release);
     return snapshotFromRelease(release, this.#sourceKey);
@@ -75,7 +76,7 @@ export class NodeZCodeBuiltinProviderConfigSource implements ProviderSource<Prov
         if (serializeZCodeBuiltinRelease(release) === serializeZCodeBuiltinRelease(current)) {
           return "unchanged" as const;
         }
-        throw new Error(`ZCode Built-in revision ${release.revision} maps to different content`);
+        throw new Error(`ZCode Built-in 相同 revision ${release.revision} 对应不同内容`);
       }
       await this.#writeActiveLocked(release);
       this.#observedSignature = signatureOf(release);
@@ -101,7 +102,7 @@ export class NodeZCodeBuiltinProviderConfigSource implements ProviderSource<Prov
 
   async #readAndMaterializeLocked(): Promise<ZCodeBuiltinRelease> {
     const [bundled, active] = await Promise.all([
-      readReleaseCandidate(this.#bundledFilePath),
+      readBundledReleaseCandidate(this.#bundledFilePath),
       this.#activeFilePath === this.#bundledFilePath
         ? Promise.resolve(null)
         : readReleaseCandidate(this.#activeFilePath),
@@ -155,7 +156,7 @@ export class NodeZCodeBuiltinProviderConfigSource implements ProviderSource<Prov
   }
 
   #assertNotDisposed(): void {
-    if (this.#disposed) throw new Error("NodeZCodeBuiltinProviderConfigSource disposed");
+    if (this.#disposed) throw new Error("NodeZCodeBuiltinProviderConfigSource 已 dispose");
   }
 }
 
@@ -170,11 +171,36 @@ interface ReleaseCandidate {
   readonly error?: unknown;
 }
 
-async function readReleaseCandidate(filePath: string): Promise<ReleaseCandidate | null> {
+/**
+ * Bug 原因：远端 Core 只在启动时把构建内嵌的 Bundled 物化到 `runtime/provider/bundled`，
+ * 运行中该目录与 Endpoint Active 一起被删除后，每次读取都拿到两个 ENOENT，Provisioning
+ * 同步持续失败到 Core 重启。Bundled 在进程生命周期内不可变（升级以退出旧进程为前提），
+ * 因此按路径记住本进程最近一次成功解析的 Bundled，仅在文件缺失时作为基线；随后照常由
+ * 选中的候选重建 Active。不回写 Bundled 路径：Desktop 的 Bundled 位于只读安装资源内。
+ * 用模块级缓存而非实例字段，是因为 Endpoint 切换会新建 Source 实例，也要能读到同一基线。
+ * Worker 把 Host 的 Active 当作 Bundled 读取时，这里等价于最近一次成功读取的 LKG。
+ */
+const lastValidBundledReleaseByPath = new Map<string, ZCodeBuiltinRelease>();
+
+async function readBundledReleaseCandidate(filePath: string): Promise<ReleaseCandidate> {
+  const key = resolve(filePath);
+  const candidate = await readReleaseCandidate(filePath);
+  if (candidate.release) {
+    lastValidBundledReleaseByPath.set(key, candidate.release);
+    return candidate;
+  }
+  const baseline = isFileNotFound(candidate.error)
+    ? lastValidBundledReleaseByPath.get(key)
+    : undefined;
+  return baseline ? { release: baseline } : candidate;
+}
+
+async function readReleaseCandidate(filePath: string): Promise<ReleaseCandidate> {
   try {
     return { release: decodeZCodeBuiltinRelease(JSON.parse(await readFile(filePath, "utf8"))) };
   } catch (error) {
-    if (isFileNotFound(error)) return null;
+    // Bug 原因：ENOENT 曾直接返回 null，两份文件都缺失时 AggregateError 的错误列表为空，
+    // 日志只剩“均不可用”而没有路径。缺失同样是无效候选，保留原始错误供汇总报告。
     return { error };
   }
 }
@@ -189,8 +215,8 @@ function selectReleaseCandidate(
     bundled.release.revision === active.release.revision &&
     serializeZCodeBuiltinRelease(bundled.release) !== serializeZCodeBuiltinRelease(active.release)
   ) {
-    // A same-revision conflict is an Active cache miss, never a reason to keep trusted Bundled
-    // from starting. Returning Bundled lets the caller atomically replace Active once writable.
+    // 同 revision 冲突属于 Active 缓存失效，不能反向使可信 Bundled 无法启动。
+    // 返回 Bundled 后调用方会在能够写入时原子替换 Active。
     return bundled.release;
   }
   const valid = [bundled?.release, active?.release].filter(
@@ -199,7 +225,7 @@ function selectReleaseCandidate(
   if (valid.length === 0) {
     throw new AggregateError(
       [bundled?.error, active?.error].filter((error) => error !== undefined),
-      "Neither Bundled nor Active ZCode Built-in release is usable",
+      "Bundled 与 Active ZCode Built-in Release 均不可用",
     );
   }
   return valid.reduce((newest, candidate) =>

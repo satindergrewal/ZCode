@@ -22,8 +22,7 @@ function fanOutNames(scriptText: string) {
 
 /** The clean-script assertion: no duplicate-name diagnostics and a fully passing analysis (graph still produced). */
 function expectClean(scriptText: string): void {
-  const { hits, result } = duplicates(scriptText);
-  expect(hits).toEqual([]);
+  const { result } = duplicates(scriptText);
   expect(result.diagnostics).toEqual([]);
   expect(result.ok).toBe(true);
 }

@@ -17,7 +17,7 @@
 
 import { z } from "zod";
 
-import { PROTOCOL_V4_LIMITS } from "./core.js";
+import { PROTOCOL_V4_LIMITS, v4ColdResumeWorkspaceSchema } from "./core.js";
 
 /**
  * Member kinds of a user-facing artifact = the six members of the facade `artifact.*`.
@@ -185,6 +185,7 @@ export type WorkflowRunArtifactSummary = z.infer<typeof workflowRunArtifactSumma
 // New methods are skew-safe by construction -- old desktops never call them.
 export const v4ConversationWorkflowRunArtifactsParamsSchema = z
   .object({
+    workspace: v4ColdResumeWorkspaceSchema,
     sessionId: z.string().min(1),
     runId: z.string().min(1),
   })
@@ -208,6 +209,7 @@ export type V4ConversationWorkflowRunArtifactsResult = z.infer<
 // cursor = journal sequence (same cursor semantics as the event log; `afterSequence` is strictly greater).
 export const v4ConversationWorkflowRunArtifactDataParamsSchema = z
   .object({
+    workspace: v4ColdResumeWorkspaceSchema,
     sessionId: z.string().min(1),
     runId: z.string().min(1),
     artifactId: z.string().min(1).max(WORKFLOW_ARTIFACT_LIMITS.maxIdLength),
@@ -276,6 +278,7 @@ export type V4ConversationWorkflowRunArtifactDataResult = z.infer<
 // An id coming from the renderer **never** becomes a path directly -- same discipline as attachmentRead.
 export const v4ConversationWorkflowRunArtifactReadParamsSchema = z
   .object({
+    workspace: v4ColdResumeWorkspaceSchema,
     sessionId: z.string().min(1),
     runId: z.string().min(1),
     artifactId: z.string().min(1).max(WORKFLOW_ARTIFACT_LIMITS.maxIdLength),

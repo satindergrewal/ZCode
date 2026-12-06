@@ -1,5 +1,6 @@
-/* oxlint-disable eslint(max-lines) -- attachment capture, per-scope upload scheduling, and lifecycle must be atomic inside one hook. */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+/* oxlint-disable eslint(max-lines) -- 附件采集、分 scope 上传调度和生命周期必须在同一 hook 中原子收口。 */
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { registerImageComposerTarget } from "@/image-preview-editor/index.js";
 import { toast } from "@/components/ui/toast.js";
 import { nanoid } from "nanoid";
 import type { AttachmentRef } from "@zcode/shared/zcode-protocol-v4";
@@ -29,7 +30,6 @@ import {
 import { useWhiteboardStore } from "@/store/whiteboardStore.js";
 import type { ChatComposerPasteEvent } from "@/LexicalChatInput.js";
 import type { IPromptAttachmentTransferService } from "@zcode/services";
-import type { IPlatformService } from "@zcode/shared";
 import { usePlatform } from "@/hooks/usePlatform.js";
 import { useServices } from "@/hooks/useServices.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
@@ -48,9 +48,8 @@ export const COMPOSER_ATTACHMENT_UPLOAD_CONCURRENCY = 2;
 export const COMPOSER_ATTACHMENT_AUTO_RETRY_DELAY_MS = 500;
 export const COMPOSER_ATTACHMENT_COMPLETE_VISIBLE_MS = 300;
 /**
- * Backstop cap for generation-change re-uploads. Dev observed runtimeGeneration=4 on one
- * workspace (3 changes); 5 leaves headroom. It only prevents infinite re-uploads when the
- * Helper crash-loops; normal use never reaches it.
+ * 换代重传的兜底上限。dev 实测同一 workspace 可达 runtimeGeneration=4（3 次换代），
+ * 取 5 留余量；它只防 Helper 反复崩溃时的无限重传，正常使用不该触达。
  */
 export const COMPOSER_ATTACHMENT_REBUILD_RETRY_LIMIT = 5;
 const EMPTY_COMPOSER_ATTACHMENTS: ComposerAttachmentUploadItem[] = [];
@@ -93,14 +92,24 @@ export interface ComposerAttachmentsApi {
   addAttachmentFiles: (files: File[]) => string[];
   removeAttachment: (id: string) => void;
   retryAttachment: (id: string) => void;
-  /** On send success only the frozen attachment ids clear; omitting means the user cleared the whole attachment area. */
-  clearAttachments: (attachmentIds?: readonly string[]) => void;
-  /** Restores queue refs already adopted by the session as ready chips; no upload/adopt. */
+  /**
+   * 发送成功只清冻结的附件 id；不传表示用户主动清空整个附件区。targetScopeKey 用于提交期间
+   * scope 已切走（composer 编辑态结束）时仍结算提交时的 scope。
+   */
+  clearAttachments: (attachmentIds?: readonly string[], targetScopeKey?: string) => void;
+  /** 草稿跨工作区时重新准备附件，不能继承旧 session 的上传引用。 */
+  restoreDraftAttachments: (attachments: readonly ChatComposerAttachment[]) => void;
+  /** 把已由 session 接管的 queue refs 原样恢复为 ready chips；不触发 upload/adopt。 */
   restoreSessionOwnedAttachments: (attachments: readonly AttachmentRef[]) => boolean;
-  /** Returns ready refs only; null when any attachment is not ready (the submit second gate). */
+  /** 只返回已 ready ref；任一附件未就绪时返回 null 作 submit 二次门禁。 */
   prepareForSend: () => Promise<AttachmentRef[] | null>;
-  /** Remote-staged content is handed over only after sendText is accepted; on failure the draft keeps it. */
-  adoptSentAttachments: (attachmentIds: readonly string[]) => Promise<void>;
+  /** sendText accepted 后才移交远端暂存内容，发送失败时仍由草稿持有。 */
+  adoptSentAttachments: (
+    attachmentIds: readonly string[],
+    targetScopeKey?: string,
+  ) => Promise<void>;
+  /** 当前附件 scope 的 key；提交时冻结，供结算时传回。 */
+  scopeKey: string;
   setAttachmentError: (message: string | null) => void;
 }
 
@@ -113,38 +122,93 @@ export interface UseComposerAttachmentsOptions {
   attachmentPut: AttachmentPutFn;
   onRuntimeRestart?: (listener: () => void) => () => void;
   /**
-   // When the transport exposes runtime liveness, prefer this over onRuntimeRestart.
-   // unavailable arrives at workspace-dispose time, splitting invalidation and wake-up across
-   // two real moments.
+   * 承载 transport 暴露 runtime 存活态时优先用它，替代 onRuntimeRestart。
+   * unavailable 在 workspace-dispose 当场到达，把作废与唤醒拆到两个真实时点。
    */
   onRuntimeLifecycle?: (listener: (state: "available" | "unavailable") => void) => () => void;
   disabled?: boolean;
   /**
-   // Whether to consume global add-to-chat events (whiteboard references).
-   // Same contract as useWebElementContexts etc.: callers pass
-   // `listenAddToChatEvents && !disabled` (SessionPane distinguishes via focused). SidePane
-   // forceMount keeps several same-workspace SessionPanes alive; ungated, one whiteboard
-   // reference would be preventDefault-ed by every composer, each injecting the attachment -
-   // silently stuffing canvas content into invisible background drafts.
+   * 是否消费全局 add-to-chat 事件（whiteboard 引用）。
+   * 语义与 useWebElementContexts 等一致：由调用方传 `listenAddToChatEvents && !disabled`
+   * （SessionPane 以 focused 区分聚焦 composer）。SidePane forceMount 常驻多个同
+   * workspace 的 SessionPane，若不门控，一次白板引用会被所有 composer 同时
+   * preventDefault 并各自注入附件，用户看不见的后台草稿被静默塞入画板内容。
    */
   listenAddToChatEvents?: boolean;
 }
 
-export async function selectAttachmentLocalPaths(
-  platform: Pick<IPlatformService, "selectFile" | "selectFiles">,
-): Promise<string[]> {
-  const selectedPaths = platform.selectFiles
-    ? await platform.selectFiles()
-    : await platform.selectFile().then((selectedPath) => (selectedPath ? [selectedPath] : []));
-  return selectedPaths.filter((path) => path.trim().length > 0);
-}
-
-function buildScopeKey(
+export function buildScopeKey(
   workspacePath: string,
   workspaceIdentity: string | undefined,
   scopeId: string,
 ): string {
   return `${workspaceIdentity?.trim() || workspacePath}\u0000${scopeId}`;
+}
+
+/** queue / 已发送消息中的 AttachmentRef 已由 session 接管：恢复为 ready chip，不再 upload/adopt。 */
+function createSessionOwnedAttachmentItems(
+  attachmentRefs: readonly AttachmentRef[],
+): ComposerAttachmentUploadItem[] {
+  return attachmentRefs.map((attachmentRef) => {
+    const id = nanoid();
+    return {
+      id,
+      filename: attachmentRef.fileName,
+      ...(attachmentRef.sourceKind
+        ? { sourceKind: attachmentRef.sourceKind, messageCount: attachmentRef.messageCount }
+        : {}),
+      mimeType: attachmentRef.mime,
+      sizeBytes: attachmentRef.bytes,
+      referenceOwnership: "session",
+      uploadStatus: "ready",
+      uploadProgress: 100,
+      attachmentRef: { ...attachmentRef },
+      operationId: `session-owned-${id}`,
+      autoRetryCount: 0,
+      runtimeRebuildRetryCount: 0,
+      staged: false,
+      adopted: true,
+      showComplete: false,
+      localZeroCopy: false,
+    };
+  });
+}
+
+/**
+ * composer 编辑态（docs/ui/composer-edit-mode.md）：进入前把待编辑消息的附件预置到 edit scope，
+ * 退出后清空该 scope。附件 store 按 scope 隔离，原草稿的附件留在原 scope 不受影响。
+ */
+export function replaceComposerAttachmentsForScope(
+  workspacePath: string,
+  workspaceIdentity: string | undefined,
+  scopeId: string,
+  attachmentRefs: readonly AttachmentRef[],
+): readonly ComposerAttachmentUploadItem[] {
+  const items = createSessionOwnedAttachmentItems(attachmentRefs);
+  updateComposerAttachmentScope(
+    buildScopeKey(workspacePath, workspaceIdentity, scopeId),
+    () => items,
+  );
+  return items;
+}
+
+/**
+ * session-owned 媒体没有本地文件，读回后补上预览 URL，composer 卡片才有缩略图与 gallery 入口。
+ * 条目已被删除或 scope 已退出时返回 false，由调用方回收自己创建的 Blob URL。
+ */
+export function setComposerAttachmentPreviewUrlForScope(
+  workspacePath: string,
+  workspaceIdentity: string | undefined,
+  scopeId: string,
+  attachmentId: string,
+  objectUrl: string,
+): boolean {
+  const scopeKey = buildScopeKey(workspacePath, workspaceIdentity, scopeId);
+  if (!readComposerAttachmentScope(scopeKey).some((item) => item.id === attachmentId)) return false;
+  updateComposerAttachmentScope(scopeKey, (current) =>
+    current.map((item) => (item.id === attachmentId ? { ...item, objectUrl } : item)),
+  );
+  return true;
 }
 
 function isAbortError(error: unknown): boolean {
@@ -169,10 +233,9 @@ export function isTransientAttachmentUploadError(error: unknown): boolean {
     return false;
   }
   const message = error instanceof Error ? error.message : String(error);
-  // Video oversize errors must be on the blocklist or one pointless retry fires. Match by
-  // error type precisely; widening the message regex would change the existing image-oversize
-  // verdict.
-  return !/(?:payloadTooLarge|invalidBase64|invalidServerProgress|frameTooLarge|permission|EACCES|ENOENT|not found|unsupported|attachment lacks|missing readable content|remote attachment not materialized)/iu.test(
+  // video 超限错误必须在黑名单里，否则会触发一次无意义重试；按错误类型精确拦截，
+  // 避免扩大 message 正则后改变 image 超限的既有判定。
+  return !/(?:payloadTooLarge|invalidBase64|invalidServerProgress|frameTooLarge|permission|EACCES|ENOENT|not found|unsupported|附件缺少|缺少可读取内容|远端附件未完成物化)/iu.test(
     message,
   );
 }
@@ -185,11 +248,9 @@ function progressPercent(uploadedBytes: number, totalBytes: number): number {
 function isRemoteAttachmentTarget(
   target: Pick<UploadTarget, "remoteSessionId" | "workspaceIdentity">,
 ) {
-  // This once required workspaceIdentity the local resolver understood. With a new remote
-  // identity format (or a transient non-canonical one) the path was misread as local before
-  // remoteSessionId injection, handing host localPath straight to the remote Agent as
-  // zero-copy. Identity carries isolation semantics only; any non-empty value must fail closed
-  // as remote.
+  // 这里曾要求 workspaceIdentity 能被当前解析器识别。远端 identity 新增格式或
+  // 暂时非规范时，在 remoteSessionId 注入前会被误判为本地 workspace，使 host localPath
+  // 直接走零复制交给远端 Agent。identity 只承担隔离语义；任意非空值都必须按远端 fail closed。
   return Boolean(target.remoteSessionId?.trim() || target.workspaceIdentity?.trim());
 }
 
@@ -226,9 +287,8 @@ export function useComposerAttachments(
   );
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
   /**
-   // Runtime-generation counter. After a change, attachmentSessionId can stay the same in
-   // place (real sessions come back via cold-resume); keying on it alone misses the wake-up
-   // and attachments stick in waitingSession forever.
+   * runtime 换代计数。换代后 attachmentSessionId 可能原地不变（正式会话由 cold-resume 恢复），
+   * 只靠它做依赖会漏掉唤醒，附件将永久停在 waitingSession。
    */
   const [restartEpoch, setRestartEpoch] = useState(0);
   const [composerDragKind, setComposerDragKind] = useState<"attachment" | "workspace" | null>(null);
@@ -354,9 +414,8 @@ export function useComposerAttachments(
             sizeBytes: item.sizeBytes,
           });
           if (controllersRef.current.get(controllerKey) !== controller) return;
-          // The remote ServiceAccessor once injected the local transfer service and returned
-          // staged:false + host localPath, unreadable by the remote Agent - block sending.
-
+          // 远端 ServiceAccessor 曾错误注入本地 transfer service，并返回
+          // staged:false + host localPath。远端 Agent 无法读取该路径，因此必须阻止发送。
           if (!result.staged) {
             throw new RemoteAttachmentNotStagedError(
               intl.formatMessage({
@@ -401,7 +460,7 @@ export function useComposerAttachments(
             },
           },
         );
-        if (!ref) throw new Error("Attachment is missing readable content");
+        if (!ref) throw new Error("附件缺少可读取内容");
         if (controllersRef.current.get(controllerKey) !== controller) return;
         finishWithReady(targetScopeKey, attachmentId, ref, false);
       } catch (error) {
@@ -412,7 +471,7 @@ export function useComposerAttachments(
           (candidate) => candidate.id === attachmentId,
         );
         if (!current) return;
-        // Structured oversize errors are locale-formatted in the UI (the chatAttachments serialization-boundary contract).
+        // 结构化超限错误在 UI 层按 locale 格式化（与 chatAttachments 序列化边界约定一致）。
         const message =
           error instanceof OversizedInlineVideoAttachmentError
             ? intl.formatMessage(
@@ -464,7 +523,7 @@ export function useComposerAttachments(
             uploadError: message,
             uploadErrorKind: transient ? "transient" : "permanent",
           }));
-          logger.warn("[v4-composer-attachments] attachment upload failed", {
+          logger.warn("[v4-composer-attachments] 附件上传失败", {
             attachmentId,
             error: message,
             scopeKey: targetScopeKey,
@@ -538,10 +597,9 @@ export function useComposerAttachments(
   ]);
 
   /**
-   // Generation-change invalidation: retract in-flight uploads and remote staging, demote
-   // attachments to waitingSession pending the new session. silent=true writes no error copy -
-   // this is a fully automatic recovery (invalidate -> prewarm rebuild -> re-upload, ~1-2s);
-   // an error would just worry the user, and waitingSession already renders as waiting-for-session.
+   * 换代作废：撤掉 in-flight 上传与远端暂存，把附件降回 waitingSession 等新会话。
+   * silent=true 时不写错误文案——那是一次全自动恢复（作废 → 预热重建 → 重传，1-2s 内完成），
+   * 报错只会让用户以为出了问题；waitingSession 本身已渲染成「正在等待会话」。
    */
   const invalidateAttachmentsForRuntimeChange = useCallback(
     ({ silent }: { silent: boolean }) => {
@@ -563,7 +621,7 @@ export function useComposerAttachments(
           controllersRef.current.delete(key);
           if (item.staged) void target?.transferService.cleanup(item.operationId).catch(() => {});
           if (item.runtimeRebuildRetryCount >= COMPOSER_ATTACHMENT_REBUILD_RETRY_LIMIT) {
-            // An exhausted re-upload quota is a real failure; surface it even in silent mode.
+            // 重传配额用尽是真失败，无论静默与否都必须让用户看见。
             updateItem(targetScopeKey, item.id, (current) => ({
               ...current,
               uploadStatus: "failed",
@@ -579,10 +637,9 @@ export function useComposerAttachments(
             }));
             continue;
           }
-          // After a generation change the sessionId in targetsRef is necessarily stale (written at
-          // render; the change event lands first) and enqueueing with it hits sessionNotFound.
-          // Always demote to waitingSession; the wake-up effect keyed on restartEpoch / the new
-          // attachmentSessionId enqueues once the session is usable.
+          // 换代后 targetsRef 里的 sessionId 必然陈旧（它在渲染期写入，而换代事件先于
+          // 下一次渲染到达），拿它入队会直撞 sessionNotFound。一律降到 waitingSession，
+          // 由 restartEpoch / 新 attachmentSessionId 驱动的唤醒 effect 在会话可用后统一入队。
           updateItem(targetScopeKey, item.id, (current) => ({
             ...current,
             uploadStatus: "waitingSession",
@@ -608,31 +665,29 @@ export function useComposerAttachments(
   );
 
   useEffect(() => {
-    // Subscribe to one channel, not both: dual subscriptions would invalidate one generation change twice, burning a re-upload quota.
+    // 二选一订阅：两条通道都订会让同一次换代作废两次，白烧一次重传配额。
     if (onRuntimeLifecycle) {
       return onRuntimeLifecycle((state) => {
         if (state === "unavailable") {
-          // This is where invalidation and wake-up truly decouple: the old CLI is dead and the
-          // new one not yet up, so bumping restartEpoch now would make the wake-up effect
-          // enqueue straight into the dead process (glaring when a real session keeps its
-          // sessionId in place).
+          // 作废与唤醒到此才真正解耦：此刻旧 CLI 已死、新的还没起来，递增 restartEpoch 会让
+          // 唤醒 effect 立即入队并直撞死进程（正式会话态 sessionId 原地不变时尤其明显）。
           invalidateAttachmentsForRuntimeChange({ silent: true });
           return;
         }
-        // Draft state wakes via the rebuilt attachmentSessionId; this path is the real-session fallback.
+        // 草稿态实际由重建后的新 attachmentSessionId 唤醒；这一路是正式会话态的兜底。
         setRestartEpoch((current) => current + 1);
       });
     }
     if (!onRuntimeRestart) return;
     return onRuntimeRestart(() => {
       invalidateAttachmentsForRuntimeChange({ silent: false });
-      // Invalidation and wake-up are decoupled: this only invalidates; the restartEpoch-keyed wake-up effect enqueues.
+      // 作废与唤醒解耦：这里只负责作废，入队交给依赖 restartEpoch 的唤醒 effect。
       setRestartEpoch((current) => current + 1);
     });
   }, [invalidateAttachmentsForRuntimeChange, onRuntimeLifecycle, onRuntimeRestart]);
 
   const showAttachmentLimitWarning = useCallback(() => {
-    // A footer-text-only update gives no clear feedback on repeated oversize; toast on every add, never stacking per input.
+    // 只更新输入框底部文字时，重复超限缺少明显反馈；每次添加都弹提示，同一输入框不堆叠。
     toast(
       intl.formatMessage(
         { id: "chat.attachments.maxFiles" },
@@ -656,7 +711,7 @@ export function useComposerAttachments(
       selectedAttachments.slice(remainingSlots).forEach(revokeChatComposerAttachment);
       const target = targetsRef.current.get(scopeKey);
       const items: ComposerAttachmentUploadItem[] = accepted.map((attachment) => {
-        // A remote identity often lands before remoteSessionId; in that window never degrade to reading local paths directly.
+        // 远端 identity 往往早于 remoteSessionId 注入；这段窗口不能退化为本地路径直读。
         const localZeroCopy = Boolean(
           attachment.localPath && target && !isRemoteAttachmentTarget(target),
         );
@@ -696,7 +751,7 @@ export function useComposerAttachments(
   );
 
   const addAttachmentFiles = useCallback(
-    (selectedFiles: File[]): string[] => {
+    (selectedFiles: File[], fromPicker = false): string[] => {
       return addPreparedAttachments(
         selectedFiles.map((file) => {
           let localPath: string | undefined;
@@ -704,50 +759,44 @@ export function useComposerAttachments(
             const resolvedPath = platform.getPathForFile?.(file);
             localPath = resolvedPath?.trim() ? resolvedPath : undefined;
           } catch (error) {
-            // Electron 32+ Files must resolve via preload webUtils; on failure Web bytes remain available.
-            logger.warn("[v4-composer-attachments] failed to resolve attachment local path", error);
+            // Electron 32+ 的 File 需要经 preload webUtils 解析；失败时仍可走 Web bytes。
+            logger.warn("[v4-composer-attachments] 解析附件本地路径失败", error);
           }
-          return createChatComposerAttachment(file, localPath);
+          const attachment = createChatComposerAttachment(file, localPath);
+          if (fromPicker && localPath && !attachment.mimeType.startsWith("image/")) {
+            // Bug 原因：共享入口剥离非图片 File 会让拖入视频/PDF 丢失预览；仅选择器走原路径附件。
+            revokeChatComposerAttachment(attachment);
+            return createChatComposerPathAttachment(localPath);
+          }
+          return attachment;
         }),
       );
     },
     [addPreparedAttachments, platform],
   );
 
-  const addAttachmentLocalPaths = useCallback(
-    (selectedPaths: string[]) => {
-      addPreparedAttachments(selectedPaths.map(createChatComposerPathAttachment));
-    },
-    [addPreparedAttachments],
-  );
+  useLayoutEffect(() => {
+    if (!listenAddToChatEvents || disabled) return;
+    // 导出 PNG 是异步的；在 commit 阶段释放旧接收方，避免 passive effect 前的回调写入旧草稿。
+    return registerImageComposerTarget({
+      append: (file) => addAttachmentFiles([file]).length === 1,
+    });
+  }, [listenAddToChatEvents, disabled, addAttachmentFiles, scopeKey]);
 
   const openAttachmentPicker = useCallback(() => {
     if (readComposerAttachmentScope(scopeKey).length >= MAX_CHAT_ATTACHMENTS) {
       showAttachmentLimitWarning();
       return;
     }
-    if (!platform.canSelectFilePath) {
-      attachmentInputRef.current?.click();
-      return;
-    }
-    void selectAttachmentLocalPaths(platform)
-      .then((paths) => addAttachmentLocalPaths(paths))
-      .catch((error) => {
-        logger.warn("[v4-composer-attachments] failed to pick attachment path", error);
-        setAttachmentError(
-          intl.formatMessage(
-            { id: "chat.attachments.readFailed" },
-            { message: error instanceof Error ? error.message : String(error) },
-          ),
-        );
-      });
-  }, [addAttachmentLocalPaths, intl, platform, scopeKey, showAttachmentLimitWarning]);
+    // 选择器返回 File 后仍可创建本地缩略图；发送继续由 getPathForFile 走原路径引用。
+    attachmentInputRef.current?.click();
+  }, [scopeKey, showAttachmentLimitWarning]);
 
   const handleAttachmentInputChange = useCallback(
     (event: React.ChangeEvent<HTMLInputElement>) => {
       const files = Array.from(event.currentTarget.files ?? []);
       event.currentTarget.value = "";
-      addAttachmentFiles(files);
+      addAttachmentFiles(files, true);
     },
     [addAttachmentFiles],
   );
@@ -761,7 +810,7 @@ export function useComposerAttachments(
       const prefersSpreadsheetText =
         files.length > 0 && shouldPreferSpreadsheetClipboardText(text, html);
       if (files.length > 0) {
-        logger.debug("[v4-composer-attachments] multi-representation clipboard payload detected", {
+        logger.debug("[v4-composer-attachments] 识别剪贴板多表示 payload", {
           clipboardTypes: Array.from(event.clipboardData.types),
           fileTypes: files.map((file) => file.type),
           prefersSpreadsheetText,
@@ -783,14 +832,10 @@ export function useComposerAttachments(
             text,
             filename: createClipboardTextAttachmentFilenameForDate(),
           });
-          if (!attachment)
-            throw new Error("Temporary text attachments are unsupported on this platform");
+          if (!attachment) throw new Error("当前平台不支持临时文本附件");
           addPreparedAttachments([createClipboardTextPathComposerAttachment(text, attachment)]);
         } catch (error) {
-          logger.warn(
-            "[v4-composer-attachments] failed to create pasted-text temporary attachment",
-            error,
-          );
+          logger.warn("[v4-composer-attachments] 创建粘贴文本临时附件失败", error);
           setAttachmentError(
             intl.formatMessage(
               { id: "chat.attachments.readFailed" },
@@ -906,9 +951,9 @@ export function useComposerAttachments(
     [addWhiteboardToChat],
   );
   useEffect(() => {
-    // Early return, same as useWebElementContexts etc. SidePane forceMount keeps unfocused
-    // SessionPanes alive; only the focused composer (listenAddToChatEvents) may consume
-    // add-to-chat, or every same-workspace composer injects the attachment at once.
+    // 与 useWebElementContexts 等同款早退。SidePane forceMount 使非聚焦
+    // 会话的 SessionPane 常驻，只有聚焦 composer（listenAddToChatEvents）才允许消费
+    // add-to-chat 事件，否则同 workspace 的多个 composer 会同时注入附件。
     if (!listenAddToChatEvents || typeof window === "undefined") return;
     const handle = (event: Event) => {
       if (!isWhiteboardAddToChatEvent(event)) return;
@@ -946,7 +991,7 @@ export function useComposerAttachments(
       const target = targetsRef.current.get(scopeKey);
       if (item.staged || item.uploadStatus === "uploading" || item.uploadStatus === "committing") {
         void target?.transferService.cancel(item.operationId).catch((error) => {
-          logger.warn("[v4-composer-attachments] failed to cancel remote attachment", error);
+          logger.warn("[v4-composer-attachments] 取消远程附件失败", error);
         });
       }
       commitScope(scopeKey, (items) => items.filter((candidate) => candidate.id !== id));
@@ -982,14 +1027,14 @@ export function useComposerAttachments(
   );
 
   const clearAttachments = useCallback(
-    (attachmentIds?: readonly string[]) => {
+    (attachmentIds?: readonly string[], targetScopeKey: string = scopeKey) => {
       const ids = attachmentIds ? new Set(attachmentIds) : null;
-      const current = readComposerAttachmentScope(scopeKey).filter(
+      const current = readComposerAttachmentScope(targetScopeKey).filter(
         (item) => !ids || ids.has(item.id),
       );
-      const target = targetsRef.current.get(scopeKey);
+      const target = targetsRef.current.get(targetScopeKey);
       for (const item of current) {
-        const key = `${scopeKey}\u0000${item.id}`;
+        const key = `${targetScopeKey}\u0000${item.id}`;
         controllersRef.current.get(key)?.abort();
         controllersRef.current.delete(key);
         const completeTimer = completeTimersRef.current.get(key);
@@ -1004,50 +1049,48 @@ export function useComposerAttachments(
           (item.staged || item.uploadStatus === "uploading" || item.uploadStatus === "committing")
         ) {
           void target?.transferService.cleanup(item.operationId).catch((error) => {
-            logger.warn("[v4-composer-attachments] failed to clean up unsent attachments", error);
+            logger.warn("[v4-composer-attachments] 清理未发送附件失败", error);
           });
         }
       }
-      // Clearing the whole scope once the ACK lands also deletes attachments added while waiting.
+      // ACK 到达后清空整个 scope，会顺手删除等待期间新加入的附件。
       uploadQueueRef.current = uploadQueueRef.current.filter(
-        (entry) => entry.scopeKey !== scopeKey || (ids !== null && !ids.has(entry.attachmentId)),
+        (entry) =>
+          entry.scopeKey !== targetScopeKey || (ids !== null && !ids.has(entry.attachmentId)),
       );
-      commitScope(scopeKey, (items) => (ids ? items.filter((item) => !ids.has(item.id)) : []));
+      commitScope(targetScopeKey, (items) =>
+        ids ? items.filter((item) => !ids.has(item.id)) : [],
+      );
       setAttachmentError(null);
     },
     [commitScope, scopeKey],
+  );
+
+  const restoreDraftAttachments = useCallback(
+    (source: readonly ChatComposerAttachment[]) => {
+      // 新项目可能使用另一 Host/session；保留原始 File/路径，重新生成预览和上传归属。
+      const restored = source.map((item) => ({
+        sourceKind: item.sourceKind,
+        messageCount: item.messageCount,
+        lineCount: item.lineCount,
+        charCount: item.charCount,
+        ...(item.file
+          ? createChatComposerAttachment(item.file, item.localPath)
+          : createChatComposerPathAttachment(item.localPath!)),
+      }));
+      clearAttachments();
+      addPreparedAttachments(restored);
+    },
+    [addPreparedAttachments, clearAttachments],
   );
 
   const restoreSessionOwnedAttachments = useCallback(
     (attachmentRefs: readonly AttachmentRef[]): boolean => {
       if (attachmentRefs.length === 0) return true;
       if (readComposerAttachmentScope(scopeKey).length > 0) return false;
-      const restored: ComposerAttachmentUploadItem[] = attachmentRefs.map((attachmentRef) => {
-        const id = nanoid();
-        return {
-          id,
-          filename: attachmentRef.fileName,
-          ...(attachmentRef.sourceKind
-            ? { sourceKind: attachmentRef.sourceKind, messageCount: attachmentRef.messageCount }
-            : {}),
-          mimeType: attachmentRef.mime,
-          sizeBytes: attachmentRef.bytes,
-          referenceOwnership: "session",
-          uploadStatus: "ready",
-          uploadProgress: 100,
-          attachmentRef: { ...attachmentRef },
-          operationId: `session-owned-${id}`,
-          autoRetryCount: 0,
-          runtimeRebuildRetryCount: 0,
-          staged: false,
-          adopted: true,
-          showComplete: false,
-          localZeroCopy: false,
-        };
-      });
-      // AttachmentRefs in the queue were adopted by the session at first send; rebuilding them as
-      // plain composer files would re-upload/re-adopt after a withdraw and wrongly clear refs on
-      // runtime restart.
+      const restored = createSessionOwnedAttachmentItems(attachmentRefs);
+      // queue 中的 AttachmentRef 已在首次发送时由 session 接管；若按普通
+      // composer 文件重建，会在撤回后重复 upload/adopt，并在 runtime restart 时误清引用。
       commitScope(scopeKey, () => restored);
       setAttachmentError(null);
       return true;
@@ -1064,20 +1107,22 @@ export function useComposerAttachments(
   }, [scopeKey]);
 
   const adoptSentAttachments = useCallback(
-    async (attachmentIds: readonly string[]): Promise<void> => {
+    async (attachmentIds: readonly string[], targetScopeKey: string = scopeKey): Promise<void> => {
       const ids = new Set(attachmentIds);
-      // The handover bound must match this Submission; never hand the next message's attachments to the Session early.
-      const current = readComposerAttachmentScope(scopeKey).filter((item) => ids.has(item.id));
-      const target = targetsRef.current.get(scopeKey);
+      // 移交边界必须与本次 Submission 一致，不把下一条消息的附件提前交给 Session。
+      const current = readComposerAttachmentScope(targetScopeKey).filter((item) =>
+        ids.has(item.id),
+      );
+      const target = targetsRef.current.get(targetScopeKey);
       for (const item of current) {
         if (item.staged && !item.adopted) {
           try {
             await target?.transferService.adopt(item.operationId);
           } catch (error) {
-            // sendText already succeeded; an adopt receipt failure must not leave the message in the composer again.
-            logger.warn("[v4-composer-attachments] post-send adopt failed", error);
+            // sendText 已成功，不能因 adopt 回执失败把同一条消息重新留在 composer。
+            logger.warn("[v4-composer-attachments] 附件发送后 adopt 失败", error);
           }
-          updateItem(scopeKey, item.id, (candidate) => ({
+          updateItem(targetScopeKey, item.id, (candidate) => ({
             ...candidate,
             adopted: true,
           }));
@@ -1089,6 +1134,7 @@ export function useComposerAttachments(
 
   return useMemo(
     () => ({
+      scopeKey,
       attachments,
       attachmentError,
       composerDragKind,
@@ -1107,6 +1153,7 @@ export function useComposerAttachments(
       removeAttachment,
       retryAttachment,
       clearAttachments,
+      restoreDraftAttachments,
       restoreSessionOwnedAttachments,
       prepareForSend,
       adoptSentAttachments,
@@ -1116,9 +1163,11 @@ export function useComposerAttachments(
       addAttachmentFiles,
       attachmentError,
       adoptSentAttachments,
+      scopeKey,
       attachments,
       composerDragKind,
       clearAttachments,
+      restoreDraftAttachments,
       restoreSessionOwnedAttachments,
       handleAttachmentInputChange,
       handleDragLeaveComposer,

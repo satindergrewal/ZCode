@@ -706,6 +706,7 @@ export function ComputerUseSection({
       {/* Master switch: enable/disable the zcode-cua plugin (with its MCP + skill) */}
       <SettingsGroupCard>
         <SettingsRow
+          searchId="settings.computerUse.toggleLabel"
           label={intl.formatMessage({ id: "settings.computerUse.toggleLabel" })}
           description={intl.formatMessage({
             id: "settings.computerUse.toggleDescription",
@@ -727,6 +728,7 @@ export function ComputerUseSection({
         so the switch greys out with copy explaining the precondition; a clickable switch with no
         visible effect reads as broken.
         <SettingsRow
+          searchId="settings.computerUse.composerEntry.label"
           label={intl.formatMessage({ id: "settings.computerUse.composerEntry.label" })}
           description={intl.formatMessage({
             id: cuaEnabled

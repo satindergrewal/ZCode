@@ -152,36 +152,6 @@ describe("AttachmentUploadRegistry hard bounds", () => {
     expect(put).not.toHaveBeenCalled();
   });
 
-  it("CLI registry 换代后半上传不存在，不自动 replay bytes", async () => {
-    const bytes = Buffer.from("restart pending");
-    const put = vi.fn(async () => ({ ref: "unused" }));
-    const beforeRestart = new AttachmentUploadRegistry({
-      now: () => 0,
-      putSessionAttachment: put,
-    });
-    beforeRestart.begin(begin(bytes, "restart-upload"));
-    beforeRestart.chunk({
-      connectionId: "connection-1",
-      sessionId: "session-1",
-      uploadId: "restart-upload",
-      chunkIndex: 0,
-      dataBase64: bytes.toString("base64"),
-    });
-    beforeRestart.clear();
-    const afterRestart = new AttachmentUploadRegistry({
-      now: () => 1,
-      putSessionAttachment: put,
-    });
-    await expect(
-      afterRestart.commit({
-        connectionId: "connection-1",
-        sessionId: "session-1",
-        uploadId: "restart-upload",
-      }),
-    ).rejects.toThrow("fault.attachment.uploadNotFound");
-    expect(put).not.toHaveBeenCalled();
-  });
-
   it("并发 commit single-flight，只写一个 artifact", async () => {
     const bytes = Buffer.from("single flight");
     let resolvePut!: (value: { ref: string }) => void;

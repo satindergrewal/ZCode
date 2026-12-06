@@ -1,5 +1,15 @@
+import {
+  zcodeProtocolMethods,
+  sessionLifecycleParamsSchema,
+  sessionLifecycleActivationParamsSchema,
+  zcodeRuntimeCapabilitiesSchema,
+  type ZCodeWorkspaceRef,
+  sessionLifecycleSnapshotSchema,
+  sessionLifecycleResultSchema,
+} from "@zcode/shared";
 import { ZCodeStorageStartupGate } from "#src/zcode-agent/zcodeStorageStartupGate.js";
 import { Emitter } from "@zcode/rpc";
+import { zcodePluginStartupDegradedSchema, zcodeProtocolNotifications } from "@zcode/shared";
 import type { IDisposable } from "@zcode/rpc";
 import type {
   ZCodeProtocolMethod,
@@ -12,7 +22,7 @@ import type { V4Method } from "@zcode/shared/zcode-protocol-v4";
 import type { z } from "zod";
 import type { ZCodeProtocolTransport } from "./zcodeProtocolTransport.js";
 
-/** Sendable method names: legacy zcodeProtocolMethods plus v4/* (coexist since M3; M5 wave 2 converges on v4). */
+/** 客户端可发的方法名：旧 zcodeProtocolMethods + v4/*（M3 起并存，M5 波次 2 收敛为 v4）。 */
 export type ZCodeProtocolClientMethod = ZCodeProtocolMethod | V4Method;
 
 interface ZCodeProtocolClientOptions {
@@ -33,14 +43,16 @@ interface PendingRequest<T> {
   resumeTimeout: () => void;
   resolve: (value: T) => void;
   reject: (error: Error) => void;
-  /** Attach a no-op catch here on dispose-time batch rejects so cancel never reads as unhandled (see rejectAll). */
+  /** dispose 批量拒绝时在此处挂 no-op catch，防止"取消即 unhandled"（见 rejectAll）。 */
   promise?: Promise<T>;
   resultSchema?: z.ZodType<T>;
   cleanupAbort?: () => void;
 }
 
 interface ZCodeProtocolClientRequestOptions {
-  /** Observation never feeds runtime health or idle renewal; defaults keep business-request semantics. */
+  /** 单 session 操作超时不能擅自回收整个 workspace；后端仍持有操作，可另行查询。 */
+  invalidateConnectionOnTimeout?: boolean;
+  /** 观测不得参与 runtime 健康判定或业务空闲续期；默认保持业务请求语义。 */
   lifecycle?: "operation" | "observation";
   signal?: AbortSignal;
   trace?: ZCodeProtocolTrace;
@@ -72,12 +84,70 @@ export class ZCodeProtocolRequestTimeoutError extends Error {
 }
 
 export class ZCodeProtocolClient implements IDisposable {
+  /** 与已连接 workspace 的 CLI 生命周期 owner 通信；此入口不拉起或重启整个进程。 */
+  readonly sessionLifecycle = {
+    getState: (sessionId: string) =>
+      this.request(
+        zcodeProtocolMethods.sessionLifecycleGetState,
+        sessionLifecycleParamsSchema.parse({ sessionId }),
+        sessionLifecycleSnapshotSchema,
+        { lifecycle: "observation" },
+      ),
+    ensureReady: (sessionId: string, workspace?: ZCodeWorkspaceRef) =>
+      this.requestSessionActivation(
+        zcodeProtocolMethods.sessionLifecycleEnsureReady,
+        sessionId,
+        workspace,
+      ),
+    stop: async (sessionId: string): Promise<void> => {
+      await this.request(
+        zcodeProtocolMethods.sessionLifecycleStop,
+        sessionLifecycleParamsSchema.parse({ sessionId }),
+        sessionLifecycleResultSchema,
+        { invalidateConnectionOnTimeout: false },
+      );
+    },
+    restart: (sessionId: string, workspace?: ZCodeWorkspaceRef) =>
+      this.requestSessionActivation(
+        zcodeProtocolMethods.sessionLifecycleRestart,
+        sessionId,
+        workspace,
+      ),
+  };
+
+  private async requestSessionActivation(
+    method:
+      | typeof zcodeProtocolMethods.sessionLifecycleEnsureReady
+      | typeof zcodeProtocolMethods.sessionLifecycleRestart,
+    sessionId: string,
+    workspace?: ZCodeWorkspaceRef,
+  ) {
+    if (workspace) {
+      // 旧 CLI 的严格参数不接受 workspace；不能退回会丢失归属的重启，也不能重启整个进程。
+      const capabilities = await this.request(
+        zcodeProtocolMethods.runtimeCapabilities,
+        {},
+        zcodeRuntimeCapabilitiesSchema,
+        // 能力查询是观察请求，等待超时不能淘汰共享 CLI 连接。
+        { lifecycle: "observation" },
+      );
+      if (!capabilities.sessionLifecycleWorkspace)
+        throw new Error("fault.sessionLifecycle.unsupported");
+    }
+    return this.request(
+      method,
+      sessionLifecycleActivationParamsSchema.parse({ sessionId, workspace }),
+      sessionLifecycleResultSchema,
+      { invalidateConnectionOnTimeout: false },
+    );
+  }
+
   readonly storageStartup: ZCodeStorageStartupGate;
   private readonly pending = new Map<string, PendingRequest<unknown>>();
   private readonly notificationEmitter = new Emitter<ZCodeProtocolNotification>();
   private readonly requestEmitter = new Emitter<ZCodeProtocolRequest>();
   private readonly requestTimeoutEmitter = new Emitter<ZCodeProtocolRequestTimeoutEvent>();
-  // Fires when business requests hit zero; observed completions never extend the observed process's life.
+  // 业务请求归零时触发；观测完成不能给被观察进程续命。
   private readonly pendingDrainedEmitter = new Emitter<void>();
   private readonly closeEmitter = new Emitter<void>();
   private readonly disposables: IDisposable[] = [];
@@ -86,22 +156,24 @@ export class ZCodeProtocolClient implements IDisposable {
   private readonly requestTimeoutMs: number;
 
   /**
-   * Whether the client is disposed (true once the process is reaped or the transport closes).
-   * Callers (e.g. getClient reusing an active entry) must check this before reuse,
-   * or requests hit a client the processManager reaped before onClose fired
-   * and throw "ZCode Protocol client is disposed" instantly.
+   * client 是否已 dispose（进程被回收/transport 关闭后为 true）。
+   * 调用方（如 getClient 复用 active entry）必须在复用前检查此标记，
+   * 避免对一个已被 processManager 回收但尚未触发 onClose 的 client 发请求，
+   * 否则会立即抛 "ZCode Protocol client is disposed"。
    */
   get isDisposed(): boolean {
     return this.disposed;
   }
 
   readonly onNotification = this.notificationEmitter.event;
+  /** 当前连接的降级投影；新进程的新连接自然重置，不跨进程保存。 */
+  pluginStartupDegraded = false;
   readonly onRequest = this.requestEmitter.event;
   readonly onRequestTimeout = this.requestTimeoutEmitter.event;
   readonly onPendingRequestsDrained = this.pendingDrainedEmitter.event;
   readonly onClose = this.closeEmitter.event;
 
-  /** Requests still awaiting a response. */
+  /** 当前尚未收到响应的请求数。 */
   get pendingRequestCount(): number {
     return this.pending.size;
   }
@@ -134,12 +206,12 @@ export class ZCodeProtocolClient implements IDisposable {
   }
 
   /**
-   * Non-async wrapper (per review): callers hold the Promise this returns, while an async impl's inner
-   * resultPromise rethrows through return, so the outer Promise is judged separately by unhandledRejection.
-   * The no-op catch must attach at final-return creation to cover the window between dispose/transport-close batch rejects
-   * and the caller's .catch(). It only affects unhandled-rejection judgement, never
-   * rejection propagation to real awaiters; the cost is losing unhandled noise when fire-and-forget callers skip catch,
-   * an accepted trade (in-repo void call sites all catch).
+   * 非 async 包装（CR 意见）：调用方持有的是本方法返回的 Promise，而 async 实现内部的
+   * resultPromise 经 return 传播拒绝时，外层 Promise 独立参与 unhandledRejection 判定。
+   * no-op catch 必须挂在最终返回对象创建点，才能覆盖 dispose/transport close 的批量拒绝
+   * 与调用方挂靠 .catch() 之间的时序窗口。该 handler 只影响 unhandled 判定，不改变
+   * rejection 向真实 awaiter 的传播；代价是调用方 fire-and-forget 忘挂 catch 时不再有
+   * unhandled 噪声暴露，属可接受取舍（仓库内 void 调用点均自带 catch）。
    */
   request<T = unknown>(
     method: ZCodeProtocolClientMethod,
@@ -159,7 +231,7 @@ export class ZCodeProtocolClient implements IDisposable {
     options?: ZCodeProtocolClientRequestOptions,
   ): Promise<T> {
     this.assertNotDisposed();
-    // Create no request/watchdog yet; the legacy request lifecycle starts only after a real COMMIT.
+    // 不先创建请求/启动 watchdog；只在真实 COMMIT 后进入原有协议请求生命周期。
     if (this.storageStartup.isWaiting) await this.storageStartup.wait(options?.signal);
     this.assertNotDisposed();
     options?.signal?.throwIfAborted();
@@ -174,11 +246,11 @@ export class ZCodeProtocolClient implements IDisposable {
         pending?.cleanupAbort?.();
         this.deletePending(requestKey);
         const error = new ZCodeProtocolRequestTimeoutError(method, id, requestTimeoutMs);
-        // A live child with a dead protocol loop needs more than per-request timeouts:
-        // the process manager keeps reusing the stale client, so plugins/list etc. time out in a row.
-        // Timeout events surface the untrustworthy-connection fact to the owner, which evicts the process.
-        // A short resource-query timeout means no data this round, never a whole-agent fault reclaim.
-        if (!observation) {
+        // 子进程仍存活但协议 event loop 已无响应时，只让单次 request 超时是不够的：
+        // process manager 仍复用这个 stale client，导致后续 plugins/list 等请求连续卡在超时窗口。
+        // 超时事件把“连接已不可信”的事实上抛给 owner，由 owner 负责淘汰进程。
+        // 资源查询的短超时只表示本轮无数据，不能被升级成整个 Agent 的故障回收。
+        if (!observation && options?.invalidateConnectionOnTimeout !== false) {
           this.requestTimeoutEmitter.fire({ method, requestId: id, timeoutMs: requestTimeoutMs });
         }
         reject(error);
@@ -205,9 +277,9 @@ export class ZCodeProtocolClient implements IDisposable {
         },
         resolve: resolve as (value: unknown) => void,
         reject,
-        // Postmortem: referencing the outer resultPromise inside the executor hit a TDZ
-        // ReferenceError (the executor runs before the const assigns) and threw on every request.
-        // The promise binding now happens after new Promise returns.
+        // Bug 复盘：这里曾在 executor 内直接引用外层 resultPromise，触发 TDZ
+        // ReferenceError（executor 同步运行于 const 赋值完成之前），每次 request 即抛。
+        // promise 绑定延后到 new Promise 返回之后完成。
         resultSchema,
         cleanupAbort: () => options?.signal?.removeEventListener("abort", abortHandler),
       };
@@ -219,16 +291,16 @@ export class ZCodeProtocolClient implements IDisposable {
       }
     });
 
-    // pending.set finished inside the executor, so resultPromise exists; bind it for
-    // rejectAll's dispose-time no-op catch. On synchronous abort the entry is already
-    // deleted, get returns undefined, and the bind is a safe skip.
+    // executor 内 pending.set 已同步完成；此处 resultPromise 已就绪，补绑给
+    // rejectAll 做 dispose 批量拒绝的 no-op catch。同步 abort 场景 pending 已
+    // 删除，get 返回 undefined，安全跳过。
     const registeredPending = this.pending.get(requestKey);
     if (registeredPending) {
       registeredPending.promise = resultPromise;
     }
 
-    // Requests cancelled before send must not reach the transport, or the server runs a task
-    // the client abandoned and cannot receive.
+    // 已在发送前取消的请求不能继续写入 transport；否则服务端会执行一个客户端已经
+    // 放弃、也无法接收响应的模型任务。
     if (!this.pending.has(requestKey)) {
       return resultPromise;
     }
@@ -280,14 +352,14 @@ export class ZCodeProtocolClient implements IDisposable {
     this.transport.dispose();
   }
 
-  async disposeAndWait(): Promise<void> {
+  async disposeAndWait(options?: { deadlineAtMs?: number }): Promise<void> {
     const wasDisposed = this.disposed;
     if (!wasDisposed) {
       this.disposed = true;
       this.disposeLocalResources();
     }
     if (this.transport.disposeAndWait) {
-      await this.transport.disposeAndWait();
+      await this.transport.disposeAndWait(options);
       return;
     }
     if (!wasDisposed) {
@@ -331,11 +403,18 @@ export class ZCodeProtocolClient implements IDisposable {
 
     if ("method" in message) {
       if (
+        message.method === zcodeProtocolNotifications.pluginStartupDegraded &&
+        zcodePluginStartupDegradedSchema.safeParse((message as ZCodeProtocolNotification).params)
+          .success
+      ) {
+        this.pluginStartupDegraded = true;
+      }
+      if (
         message.method === "startup/storageState" &&
         this.storageStartup.accept((message as ZCodeProtocolNotification).params)
       ) {
-        // Custom/legacy launch commands cannot pre-declare capabilities and the first request may be gone.
-        // Only a genuine startup frame pauses these timers (resumed on ready); terminal state never extends via later notices.
+        // 自定义/旧部署命令无法事先声明能力；首个请求可能已发出。只有首次合法启动帧
+        // 能暂停这些计时器，ready 后恢复；该进程的终态不能被后续通知重新续期。
         for (const pending of this.pending.values()) {
           clearTimeout(pending.timeout);
           if (this.storageStartup.snapshot?.phase === "ready") pending.resumeTimeout();
@@ -389,10 +468,10 @@ export class ZCodeProtocolClient implements IDisposable {
     for (const pending of this.pending.values()) {
       clearTimeout(pending.timeout);
       pending.cleanupAbort?.();
-      // Bug: dispose-time batch rejects happen outside the caller's await (dispose racing an in-flight
-      // observation poll), judged unhandled before any handler attaches (vitest run-level failure,
-      // production unhandled-rejection crash). Dispose rejections mean cancel: no-op catch first;
-      // real awaiters still get the rejection, and timeout/abort paths report as usual.
+      // Bug 原因：dispose 批量拒绝发生在调用方 await 之外（如 dispose 与在飞观测长轮询
+      // 竞态），拒绝先于调用方任何处置被判 unhandledRejection（vitest 运行级失败，生产
+      // 等价未处理拒绝崩溃）。dispose 引发的拒绝语义是"取消"，这里先挂 no-op catch；
+      // 真实 awaiter 仍照常收到该 rejection，超时/abort 路径不受影响、照常上报。
       void pending.promise?.catch(() => undefined);
       pending.reject(error);
     }

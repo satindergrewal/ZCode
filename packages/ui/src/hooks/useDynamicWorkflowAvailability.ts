@@ -8,12 +8,12 @@ import {
 } from "@/store/dynamicWorkflowAvailabilityStore.js";
 
 /**
- * Reads the dynamic-workflow rollout snapshot.
- * Read-only, never fetches: the Root-level loader is the sole fetcher. Consumers (automation page, run pane) may sit inside
- * a workspace-level ServiceProvider (remote-host accessor); fetching per consumer would clobber the app-level snapshot.
+ * 读动态工作流灰度快照。
+ * 只读，不触发请求：取数由 Root 里的 loader 唯一负责。消费方（自动化页、run 面板）可能位于
+ * 工作区级 ServiceProvider 内（远程 Host 的 accessor），让它们各自取数会把 app 级那一份覆盖掉。
  */
 export function useDynamicWorkflowAvailability(): DynamicWorkflowAvailabilitySnapshot {
-  // Per-field subscriptions: an object-literal selector returns a new reference every time and useSyncExternalStore would flag a change.
+  // 逐字段订阅：返回对象字面量的 selector 每次都是新引用，useSyncExternalStore 会判定为变化。
   const status = useDynamicWorkflowAvailabilityStore((state) => state.status);
   const enabled = useDynamicWorkflowAvailabilityStore((state) => state.enabled);
   const config = useDynamicWorkflowAvailabilityStore((state) => state.config);
@@ -21,8 +21,8 @@ export function useDynamicWorkflowAvailability(): DynamicWorkflowAvailabilitySna
 }
 
 /**
- * App-session fetch, mounted once in Root. Retries when the service is swapped (phone /remote completes workspace bridging).
- * Fetch and failure-retry rules: see dynamicWorkflowAvailabilityStore.
+ * app 会话级取数，挂在 Root 里一次。service 换了（手机 `/remote` 完成工作区桥接）会重试，
+ * 取数与失败重试的规则见 dynamicWorkflowAvailabilityStore。
  */
 export function useDynamicWorkflowAvailabilityLoader(
   service: ICodingPlanSubscriptionService,
@@ -34,12 +34,13 @@ export function useDynamicWorkflowAvailabilityLoader(
 }
 
 /**
- * Sync after user-choice changes (docs/dynamic-workflow/launch.md), once in Root.
- * The settings file is the only source: any window's write broadcasts, every Root re-reads,
- * notifies its Host (policy re-push/remote forward), then re-reads the snapshot.
- * - The first read is a baseline: Host reads settings at startup anyway.
- * - Serial rounds: signal->reread completes before the next; slow reads never mask.
- * - Host sync failure still rereads: the snapshot is whatever Host computes now.
+ * 用户选择变化后的同步（docs/dynamic-workflow/launch.md「The user's choice」），挂在 Root 里一次。
+ * 设置文件是选择的唯一来源；任何窗口写入后，共享设置广播让每个窗口的 Root 都读到新值，
+ * 各自通知本窗口的 Host（转发给远程 Host、排队重发 CLI 策略），Host 记下选择即返回，随后重读快照；
+ * 不等 CLI 应答，CLI 正忙时界面也不会停在旧模式。
+ *   - 首次读到的值只是基线：启动时 Host 自己会读设置文件，不需要信号；
+ *   - 多次变化串行：上一轮「信号 → 重读」完成后才开始下一轮，慢的重读不会盖掉新结果；
+ *   - Host 同步失败仍重读：快照以 Host 当前算出的结果为准。
  */
 export function useDynamicWorkflowUserModeSync(params: {
   settingsLoaded: boolean;
@@ -60,7 +61,7 @@ export function useDynamicWorkflowUserModeSync(params: {
       try {
         await zcodeAgentService.syncDynamicWorkflowUserMode(userMode ? { mode: userMode } : {});
       } catch (error) {
-        logger.warn("[dynamic-workflow] failed to sync user choice to host", {
+        logger.warn("[dynamic-workflow] 用户选择同步到 Host 失败", {
           error: error instanceof Error ? error.message : String(error),
         });
       }

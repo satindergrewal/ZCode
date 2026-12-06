@@ -1,18 +1,18 @@
 import type { TraceContext } from "../tracing/tracer.js";
 
 /**
- * BrowserControlPort - the agent-side browser control port.
+ * BrowserControlPort —— agent 侧浏览器控制端口。
  *
- * The browser-client library wraps every agent.browsers.* call into a BrowserCommand executed through this port;
- * the implementation (ProtocolBrowserControlBroker) translates it into ZCode Protocol
- * interaction/browserExecute reverse requests, executed by the app (host -> main WebContentsView/CDP).
+ * browser-client 库把 agent.browsers.* 的每个调用构造成 BrowserCommand，经此端口执行；
+ * 实现（ProtocolBrowserControlBroker）把它翻译成 ZCode Protocol 的
+ * interaction/browserExecute 反向请求，由 app（host→main WebContentsView/CDP）执行。
  *
- * Types: BrowserCommand/BrowserCommandResult mirror the @zcode/shared browser-use contract.
- * Declared structurally here (no @zcode/shared import, avoiding zod v3 vs shared zod v4
- * cross-package coupling); the protocol boundary validates with shared zod schemas, consistency guarded by round-trip tests.
+ * 类型说明：BrowserCommand/BrowserCommandResult 与 @zcode/shared 的 browser-use 契约同构。
+ * 此处定义结构镜像（历史原因：contracts 曾使用 zod 3，不能复用 shared 的 zod 4 契约；两边现在是同一个
+ * zod 4，改为直接复用留作后续）；协议边界用 shared 的 zod schema 做运行时校验，两侧一致性由 round-trip 测保证。
  */
 
-/** Playwright is a Tab API layer, not a backend family. */
+/** Playwright 是 Tab API 层，不是 backend family。 */
 export type BrowserBackendType = "iab" | "extension" | "cdp";
 
 export interface BrowserCapabilityDescriptor {
@@ -21,7 +21,7 @@ export interface BrowserCapabilityDescriptor {
 }
 
 /**
- * A backend descriptor that finished handshake and is reachable; id is the runtime connection identity, not replaceable by type.
+ * 完成握手且真实可达的 backend descriptor；id 是运行时 connection identity，不能用 type 代替。
  */
 export interface BrowserBackendDescriptor {
   id: string;
@@ -36,7 +36,7 @@ export interface BrowserBackendDescriptor {
   metadata?: Record<string, string>;
 }
 
-/** ZCode Protocol wraps results; BrowserControlPort.list unwraps and returns browsers directly. */
+/** ZCode Protocol 使用包装结果；BrowserControlPort.list 会解包并直接返回 browsers。 */
 export interface BrowserBackendListResult {
   browsers: BrowserBackendDescriptor[];
 }
@@ -44,7 +44,7 @@ export interface BrowserBackendListResult {
 export type BrowserClientMode = "desktop-continuous" | "web-remote-replayable";
 export type BrowserSessionContextKind = "live" | "cached";
 
-/** Same CSS px bounds as the desktop free-size viewport. */
+/** 与 Desktop 自由尺寸视口保持同一组 CSS px 边界。 */
 export const BROWSER_VIEWPORT_LIMITS = {
   minWidth: 320,
   maxWidth: 3840,
@@ -57,7 +57,7 @@ export interface BrowserViewportSize {
   height: number;
 }
 
-/** Full workspace/session isolation context used by backend discovery. */
+/** backend discovery 使用的完整 workspace/session 隔离上下文。 */
 export interface BrowserDiscoveryContext {
   requestId: string;
   workspaceKey: string;
@@ -70,7 +70,7 @@ export interface BrowserDiscoveryContext {
   sessionContext: BrowserSessionContextKind;
 }
 
-/** execute adds one precise runtime browser identity over discovery. */
+/** execute 比 discovery 多一个精确 runtime browser identity。 */
 export interface BrowserSessionContext extends BrowserDiscoveryContext {
   browserId: string;
   browserGeneration: number;
@@ -121,6 +121,8 @@ export type BrowserCommandMethod =
   | "markDeliverable"
   | "markHandoff"
   | "nameSession"
+  | "openScope"
+  | "releaseScope"
   | "turnEnded"
   | "closeSession"
   | "cancelRequest"
@@ -263,8 +265,8 @@ export interface BrowserRecordingOptions {
   actions?: BrowserRecordingAction[];
 }
 
-// tabId (optional): addresses one controlled tab in the agent object model (incl. human-opened tabs); default acts on the session view.
-// Kept in lockstep with every variant of @zcode/shared's browserCommandSchema.
+// tabId（可选）：agent 对象模型用于寻址指定受控 tab（含 human 开的 tab）；缺省作用于会话默认 view。
+// 与 @zcode/shared 的 browserCommandSchema 各变体结构镜像同步。
 export type BrowserCommand =
   | { method: "navigate"; url: string; tabId?: string }
   | { method: "back"; tabId?: string }
@@ -368,13 +370,15 @@ export type BrowserCommand =
   | { method: "markHandoff"; tabId: string }
   | { method: "nameSession"; name: string }
   | { method: "finalize"; tabId?: string; deliverable?: boolean }
+  | { method: "openScope" }
+  | { method: "releaseScope"; closeTabs?: boolean }
   | { method: "turnEnded"; turnId?: string }
-  // closeTabs: close the tabs along with the session (including ones released back to it). Only for sessions that never return to claim them (dwf subagents).
+  // closeTabs：连 tab 一起关（含已释放回该 session 的）。只给永不回来认领的 session（dwf 子代理）。
   | { method: "closeSession"; closeTabs?: boolean }
   | { method: "cancelRequest"; requestId: string }
-  // close: close the given controlled tab; handled at the manager layer.
+  // close：关闭指定受控 tab；manager 层处理。
   | { method: "close"; tabId?: string }
-  // list: enumerate summaries of all controlled tabs under the session window; intercepted at the manager layer, returns tabs.
+  // list：枚举当前会话窗口下所有受控 tab 摘要，manager 层拦截处理，返回 tabs。
   | { method: "list" };
 
 export type BrowserErrorCode =
@@ -437,14 +441,14 @@ export interface BrowserSnapshot {
   domTruncated?: boolean;
 }
 
-/** Controlled-tab summary (list result); kept in lockstep with @zcode/shared's browserTabSummarySchema. */
+/** 受控 tab 摘要（list 命令返回）；与 @zcode/shared 的 browserTabSummarySchema 镜像同步。 */
 export interface BrowserTabSummary {
   tabId: string;
   url: string;
   title: string;
-  /** The guest's current true CSS viewport; required for normal and free-size alike. */
+  /** guest 当前真实 CSS viewport；normal/free-size 均必须返回。 */
   viewport: BrowserViewportSize;
-  /** Currently visible/active built-in browser tab; the agent prefers it to read the page the user is on. */
+  /** 当前可见/激活的内置浏览器 tab；agent 用它优先读取用户正在看的页面。 */
   active?: boolean;
   lifecycle?: "active" | "deliverable" | "handoff";
 }
@@ -468,7 +472,7 @@ export interface BrowserResponseMeta {
   lifecycle?: "active" | "deliverable" | "handoff" | "closed";
 }
 
-/** JS dialog info (getDialog result). */
+/** JS 弹窗信息（getDialog 返回）。 */
 export interface BrowserDialog {
   type: "alert" | "confirm" | "prompt" | "beforeunload";
   message: string;
@@ -497,19 +501,20 @@ export interface BrowserRecordingJob {
 }
 
 export interface BrowserCommandResult {
+  scope?: { id: string; state: "open" | "released" | "absent" | "rejected" };
   ok: boolean;
   state?: BrowserPageState;
   snapshot?: BrowserSnapshot;
   image?: { base64: string; mimeType: "image/png" };
-  /** list result: summaries of all controlled tabs under the session window. */
+  /** list 命令返回：当前会话窗口下所有受控 tab 的摘要。 */
   tabs?: BrowserTabSummary[];
   userTabs?: BrowserUserTabInfo[];
   tab?: BrowserTabSummary;
-  /** evaluate result: JSON-serializable value of the page expression. */
+  /** evaluate 返回：页面表达式的可 JSON 序列化结果。 */
   value?: unknown;
-  /** elementInfo result: info of the element under the coordinates (omitted on miss). */
+  /** elementInfo 返回：坐标命中元素的信息（未命中则省略）。 */
   element?: BrowserSnapshotElement;
-  /** getDialog result: current JS dialog; null when none. */
+  /** getDialog 返回：当前 JS 弹窗信息；无弹窗时为 null。 */
   dialog?: BrowserDialog | null;
   recording?: BrowserRecordingJob;
   error?: { code: BrowserErrorCode; message: string; sideEffect?: "none" | "uncertain" };
@@ -518,7 +523,7 @@ export interface BrowserCommandResult {
 }
 
 export interface BrowserControlExecuteInput {
-  /** Precise runtime backend id; the iab/extension/cdp family alone does not suffice. */
+  /** 精确 runtime backend id；不能只传 iab/extension/cdp family。 */
   browserId: string;
   browserGeneration: number;
   sessionId: string;
@@ -535,34 +540,30 @@ export interface BrowserControlListInput {
   signal?: AbortSignal;
 }
 
-/** Tab ownership of child-session browser requests: the child session itself (dwf subagents) or the parent (core Agent subagents). */
+/** 子会话 Browser 请求的 tab 归属：子会话自己（dwf 子代理）或父会话（core Agent 子代理）。 */
 export type BrowserChildSessionTabOwner = "child" | "parent";
 
 export interface BrowserControlPort {
-  /** Only backends that finished handshake and are reachable in this context; no fabricated stubs. */
+  /** 只返回完成握手且当前 context 可达的 backend，不允许伪造 stub。 */
   list(input: BrowserControlListInput): Promise<BrowserBackendDescriptor[]>;
   execute(input: BrowserControlExecuteInput): Promise<BrowserCommandResult>;
-  /** On turn end, cancel the turn's unfinished IAB requests; never clear tabs across sessions. */
+  /** turn 结束时取消该 turn 尚未完成的 IAB 请求，不跨 session 清 tab。 */
   turnEnded?(input: BrowserControlListInput): Promise<void>;
-  /** On session close, release the browser guest, pending requests, and lease. */
+  /** session 关闭时释放 browser guest、pending request 与 lease。 */
   closeSession?(input: BrowserControlListInput): Promise<void>;
   /**
-   * Derive a port for a child session unknown to the client: workspace / clientMode resolve via
-   * the parentSessionId's session.
+   * 为一个客户端不认识的子会话派生端口：workspace / clientMode 按 parentSessionId 的会话解析。
    *
-   * - `tabOwner: "child"` (default, dwf subagents): tabs belong to the child session's own
-   *   sessionId; the derived port's closeSession closes the tabs too and ends the registration.
-   * - `tabOwner: "parent"` (core Agent subagents): the issued sessionId is replaced by the
-   *   parent's; the subagent shares one tab set with the conversation (the desktop expands the
-   *   panel and tabs.list lists every conversation tab on this basis). The derived port's
-   *   turnEnded / closeSession emit no lifecycle to the desktop; tabs are left to the parent
-   *   session's own lifecycle, and closeSession only ends the registration.
+   * - `tabOwner: "child"`（默认，dwf 子代理）：tab 归属是子会话自己的 sessionId；派生端口的
+   *   closeSession 连 tab 一起关，并结束这份登记。
+   * - `tabOwner: "parent"`（core Agent 子代理）：下发的 sessionId 换成父会话，子代理与当前对话共用同一组
+   *   tab（桌面据此展开面板、tabs.list 列出对话全部 tab）；派生端口的 turnEnded / closeSession 不向
+   *   桌面发生命周期，tab 交给父会话自己的生命周期管理，closeSession 只结束登记。
    *
-   * After registration ends, the child session's requests are refused as if never registered.
+   * 登记结束后该子会话的请求与从未登记的一样被拒。
    *
-   * Absent means the implementation does not validate sessionIds against client sessions (e.g.
-   * CLI headless CDP); child sessions use this port directly.
-   * See apps/zcode-cli/packages/dynamic-workflow/docs/execution-engine.md "Subagent sessions".
+   * 缺席表示实现不按客户端会话校验 sessionId（如 CLI headless CDP），子会话直接用本端口。
+   * 见 apps/zcode-cli/packages/dynamic-workflow/docs/execution-engine.md「Subagent sessions」。
    */
   forChildSession?(input: {
     childSessionId: string;

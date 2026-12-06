@@ -21,24 +21,27 @@ import {
 } from "@/components/workflow-timeline/WorkflowTimelineFills.js";
 
 /**
- * Completion frames on the side pane (docs/dynamic-workflow/presentation.md "The pane"): the card frame
- * drawn vertically, same ink, radius, stroke. The card's frame comes from column geometry; here section
- * heights change with expand/collapse and list toggles, so vertical positions are measured from the DOM:
- * heading row (`data-fill-heading`) top to the completion's last section (`data-phase-id`) bottom, relative
- * to the list content (scroll included). Measured after every commit; a ResizeObserver re-measures on list
- * resize, and unchanged measurements never touch state.
+ * 侧板上补全的框（docs/dynamic-workflow/presentation.md「The pane」）：与卡上同一个框竖着画——同墨、同圆角、
+ * 同一笔。卡上的框按列几何算得出；这里节的高随展开 / 折叠、名单开合而变，所以纵向位置从 DOM 量：
+ * 标题行（`data-fill-heading`）的顶与补全最后一节（`data-phase-id`）的底，相对列表内容（算上滚动）。
+ * 每次提交后量一遍，列表尺寸变了由 ResizeObserver 补量；量到的与上次相同就不动 state。
  *
- * Highlighting keys on the head only (`useFillHeadTarget`, shared with the card): heading and pen mark
- * carry `data-fill-head`.
- * The pane does not indent (user revision: nesting is frames within frames); each nesting level insets 4px.
+ * 点亮只认头（`useFillHeadTarget`，与卡共用）：标题行与笔标带 `data-fill-head`。
+ * 侧板不缩进（用户修订：嵌套由框套框说出），嵌套的框每层各收 4px。
+ *
+ * 不变量：由量到的几何画出的东西，不得改变下一次量到的值。svg 就在被量的滚动盒里，曾按量到的
+ * `clientWidth × scrollHeight` 定尺寸：侧板宽是小数（如 547.55）时 `clientWidth` 进位成 548，svg 比盒子
+ * 宽出不到 1px → 出横向滚动条（14px）→ 高度不够又出纵向滚动条 → `clientWidth` 变 534 → svg 变窄 →
+ * 滚动条消失 → 又量到 548……两个值来回跳，「与上次相同就不动」永远拦不住，React 报 Maximum update
+ * depth，整块侧板进错误边界。所以 svg 的盒子只由 CSS 定（1px 见方、溢出可见），不吃量到的尺寸；
+ * 量到的宽只用来算路径。
  */
 interface SpineFrameGeometry {
   width: number;
-  height: number;
   boxes: Readonly<Record<string, FrameBox>>;
 }
 
-const EMPTY: SpineFrameGeometry = { width: 0, height: 0, boxes: {} };
+const EMPTY: SpineFrameGeometry = { width: 0, boxes: {} };
 
 function sectionOf(root: HTMLElement, attribute: string, value: string): HTMLElement | undefined {
   return [...root.querySelectorAll<HTMLElement>(`[${attribute}]`)].find(
@@ -50,9 +53,9 @@ export function useSpineFillFrames(
   rootRef: RefObject<HTMLDivElement | null>,
   model: WorkflowTimelineModel,
 ): {
-  /** Delegates mounted on the list root (empty object when there are no completions). */
+  /** 挂在列表根上的委托（没有补全时为空对象）。 */
   handlers: ReturnType<typeof useFillHeadTarget>["handlers"];
-  /** Frames drawn right now (the head under pointer or focus). */
+  /** 此刻画出的框（指针或焦点所在的头）。 */
   active: string | undefined;
   fresh: ReadonlySet<string>;
   frames: ReactNode;
@@ -98,12 +101,12 @@ export function useSpineFillFrames(
         width,
       });
     }
-    const next: SpineFrameGeometry = { boxes, height: root.scrollHeight, width };
+    const next: SpineFrameGeometry = { boxes, width };
     setGeometry((previous) =>
       JSON.stringify(previous) === JSON.stringify(next) ? previous : next,
     );
   };
-  // The observer is created once but must always call the latest measure closure (it captures this frame's fills and sites).
+  // 观察者只建一次，却总要调到最新的一版量法（它闭包里有这一帧的 fills 与站）。
   const measureRef = useRef(measure);
   measureRef.current = measure;
   useLayoutEffect(() => measureRef.current());
@@ -112,7 +115,7 @@ export function useSpineFillFrames(
     if (root === null || !any || typeof ResizeObserver === "undefined") return undefined;
     const observer = new ResizeObserver(() => measureRef.current());
     observer.observe(root);
-    // Expand/collapse keeps the list's own box and changes content height: observe every section too. The frame svgs are not observed.
+    // 节展开 / 折叠时列表自己的盒子不变、内容高度变：连同每一节一起观察。框自己的 svg 不观察。
     for (const child of root.children) if (!(child instanceof SVGElement)) observer.observe(child);
     return () => observer.disconnect();
   }, [any, rootRef]);
@@ -123,10 +126,9 @@ export function useSpineFillFrames(
   const frames = (
     <svg
       aria-hidden
-      className="pointer-events-none absolute left-0 top-0 overflow-visible"
+      // 盒子只由 CSS 定（见文件头的不变量）；1px 见方而不是 0：空视口的 svg 整个不画。
+      className="pointer-events-none absolute left-0 top-0 size-px overflow-visible"
       data-testid="workflow-run-fill-frames"
-      height={geometry.height}
-      width={geometry.width}
     >
       {[...fills, ...marks].map(({ holeId }) => {
         const box = geometry.boxes[holeId];

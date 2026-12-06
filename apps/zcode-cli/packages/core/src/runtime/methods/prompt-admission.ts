@@ -4,6 +4,7 @@ import type { PromptRuntimeCommand } from "../command-queue.js";
 import { createRuntimeCommandId } from "../command-queue.js";
 import type { AgentRuntimeInternal } from "../internal.js";
 import { enqueueCancellableRuntimeCommand } from "./runtime-command-submit.js";
+import { acceptSubmissionModelSelection, captureHighspeedFallbackSelection } from "./turn-model.js";
 import type {
   ActiveTurnStartReservation,
   ExecuteTurnOptions,
@@ -28,11 +29,14 @@ export async function admitPrompt(
     // Bootstrap's busy snapshot alone misroutes when the state flips to idle across an await, starting on the plain model.
     return await this.enqueueDeferredInput({
       attachments,
+      automationId: options.automationId,
       commandKind: options.commandKind,
       delivery: "queue",
       input,
       inputId: options.inputId,
       intent: admissionIntent(options.intent, "queue"),
+      modelSelectionScope: options.modelExecution?.selectionScope,
+      highspeedFallbackSelection: options.modelExecution?.selectionFallback?.target,
       queryId: options.queryId,
       toolDisallowlist: options.toolDisallowlist,
       traceContext: options.traceContext,
@@ -67,6 +71,7 @@ export async function admitPrompt(
     if (canSteer) {
       const delivery = options?.queueDelivery === "guide" ? "guide" : undefined;
       return await this.steerTurn({
+        automationId: options?.automationId,
         commandKind: options?.commandKind,
         delivery,
         expectedTurnId: options?.expectedTurnId,
@@ -85,6 +90,7 @@ export async function admitPrompt(
       options?.queueDelivery === "guide" && attachments === undefined ? "guide" : "queue";
     return await this.enqueueDeferredInput({
       attachments,
+      automationId: options?.automationId,
       commandKind: options?.commandKind,
       delivery,
       input,
@@ -112,11 +118,26 @@ export async function admitPrompt(
     turnId,
   };
   this.reserveTurnStart(turnId, turnTraceContext, "regular");
+  let selectionAccepted = Promise.resolve();
 
+  if (options?.modelExecution) {
+    options = {
+      ...options,
+      modelExecution: captureHighspeedFallbackSelection(this, options.modelExecution),
+    };
+  }
   const executeOptions = options as ExecuteTurnOptions | undefined;
   const completion = enqueueCancellableRuntimeCommand<TurnResult, PromptRuntimeCommand>(this, {
     abortSignal: options?.abortSignal,
     onCommandCancelled: () => this.releaseTurnStart(turnId),
+    onCommandAccepted: () => {
+      selectionAccepted = acceptSubmissionModelSelection(
+        this,
+        options?.intent,
+        turnTraceContext,
+        options?.modelExecution,
+      );
+    },
     createCommand: ({ reject, resolve }) => ({
       attachments,
       createdAt: new Date(),
@@ -137,6 +158,7 @@ export async function admitPrompt(
   });
   // Admission is done; failures flow through existing turn events/callers, no unhandled rejection.
   void completion.catch(() => undefined);
+  await selectionAccepted;
   return { completion, kind: "started", turnId };
 }
 

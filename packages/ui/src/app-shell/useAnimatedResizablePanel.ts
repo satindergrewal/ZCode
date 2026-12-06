@@ -1,48 +1,15 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef } from "react";
 import type { PanelImperativeHandle } from "react-resizable-panels";
-
-const PANEL_FLEX_GROW_TRANSITION_CLASSES = ["transition-[flex-grow]", "duration-200", "ease-out"];
-const PANEL_FLEX_GROW_TRANSITION_FALLBACK_MS = 240;
-
-function enablePanelFlexGrowTransition(panelElement: HTMLElement): () => void {
-  panelElement.classList.add(...PANEL_FLEX_GROW_TRANSITION_CLASSES);
-
-  let finished = false;
-  let fallbackTimer = 0;
-
-  const finish = () => {
-    if (finished) {
-      return;
-    }
-    finished = true;
-    panelElement.removeEventListener("transitionend", handleTransitionEnd);
-    if (fallbackTimer) {
-      window.clearTimeout(fallbackTimer);
-    }
-    panelElement.classList.remove(...PANEL_FLEX_GROW_TRANSITION_CLASSES);
-  };
-
-  const handleTransitionEnd = (event: TransitionEvent) => {
-    if (event.target === panelElement && event.propertyName === "flex-grow") {
-      finish();
-    }
-  };
-
-  panelElement.addEventListener("transitionend", handleTransitionEnd);
-  fallbackTimer = window.setTimeout(finish, PANEL_FLEX_GROW_TRANSITION_FALLBACK_MS);
-
-  return finish;
-}
 
 export function useAnimatedResizablePanel({
   open,
-  alwaysMounted = false,
+  animateWidth = false,
   expandedSize,
   rememberExpandedSize = false,
   resizeOnInitialVisibleMount = true,
 }: {
   open: boolean;
-  alwaysMounted?: boolean;
+  animateWidth?: boolean;
   expandedSize?: string;
   rememberExpandedSize?: boolean;
   resizeOnInitialVisibleMount?: boolean;
@@ -51,87 +18,118 @@ export function useAnimatedResizablePanel({
   const panelElementRef = useRef<HTMLDivElement | null>(null);
   const expandedSizeRef = useRef(expandedSize);
   const hasHandledVisibilityRef = useRef(false);
-  const [isVisible, setIsVisible] = useState(open);
+  // 显隐仍由原开关派生；动画只管理临时样式，不维护第二份开关状态。
+  const isVisible = open;
 
   useEffect(() => {
     expandedSizeRef.current = expandedSize;
   }, [expandedSize]);
 
   useEffect(() => {
-    if (alwaysMounted) {
-      setIsVisible(open);
-      return;
-    }
-
-    if (open) {
-      // A conditionally mounted Panel that mounts already expanded jumps straight to its target size on the first frame.
-      // Keep it collapsed on mount and expand on the next frame, so open and close share one transition.
-      const rafId = window.requestAnimationFrame(() => {
-        setIsVisible(true);
-      });
-      return () => {
-        window.cancelAnimationFrame(rafId);
-      };
-    }
-
-    setIsVisible(false);
-  }, [alwaysMounted, open]);
-
-  useEffect(() => {
     const panel = panelRef.current;
     if (!panel) {
       return;
     }
-    const panelElement = panelElementRef.current;
 
     if (!hasHandledVisibilityRef.current) {
       hasHandledVisibilityRef.current = true;
       if (isVisible && !resizeOnInitialVisibleMount) {
-        // The sidebar PanelGroup persists its width via layoutId.
-        // Resizing to the defaults on first visible mount would overwrite the width the user dragged last time.
+        // sidebar 的 PanelGroup 已通过 layoutId 持久化宽度。
+        // 首次可见挂载时如果这里再 resize 到默认值，会覆盖用户上次拖拽保存的宽度。
         return;
       }
     }
 
-    // The flex-grow transition used to live on data-panel permanently; during native window resize
-    // the library ResizeObserver saw a stream of intermediate animated sizes, triggering
-    // lots of layout-store updates and React commits. Enable the size transition only for explicit expand/collapse
-    // so ordinary window resizes are not amplified through the animation path.
-    const cleanupTransition = panelElement
-      ? enablePanelFlexGrowTransition(panelElement)
-      : undefined;
-
-    // On first mount react-resizable-panels registers constraints in an internal effect.
-    // Calling collapse/expand in the same tick occasionally races the registration and crashes with
-    // "Panel constraints not found". Defer by one frame so registration completes before the animation command.
+    const element = panelElementRef.current;
+    const transition =
+      animateWidth && element && !window.matchMedia("(prefers-reduced-motion: reduce)").matches
+        ? prepareWidthTransition(element)
+        : undefined;
+    // 仅开关启用尺寸过渡，避免窗口 resize 和拖拽也触发动画。
+    // Panel 首次挂载时，react-resizable-panels 会在内部 effect 里注册约束。
+    // 如果我们同一拍就立刻调用 collapse/expand，偶发会早于约束注册完成，触发
+    // “Panel constraints not found” 崩溃。这里延后一帧，确保面板先完成注册再执行尺寸命令。
     const rafId = window.requestAnimationFrame(() => {
+      const groupWidth =
+        transition && element
+          ? Array.from(
+              element.parentElement!.querySelectorAll<HTMLElement>(":scope > [data-panel]"),
+            ).reduce((width, panel) => width + panel.offsetWidth, 0)
+          : 0;
+      const previousSize = panel.getSize().asPercentage;
       if (isVisible) {
         const nextExpandedSize = expandedSizeRef.current;
         if (nextExpandedSize) {
           panel.resize(nextExpandedSize);
-          return;
+        } else {
+          panel.expand();
         }
-        panel.expand();
-        return;
-      }
-      if (rememberExpandedSize) {
-        const currentSize = panel.getSize().asPercentage;
-        if (Number.isFinite(currentSize) && currentSize > 0) {
-          expandedSizeRef.current = `${currentSize}%`;
+      } else {
+        if (rememberExpandedSize) {
+          const currentSize = panel.getSize().asPercentage;
+          if (Number.isFinite(currentSize) && currentSize > 0) {
+            expandedSizeRef.current = `${currentSize}%`;
+          }
         }
+        panel.collapse();
       }
-      panel.collapse();
+      if (transition && element) {
+        // getSize 的百分比是 Panel owner 的目标值，像素值却是动画中的 DOM 宽度。
+        // 用目标比例锁住展开内容，避免收起或快速反向时 Tabs/终端先被挤压换行。
+        const targetSize = isVisible ? panel.getSize().asPercentage : previousSize;
+        element.style.setProperty(
+          "--side-pane-content-width",
+          `${(groupWidth * targetSize) / 100}px`,
+        );
+        transition.settle();
+      }
     });
 
     return () => {
       window.cancelAnimationFrame(rafId);
-      cleanupTransition?.();
+      transition?.dispose();
     };
-  }, [isVisible, rememberExpandedSize, resizeOnInitialVisibleMount]);
+  }, [animateWidth, isVisible, rememberExpandedSize, resizeOnInitialVisibleMount]);
 
   return {
     panelRef,
     panelElementRef,
     isVisible,
+  };
+}
+
+const WIDTH_TRANSITION_CLASSES = [
+  "transition-[flex-grow]",
+  "duration-200",
+  "ease-out",
+  "motion-reduce:transition-none",
+];
+
+function prepareWidthTransition(element: HTMLElement) {
+  let active = true;
+  let frame = 0;
+  element.classList.add(...WIDTH_TRANSITION_CLASSES);
+  const dispose = () => {
+    if (!active) return;
+    active = false;
+    window.cancelAnimationFrame(frame);
+    element.classList.remove(...WIDTH_TRANSITION_CLASSES);
+    element.style.removeProperty("--side-pane-content-width");
+  };
+  return {
+    dispose,
+    settle() {
+      // 等 Panel 的目标布局提交后读取真实过渡；完成、取消和零变化都能清理，
+      // 不靠 200ms 定时器猜测结束，旧动画的完成回调也不能清理新一轮样式。
+      frame = window.requestAnimationFrame(() => {
+        const animations = element
+          .getAnimations()
+          .filter(
+            (animation) =>
+              animation instanceof CSSTransition && animation.transitionProperty === "flex-grow",
+          );
+        void Promise.allSettled(animations.map((animation) => animation.finished)).then(dispose);
+      });
+    },
   };
 }

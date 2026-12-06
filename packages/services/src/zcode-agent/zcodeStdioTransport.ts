@@ -1,3 +1,4 @@
+import type { WindowsRuntimeHost } from "#src/windows-runtime-host/contract.js";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
 import { Emitter } from "@zcode/rpc";
@@ -19,6 +20,7 @@ import type { ProcessTreeSnapshot } from "#src/process/processTreeTerminator.js"
 import { AgentStderrCollector, EXIT_STDERR_DRAIN_MS } from "./agentStderrCollector.js";
 
 interface ZCodeStdioTransportOptions {
+  windowsRuntime?: WindowsRuntimeHost;
   onStderrLine?: (line: string) => void;
   ownedProcessGroupId?: number;
   ownedProcessStartedAtMs?: number;
@@ -28,8 +30,6 @@ const STDIO_EOF_EXIT_WAIT_MS = 1_800;
 const DISPOSE_STDERR_DRAIN_MS = 3_250;
 const E2E_COVERAGE_STDIO_EOF_EXIT_WAIT_MS = 5_000;
 const PROCESS_TREE_FORCE_AFTER_MS = 2_000;
-const PROCESS_TREE_WINDOWS_TASKKILL_TIMEOUT_MS = 1_000;
-const PROCESS_TREE_WINDOWS_EXIT_OBSERVATION_GRACE_MS = 250;
 const processTreeLogger = createServiceLogger("zcode-agent-process-tree");
 
 export class ZCodeStdioTransport implements ZCodeProtocolTransport {
@@ -39,7 +39,7 @@ export class ZCodeStdioTransport implements ZCodeProtocolTransport {
   private readonly closeEmitter = new Emitter<ZCodeProtocolTransportClosedEvent>();
   private readonly stderrCollector: AgentStderrCollector;
   private readonly stdoutDecoder = new StringDecoder("utf8");
-  // Fragments of the current unfinished line; joined once on LF (see handleStdoutData).
+  // 当前未完成行的分片；只在遇到 LF 时 join 一次，见 handleStdoutData 注释。
   private stdoutPendingChunks: string[] = [];
   private stdoutFlushed = false;
   private readersDisposed = false;
@@ -59,19 +59,21 @@ export class ZCodeStdioTransport implements ZCodeProtocolTransport {
   ) {
     this.stderrCollector = new AgentStderrCollector(child.stderr, options?.onStderrLine);
 
-    // ZCode Protocol stdio frames split on LF only. Node readline treats U+2028/U+2029
-    // as line breaks and would halve valid JSON strings containing them.
+    // ZCode Protocol stdio 帧边界只认 LF。Node readline 会把 U+2028/U+2029
+    // 当作换行，模型文本包含这类字符时会把合法 JSON 字符串切成半帧。
     child.stdout.on("data", this.handleStdoutData);
     child.stdout.once("end", this.handleStdoutEnd);
     child.stdout.once("close", this.handleStdoutEnd);
     child.stdin.on("error", (error) => this.handleStreamError("stdin", error));
     child.stdout.on("error", (error) => this.handleStreamError("stdout", error));
-    child.once("exit", (code, signal) => {
+    const onRootExit = (code: number | null, signal: NodeJS.Signals | null) => {
       this.childExitedAtMs = Date.now();
       this.fireClose({ code, signal });
       this.disposeReaders();
       void this.waitForStderrDrain();
-    });
+    };
+    if (options?.windowsRuntime) options.windowsRuntime.onRootExit(onRootExit);
+    else child.once("exit", onRootExit);
     child.once("error", (error) => {
       this.fireClose({ reason: error.message });
       this.disposeReaders();
@@ -96,6 +98,12 @@ export class ZCodeStdioTransport implements ZCodeProtocolTransport {
   }
 
   dispose(): void {
+    if (this.options?.windowsRuntime || process.platform === "win32") {
+      void this.disposeAndWait().catch((error) =>
+        processTreeLogger.warn("runtime Job cleanup incomplete", { error: String(error) }),
+      );
+      return;
+    }
     if (this.disposed) {
       return;
     }
@@ -103,16 +111,16 @@ export class ZCodeStdioTransport implements ZCodeProtocolTransport {
     this.disposeLocalResources();
     void this.stderrCollector.waitForDrain(DISPOSE_STDERR_DRAIN_MS);
     if (!this.hasChildExited()) {
-      // Agent wrappers may keep runtime/MCP children alive on Windows and POSIX;
-      // killing only the parent orphan descendants or pins the workspace cwd briefly.
+      // POSIX 下 agent wrapper 可能继续拉起 runtime/MCP 子进程，
+      // 只 kill 父进程会留下后代进程或短时间锁住 workspace cwd。
       const ownedProcessGroupId = this.options?.ownedProcessGroupId;
       terminateProcessTree(this.child, ownedProcessGroupId ? { ownedProcessGroupId } : {});
     }
   }
 
-  disposeAndWait(): Promise<void> {
+  disposeAndWait(options?: { deadlineAtMs?: number }): Promise<void> {
     if (!this.disposeAndWaitPromise) {
-      const inFlight = this.disposeAndWaitOnce().finally(() => {
+      const inFlight = this.disposeAndWaitOnce(options?.deadlineAtMs).finally(() => {
         if (this.disposeAndWaitPromise === inFlight) {
           this.disposeAndWaitPromise = undefined;
         }
@@ -126,49 +134,40 @@ export class ZCodeStdioTransport implements ZCodeProtocolTransport {
     return this.stderrCollector.waitForDrain();
   }
 
-  private async disposeAndWaitOnce(): Promise<void> {
+  private async disposeAndWaitOnce(deadlineAtMs?: number): Promise<void> {
     if (!this.disposed) {
       this.disposed = true;
       this.disposeLocalResources();
     }
-    // stdin EOF can let the CLI root exit while detached MCP keeps running.
-    // Snapshot tree members before EOF: once the root is gone and the system adopts
-    // children, they are unreachable by PPID.
+    if (this.options?.windowsRuntime) {
+      const deadline = deadlineAtMs ?? Date.now() + DISPOSE_STDERR_DRAIN_MS;
+      await this.options.windowsRuntime.close(deadline);
+      await this.stderrCollector.waitForDrain(
+        Math.max(0, Math.min(EXIT_STDERR_DRAIN_MS, deadline - Date.now())),
+      );
+      return;
+    }
+    this.cleanupAttemptCount += 1;
     const cleanupStartedAtMs = Date.now();
     const forceBudgetMs = this.cleanupAttemptCount > 1 ? 0 : PROCESS_TREE_FORCE_AFTER_MS;
-    // Decrementing forceAfterMs cannot bound slow CIM; at zero the waiter regains
-    // taskkill+exit grace. Windows needs one absolute deadline from cleanup start,
-    // threaded through snapshot/EOF/waiter, to stay inside the host 3.5s service phase.
-    const windowsCleanupDeadlineAtMs =
-      process.platform === "win32"
-        ? cleanupStartedAtMs +
-          forceBudgetMs +
-          PROCESS_TREE_WINDOWS_TASKKILL_TIMEOUT_MS +
-          PROCESS_TREE_WINDOWS_EXIT_OBSERVATION_GRACE_MS
-        : undefined;
-    this.cleanupProcessTreeSnapshot ??= await this.captureCleanupSnapshot(
-      windowsCleanupDeadlineAtMs,
-    );
+    if (process.platform === "win32")
+      throw new Error("Windows CLI cleanup requires a runtime Job owner");
+    this.cleanupProcessTreeSnapshot ??= await this.captureCleanupSnapshot();
     const processTreeSnapshot = this.cleanupProcessTreeSnapshot;
     if (!this.hasChildExited()) {
-      // app-server --stdio exits normally on stdin EOF. Hard-killing the tree skips
-      // agent shutdown and pins the host to the force-kill window.
-      // Let the protocol entry wind down first; fall back to tree kill on silence, still child-safe.
+      // app-server --stdio 的正常退出边界是 stdin EOF。直接 taskkill
+      // 进程树，既跳过 agent 自身 shutdown，也会让 host 固定等强杀兜底窗口。
+      // 这里先请求协议入口自然收尾；短时间无响应再进入进程树兜底，仍保证不残留子进程。
       this.requestStdioClose();
-      // The coverage CLI bundle is uncompressed with full source maps and starts/stops slowly;
-      // keep extra flush grace under coverage. The normal window covers the 1500ms exit deadline.
+      // POSIX coverage CLI bundle 带完整 source map，启动/收尾慢于发布包，保留写盘宽限。
       const configuredEofWaitMs =
         process.env.ZCODE_E2E_COVERAGE === "1"
           ? E2E_COVERAGE_STDIO_EOF_EXIT_WAIT_MS
           : STDIO_EOF_EXIT_WAIT_MS;
-      const remainingCleanupMs =
-        windowsCleanupDeadlineAtMs === undefined
-          ? configuredEofWaitMs
-          : Math.max(windowsCleanupDeadlineAtMs - Date.now(), 0);
-      await this.waitForChildExit(Math.min(configuredEofWaitMs, remainingCleanupMs));
+      await this.waitForChildExit(configuredEofWaitMs);
     }
-    // App shutdown must wait out SIGTERM/SIGKILL fallback for the tree;
-    // even if the root exited in the EOF window, reap descendants from the saved snapshot.
+    // app 关闭时 host 必须等进程树的 SIGTERM/SIGKILL 兜底跑完；
+    // 即使根 child 已在 EOF 窗口内退出，也要用预先保存的快照回收后代。
     const terminationResult = await terminateProcessTreeAndWait(this.child, {
       ...(this.options?.ownedProcessGroupId
         ? { ownedProcessGroupId: this.options.ownedProcessGroupId }
@@ -181,26 +180,20 @@ export class ZCodeStdioTransport implements ZCodeProtocolTransport {
         : {}),
       ...(processTreeSnapshot ? { snapshot: processTreeSnapshot } : {}),
       log: processTreeLogger,
-      // The absolute awaiting-cleanup deadline is force margin + taskkill cap + exit grace.
-      // Cap the command at 1s so the whole cleanup stays in the host's 3.5s service phase.
-      windowsTaskkillTimeoutMs: PROCESS_TREE_WINDOWS_TASKKILL_TIMEOUT_MS,
-      ...(windowsCleanupDeadlineAtMs === undefined ? {} : { windowsCleanupDeadlineAtMs }),
-      // After a cleanup reported leftovers, the final quit retry must not wait another
-      // full graceful window; go straight to force to stay in the host exit budget.
+      // 前一次 cleanup 若报告残留，app quit 的最终重试不能再等待完整
+      // graceful 窗口；直接进入 force，确保仍落在 main 给 Host 的退出预算内。
       forceAfterMs: Math.max(forceBudgetMs - (Date.now() - cleanupStartedAtMs), 0),
     });
-    // After Windows taskkill confirms OS exit, the Node ChildProcess exit event may land late;
-    // the waiter already checks PID liveness and identity, so re-adding root PID from a stale
-    // exitCode/signalCode misreports success as leftovers and triggers useless retries.
     const remainingPids = terminationResult.remainingPids;
-    await this.stderrCollector.waitForDrain(
-      windowsCleanupDeadlineAtMs === undefined
-        ? undefined
-        : Math.max(0, Math.min(EXIT_STDERR_DRAIN_MS, windowsCleanupDeadlineAtMs - Date.now())),
-    );
+    await this.stderrCollector.waitForDrain();
     if (remainingPids.length > 0) {
-      // Warning-only success would let the manager drop ownership immediately and
-      // quit could not rehandle leftovers. Promote leftovers to failure, keep the snapshot.
+      processTreeLogger.warn("runtime process tree cleanup incomplete", {
+        pid: this.child.pid,
+        durationMs: Date.now() - cleanupStartedAtMs,
+        remainingPids,
+      });
+      // 只写 warning 后把 cleanup 当成功会让 manager 随即释放 ownership，
+      // app quit 无法再次处理残留。这里把残留提升为失败并保留快照供最终重试。
       throw new Error(
         `runtime process tree cleanup incomplete; remaining pid=${[...new Set(remainingPids)].join(",")}`,
       );
@@ -211,11 +204,11 @@ export class ZCodeStdioTransport implements ZCodeProtocolTransport {
     if (this.closed) {
       return;
     }
-    // Bug: the old `stdoutBuffer += chunk` plus whole-buffer indexOf("\n") flattened the V8 cons string on every 64KB
-    // chunk and rescanned from the start: O(n^2) for a single frame of length n.
-    // A task-index resync session/read returns one ~15MB snapshot line; in 30s real traffic of 95MB
-    // it flattened 9.4GB of allocations, pinning Host CPU at 100% and RSS at 1.5-1.9GB.
-    // Fix: find LF only inside the new chunk, keep fragments in an array, join once at frame time. Linear.
+    // Bug 原因：旧实现 `stdoutBuffer += chunk` 后对整个缓冲 indexOf("\n")，每个 64KB
+    // chunk 都会让 V8 把 cons string 拍平并从头扫描，单行帧长度 n 时总开销 O(n²)。
+    // task index resync 的 session/read 会回一行约 15MB 的完整快照，实测 30s 内
+    // 真实 stdout 95MB 却拍平分配 9.4GB，Host CPU 100%、RSS 冲到 1.5–1.9GB。
+    // 修复：只在新 chunk 内找 LF，未完成的部分存分片数组，成帧时 join 一次，线性开销。
     const text = typeof chunk === "string" ? chunk : this.stdoutDecoder.write(chunk);
     this.consumeStdoutText(text);
   };
@@ -260,9 +253,9 @@ export class ZCodeStdioTransport implements ZCodeProtocolTransport {
     }
     try {
       const parsed = zcodeProtocolMessageSchema.parse(JSON.parse(line));
-      // Protocol frame dispatch once queried the system process table synchronously, stalling
-      // the host loop at telemetry/streaming peaks. Runtime data plane parses/forwards only;
-      // full tree queries stay behind the dispose cleanup boundary.
+      // 协议帧分发曾同步查询系统进程表，telemetry/streaming 高峰会阻塞
+      // Host event loop 并让 subagent 面板无输出。运行期 data plane 只做解析和转发；
+      // 完整进程树查询严格留在 dispose cleanup 边界。
       this.messageEmitter.fire(parsed);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
@@ -271,10 +264,10 @@ export class ZCodeStdioTransport implements ZCodeProtocolTransport {
   }
 
   private handleStreamError(stream: "stdin" | "stdout", error: Error): void {
-    // After a remote WSL/SSH agent dies instantly the host may still be writing pending requests;
-    // the stdin write callback rejects and the socket raises error. Without a long-lived listener
-    // zcode-server crashes on unhandled EPIPE and the UI sees a lost link, not a failed request.
-    // Treat stream error as transport-closed and stop writing to the dead agent.
+    // 远端 WSL/SSH agent 秒退后，host 仍可能正在写入尚未完成的协议请求。
+    // Node 的 stdin write 回调会 reject，但底层 Socket 还会额外触发 error 事件；若没有长期监听，
+    // zcode-server 会因未处理的 EPIPE 直接崩溃，UI 只能看到远端连接断开而不是协议请求失败。
+    // 这里把 stream error 视为 transport 已关闭，阻止后续继续向失效 agent 写入。
     this.fireClose({ reason: `${stream}_error: ${error.message}` });
   }
 
@@ -311,8 +304,8 @@ export class ZCodeStdioTransport implements ZCodeProtocolTransport {
       this.child.stdin.once("error", () => undefined);
       this.child.stdin.end();
     } catch {
-      // The agent may exit mid-disposeAndWait; the EOF request fails on a half-closed stdin.
-      // failure must not break the tree-kill fallback, or shutdown leaks runtimes again.
+      // agent 可能正好在 disposeAndWait 期间退出，stdin 已半关闭时 EOF 请求失败；
+      // 失败不应打断后续进程树兜底，否则关闭路径又可能留下 runtime 残留。
     }
   }
 
@@ -345,57 +338,19 @@ export class ZCodeStdioTransport implements ZCodeProtocolTransport {
     return this.child.exitCode !== null || this.child.signalCode !== null;
   }
 
-  private async captureCleanupSnapshot(
-    windowsCleanupDeadlineAtMs?: number,
-  ): Promise<ProcessTreeSnapshot | undefined> {
-    const childHadExited = this.hasChildExited();
-    const liveTree = childHadExited
-      ? undefined
-      : await captureProcessTreeSnapshotAsync(this.child, {
-          log: processTreeLogger,
-          ...(windowsCleanupDeadlineAtMs === undefined ? {} : { windowsCleanupDeadlineAtMs }),
-          ownedProcessStartedAtMs: this.options?.ownedProcessStartedAtMs,
-          // The root may exit during WMIC/CIM. No exit time at query start:
-          // read the exit record after the same-round query to restore descendants, PID-reuse safe.
-          resolveOwnedProcessExitedAtMs: () => this.childExitedAtMs,
-        });
-    if (liveTree) {
-      return liveTree;
-    }
-    if (process.platform === "win32" && !childHadExited && this.child.pid) {
-      // On query failure do not serialize a second query; descendants of a root exiting mid-query
-      // captureProcessTreeSnapshotAsync already restores from the same-round table;
-      // keep identities-unverifiable explicitly, or empty identities read as fully exited.
-      return {
-        rootPid: this.child.pid,
-        descendantPids: [],
-        identities: [],
-        identityVerification: "unavailable",
-      };
+  private async captureCleanupSnapshot(): Promise<ProcessTreeSnapshot | undefined> {
+    if (!this.hasChildExited()) {
+      const liveTree = await captureProcessTreeSnapshotAsync(this.child, {
+        log: processTreeLogger,
+      });
+      if (liveTree) return liveTree;
     }
     const processGroupId = this.options?.ownedProcessGroupId;
-    if (processGroupId) {
-      return captureProcessGroupSnapshot(processGroupId);
-    }
-    const exitedTree = await captureExitedRootDescendantsSnapshotAsync(this.child.pid ?? 0, {
+    if (processGroupId) return captureProcessGroupSnapshot(processGroupId);
+    return await captureExitedRootDescendantsSnapshotAsync(this.child.pid ?? 0, {
       log: processTreeLogger,
-      ...(windowsCleanupDeadlineAtMs === undefined ? {} : { windowsCleanupDeadlineAtMs }),
       ownedProcessStartedAtMs: this.options?.ownedProcessStartedAtMs,
       ownedProcessExitedAtMs: this.childExitedAtMs ?? Date.now(),
     });
-    if (exitedTree) {
-      return exitedTree;
-    }
-    // After a failed async CIM query, do not re-query inside terminateAndWait: two timeouts
-    // serialize and eat the Main exit budget. Unverified snapshots keep observing the original
-    // ChildProcess and report leftovers on timeout, never signaling an unverified reused PID.
-    return process.platform === "win32" && this.child.pid
-      ? {
-          rootPid: this.child.pid,
-          descendantPids: [],
-          identities: [],
-          identityVerification: "unavailable",
-        }
-      : undefined;
   }
 }

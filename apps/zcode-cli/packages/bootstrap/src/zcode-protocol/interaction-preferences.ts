@@ -2,8 +2,8 @@ import { zcodeWorkspaceUpdateInteractionPreferencesParamsSchema } from "@zcode/s
 import { parseParams, type ZCodeProtocolAgentServerContext } from "./server-types.js";
 
 /**
- * Applies workspace interaction preferences. CLI processes are isolated per workspace, so the registry is the workspace-wide
- * authoritative gate shared by main tasks, background tasks, and subagents.
+ * 应用 Host 全局交互偏好。共享 CLI 内各工作区收到相同设置，registry 是进程内
+ * 主任务、后台任务与子 Agent 共用的权威 gate；Host 按物理连接串行同步。
  */
 export async function updateInteractionPreferences(
   context: ZCodeProtocolAgentServerContext,

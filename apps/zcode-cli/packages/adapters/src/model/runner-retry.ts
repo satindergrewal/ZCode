@@ -1,14 +1,20 @@
-import { ModelErrorCode, ModelFailureReason, type Logger } from "@zcode/contracts";
+import {
+  ModelErrorCode,
+  ModelFailureReason,
+  type Logger,
+  type ModelRequestAdmission,
+} from "@zcode/contracts";
 import { isProviderBusinessError } from "./model-execution.js";
 import { findProviderBusinessError, type ClassifiedModelFailure } from "./failure-classifier.js";
 import { readMappedAiSdkProviderBusinessError } from "./failure-ai-sdk-provider-error.js";
 import { unwrapRetryError } from "./failure-inspection.js";
+import { readAdmissionRetryCooldownMs } from "./request-admission.js";
 import {
   AiSdkModelAdapterError,
   ModelErrorSource,
   type ModelErrorSource as ModelErrorSourceType,
 } from "./errors.js";
-import type { ResolvedAiSdkModelRetryOptions } from "./retry-policy.js";
+import { retryWaitJitterSpreadMs, type ResolvedAiSdkModelRetryOptions } from "./retry-policy.js";
 import { modelStatusContextToLogContext, type ModelStatusContext } from "./runner-status.js";
 import { modelFailureAttributionFields } from "./runner-telemetry.js";
 
@@ -30,7 +36,7 @@ export class TerminalStreamChunkError extends Error {
   constructor(readonly adapterError: AiSdkModelAdapterError) {
     super(adapterError.message);
     this.name = "TerminalStreamChunkError";
-    // The stream-termination wrapper copies only message and drops the network cause; expose cause, keep copy and retry policy.
+    // 流终止包装器只复制 message，丢失底层网络原因；公开 cause 但不改文案与重试策略。
     this.cause = adapterError.cause ?? adapterError;
   }
 }
@@ -42,10 +48,14 @@ export function calculateRetryDelay(
 ): number {
   const uncapped = retry.baseDelayMs * retry.backoffFactor ** Math.max(0, attempt - 1);
   const capped = Math.min(uncapped, retry.maxDelayMs);
-  // Providers return retry-after from tens of seconds to minutes;
-  // the old 60s cap degraded legitimate rate-limit waits into short local backoff.
+  // provider 会返回几十秒到数分钟的 retry-after；
+  // 旧 60s 上限会把合法限流等待退化为本地短退避。
   if (isReasonableRetryAfterMs(retryAfterMs, uncapped)) {
-    return retryAfterMs;
+    // 同一时刻被限流的一批请求拿到同一个 retry-after：不加抖动会在同一毫秒一起醒来、再一起撞上
+    // 限流（2026-10 线上 1302 风暴）。抖动只往后加，绝不早于 provider 要求的时间。
+    // 抖动档（最多 20%、不超过 5 秒）见 retryWaitJitterSpreadMs。
+    if (!retry.jitter) return retryAfterMs;
+    return retryAfterMs + Math.round(Math.random() * retryWaitJitterSpreadMs(retryAfterMs));
   }
 
   if (!retry.jitter || capped === 0) {
@@ -53,6 +63,51 @@ export function calculateRetryDelay(
   }
 
   return Math.round(capped * (0.5 + Math.random() * 0.5));
+}
+
+/**
+ * 重试等待取 `max(本地退避, 准入端口报告的剩余冷却)`；冷却部分封顶 {@link MAX_REASONABLE_RETRY_AFTER_MS}，
+ * 本地退避本身不受影响（冷却只会让等待变长，不会变短）。
+ *
+ * 主代理是 observer：首次请求不排队、不看冷却（用户自己的对话不排在 workflow 后面），但重试若在冷却期里
+ * 照常按 2s、4s… 发出，几乎一定还是 1302，白白消耗重试次数（2026-11 线上：3.17.x 里「10 次重试用完」
+ * 的段 94% 来自主循环）。冷却来自同一 provider/model 桶里别的请求（其他会话、subagent、workflow、工具侧请求）
+ * 收到的 Retry-After，或者它们在缺 Retry-After 时自己算出的退避（docs/dynamic-workflow/concurrency.md
+ * 「Cooldown and idle reset」）。
+ */
+export function applyAdmissionRetryCooldown(backoffMs: number, cooldownMs: number): number {
+  if (!(cooldownMs > 0)) return backoffMs;
+  return Math.max(backoffMs, Math.min(cooldownMs, MAX_REASONABLE_RETRY_AFTER_MS));
+}
+
+/**
+ * 普通重试（非 off-peak 排队）的最终等待：本地退避叠加准入端口的剩余冷却。三处重试点（generate、stream
+ * 外层、stream 内 SSE error chunk）共用；冷却按本次请求的模型身份（与准入同一个 key）读。
+ *
+ * 冷却拉长了等待时（`retry.jitter` 开启）再往后加一段正向抖动，档位与 Retry-After 相同
+ * （{@link retryWaitJitterSpreadMs}）：跟着同一个冷却等的请求（多个主会话、主代理的 sidecar）
+ * 否则会在同一毫秒醒来、再一起撞上限流。抖动只往后加，绝不早于冷却；总等待仍不超过 5 分钟。
+ * 冷却没有拉长等待时，等待就是本地退避本身（它已有自己的抖动），不再叠加。
+ */
+export function retryDelayWithAdmissionCooldown(input: {
+  admission?: ModelRequestAdmission;
+  backoffMs: number;
+  jitter: boolean;
+  statusContext: Pick<ModelStatusContext, "modelId" | "providerId">;
+}): { admissionCooldownMs: number; backoffMs: number; delayMs: number } {
+  const admissionCooldownMs = readAdmissionRetryCooldownMs(input.admission, {
+    providerId: String(input.statusContext.providerId),
+    modelId: String(input.statusContext.modelId),
+  });
+  const waitMs = applyAdmissionRetryCooldown(input.backoffMs, admissionCooldownMs);
+  const delayMs =
+    input.jitter && waitMs > input.backoffMs
+      ? Math.min(
+          waitMs + Math.round(Math.random() * retryWaitJitterSpreadMs(waitMs)),
+          MAX_REASONABLE_RETRY_AFTER_MS,
+        )
+      : waitMs;
+  return { admissionCooldownMs, backoffMs: input.backoffMs, delayMs };
 }
 
 export async function sleep(delayMs: number, abortSignal?: AbortSignal): Promise<void> {
@@ -79,7 +134,11 @@ export async function sleep(delayMs: number, abortSignal?: AbortSignal): Promise
 }
 
 export function logRetryDelayDecision(input: {
+  /** 准入端口报告的剩余冷却（只有 observer 会报）；为 0 或缺席时不记。 */
+  admissionCooldownMs?: number;
   attempt: number;
+  /** 未叠加冷却前的本地退避；只在叠加了冷却时记，便于区分「退避」与「等冷却」。 */
+  backoffMs?: number;
   canRetry: boolean;
   delayMs?: number;
   failure: ClassifiedModelFailure;
@@ -87,10 +146,14 @@ export function logRetryDelayDecision(input: {
   responseHeaders: Record<string, string>;
   statusContext: ModelStatusContext;
 }): void {
-  // retry-after can break in header retention, error normalization or delay math;
-  // log the safe header digest and final wait here to make reproduction diagnosable.
+  // retry-after 可能在 header 保留、错误归一化或 delay 计算任一层断链；
+  // 这里集中记录安全 header 摘要和最终等待时间，方便复现后直接定位。
+  const cooldownApplied = input.admissionCooldownMs !== undefined && input.admissionCooldownMs > 0;
   input.logger?.warn("Model retry delay decision inspected", {
     ...modelStatusContextToLogContext(input.statusContext, input.attempt),
+    ...(cooldownApplied
+      ? { admissionCooldownMs: input.admissionCooldownMs, backoffMs: input.backoffMs }
+      : {}),
     canRetry: input.canRetry,
     delayMs: input.delayMs,
     event: "model.retry.delay.resolved",
@@ -124,13 +187,13 @@ export function toAdapterError(
     ...modelFailureAttributionFields(unwrapped, failure, additionalContext?.errorPhase),
     ...providerBusinessErrorContext(providerBusinessError),
     providerId: statusContext.providerId,
-    // Past the adapter, the protocol/transport can no longer be inferred; keep safe facts at the normalization boundary.
+    // 错误离开 adapter 后无法再反推出实际协议与传输方式；在归一化边界保留安全事实。
     providerKind: statusContext.providerKind,
     reason: failure.reason,
     requestId: statusContext.requestId,
     retryable: failure.retryable,
-    // Retry-After lives only in classification results and dies past the adapter; the workflow quota-stop
-    // notice needs it for resetAt, so carry it on the normalized context.
+    // Retry-After 只活在分类结果里，离开 adapter 就丢了；workflow 的配额停止通知
+    // 要靠它算 resetAt，所以随归一化上下文带出去。
     ...(failure.retryAfterMs === undefined ? {} : { retryAfterMs: failure.retryAfterMs }),
     source: modelFailureSource(providerBusinessError ?? error, failure, additionalContext),
     statusCode: failure.statusCode,
@@ -139,8 +202,8 @@ export function toAdapterError(
   };
 
   if (error instanceof AiSdkModelAdapterError) {
-    // An existing adapter error attribution may come from evidence closer to the failure;
-    // re-wrapping and overwriting with the runner's coarse class would change attribution and error identity. Fill gaps only.
+    // 已有 adapter error 的因果归因可能来自更接近失败现场的可靠证据；
+    // 重新包装并用 runner 的粗粒度分类覆盖它，会改变归因和错误 identity。这里只补齐缺失归因和当前请求事实。
     return error.enrichContext({
       ...error.context,
       ...normalizedContext,
@@ -196,8 +259,8 @@ function modelFailureSource(
     return ModelErrorSource.Provider;
   }
 
-  // Once SSE is created and inside the response body there is a clear upstream boundary fact even without
-  // provider status/code; status/provider-error-only checks would file such unknowns under runtime.
+  // SSE 已创建并进入 response body 后，即使 provider 没有返回 status/code，
+  // 也已经有明确的上游边界事实；仅按 status/provider error 判断会误把这类未知失败归为 runtime。
   if (
     additionalContext?.streamFailurePhase === "response_body" ||
     additionalContext?.errorPhase === "response" ||
@@ -207,8 +270,8 @@ function modelFailureSource(
     return ModelErrorSource.Provider;
   }
 
-  // invalid_request/unknown cover both pre-flight local config validation and provider response failures;
-  // reason-only attribution charges unsent requests to the provider. Without upstream evidence, blame runtime.
+  // invalid_request/unknown 同时覆盖请求前的本地配置校验和 provider 响应失败；
+  // 只按 reason 归因会把尚未发出网络请求的错误也记到 provider。缺少上游证据时归 runtime。
   if (
     reason === ModelFailureReason.InvalidRequest ||
     reason === ModelFailureReason.ProviderNotConfigured ||

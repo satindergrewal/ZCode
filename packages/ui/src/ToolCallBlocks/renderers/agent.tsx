@@ -1,17 +1,17 @@
-import { BotIcon } from "lucide-react";
+import { XIcon, SquareIcon } from "lucide-react";
+import { useToolPresentationCapabilities } from "@/ToolCallBlocks/presentationCapabilities.js";
+import { SUBAGENT_WORKFLOW_COLOR } from "@/lib/subagentColors.js";
+import {
+  agentColor as workflowAgentColor,
+  WorkflowAgentFace,
+} from "@/components/workflow-timeline/WorkflowAgentFace.js";
 import { useCallback, useMemo, type ReactNode } from "react";
-import type { AgentColor } from "@zcode/shared";
 import { MessageResponse } from "@/components/ai-elements/message.js";
-import { cn } from "@/components/lib/utils.js";
 import { useZCodeIntl } from "@/i18n/IntlProvider.js";
-import { resolveSubagentColorFromName, SUBAGENT_TEXT_COLOR_CLASS } from "@/lib/subagentColors.js";
-import { useSubagentsContextStore } from "@/store/subagentsContextStore.js";
-import { useSubagentsStore } from "@/store/subagentsStore.js";
-import { ToolCallBlock } from "@/ToolCallBlocks.js";
 import { ToolSnapshotFieldNotice } from "@/ToolCallBlocks/ToolSnapshotFieldNotice.js";
 import { ToolLayout } from "../ToolLayout.js";
 import type { ToolCallBlockRenderContext } from "../shared.js";
-import { getLatestExploreChildSummaryFromChildren } from "./explore.js";
+import { getLatestAgentChildSummaryFromChildren } from "@/ToolCallBlocks/renderers/explore.js";
 import { AgentPromptSection } from "./agentPromptSection.js";
 import {
   formatAgentMessage,
@@ -23,9 +23,8 @@ import {
   readBackgroundAgentInfo,
 } from "./agentHelpers.js";
 
-const AGENT_TOOL_ICON = <BotIcon className="size-4 shrink-0 text-foreground-subtle" />;
-
 function AgentChildToolList({
+  nestedToolRenderer,
   childToolCalls,
   workspacePath,
   theme,
@@ -36,6 +35,7 @@ function AgentChildToolList({
   onOpenAutomationsMain,
   onLoadFullToolCallFields,
 }: {
+  nestedToolRenderer: ToolCallBlockRenderContext["nestedToolRenderer"];
   childToolCalls: ToolCallBlockRenderContext["toolCallNode"]["childToolCalls"];
   workspacePath: string;
   theme?: ToolCallBlockRenderContext["theme"];
@@ -50,6 +50,7 @@ function AgentChildToolList({
     return null;
   }
 
+  const ToolCallBlock = nestedToolRenderer;
   return (
     <div className="space-y-2">
       {childToolCalls.map((childToolCallNode) => (
@@ -99,7 +100,7 @@ function AgentActivitySection({
           {label}
         </h4>
         <div className="overflow-auto max-h-64" data-markdown-table-sticky-scrollbar="disabled">
-          {/* Agent activity content may also hold long code/paths; allow horizontal scrolling to avoid narrow-screen truncation.*/}
+          {/* Agent 活动内容同样可能包含长代码/路径，允许横向滚动避免窄屏截断。*/}
           <MessageResponse
             className="px-3 py-2 min-w-0 break-words text-ui-base [&>*:first-child]:mt-0 [&>*:last-child]:mb-0"
             workspacePath={workspacePath}
@@ -126,24 +127,16 @@ function BackgroundAgentProcessRow({ label, children }: { label: string; childre
   );
 }
 
-function AgentNameText({ color, name }: { color: AgentColor; name: string }) {
+function AgentNameText({ name }: { name: string }) {
   return (
     <span
-      className={cn(
-        // Subagent names must not rely on font baseline alignment inside the tool summary row.
-        // inline-flex handles vertical centering; 1.5 line-height keeps the reading rhythm of the surrounding summary text.
-        "inline-flex max-w-36 items-center truncate font-mono text-ui-base font-medium leading-[1.5]",
-        SUBAGENT_TEXT_COLOR_CLASS[color],
-      )}
+      data-summary-preserve-color
+      className="inline-flex max-w-36 items-center truncate text-ui-base font-normal leading-[1.5]"
       title={name}
     >
-      {name}
+      {name.replace(/-/g, " ").replace(/\b\p{L}/gu, (letter) => letter.toUpperCase())}
     </span>
   );
-}
-
-function normalizeAgentLookupValue(value: string): string {
-  return value.trim().toLowerCase();
 }
 
 function BackgroundAgentProcessSection({
@@ -161,25 +154,19 @@ function BackgroundAgentProcessSection({
   const msg = (id: string, fallback: string) => formatAgentMessage(intl, id, fallback);
   const launchStatus =
     status === "failed"
-      ? msg("chat.toolCall.agent.backgroundLaunchFailed", "Launch failed")
+      ? msg("chat.toolCall.agent.backgroundLaunchFailed", "启动失败")
       : status === "pending"
-        ? msg("chat.toolCall.agent.backgroundLaunching", "Launching")
-        : msg("chat.toolCall.agent.backgroundLaunched", "Launched");
+        ? msg("chat.toolCall.agent.backgroundLaunching", "启动中")
+        : msg("chat.toolCall.agent.backgroundLaunched", "已启动");
   const launchStatusKind =
     status === "failed" ? "failed" : status === "pending" ? "pending" : "launched";
   const activityStatus = isRunning
     ? hasActivity
-      ? msg(
-          "chat.toolCall.agent.backgroundActivityStreaming",
-          "Running in background, streaming output",
-        )
-      : msg(
-          "chat.toolCall.agent.backgroundActivityRunningWaiting",
-          "Running in background, waiting for output",
-        )
+      ? msg("chat.toolCall.agent.backgroundActivityStreaming", "后台运行中，正在同步输出")
+      : msg("chat.toolCall.agent.backgroundActivityRunningWaiting", "后台运行中，等待输出")
     : hasActivity
-      ? msg("chat.toolCall.agent.backgroundActivityReceived", "Subagent response received")
-      : msg("chat.toolCall.agent.backgroundActivityWaiting", "Waiting for subagent response");
+      ? msg("chat.toolCall.agent.backgroundActivityReceived", "已收到子智能体回传")
+      : msg("chat.toolCall.agent.backgroundActivityWaiting", "等待子智能体回传");
   const activityStatusKind = isRunning
     ? hasActivity
       ? "streaming"
@@ -195,19 +182,17 @@ function BackgroundAgentProcessSection({
       className="rounded-lg border border-border bg-background-alt/40 p-3 text-ui-base"
     >
       <div className="font-medium text-foreground-subtle">
-        {msg("chat.toolCall.agent.backgroundProcess", "Background agent process")}
+        {msg("chat.toolCall.agent.backgroundProcess", "后台 Agent 过程")}
       </div>
       <div className="mt-2 space-y-2">
-        <BackgroundAgentProcessRow label={msg("chat.toolCall.agent.backgroundLaunch", "Launch")}>
+        <BackgroundAgentProcessRow label={msg("chat.toolCall.agent.backgroundLaunch", "启动")}>
           {launchStatus}
         </BackgroundAgentProcessRow>
-        <BackgroundAgentProcessRow
-          label={msg("chat.toolCall.agent.backgroundActivity", "Activity")}
-        >
+        <BackgroundAgentProcessRow label={msg("chat.toolCall.agent.backgroundActivity", "活动")}>
           {activityStatus}
         </BackgroundAgentProcessRow>
         {outputFile ? (
-          <BackgroundAgentProcessRow label={msg("chat.toolCall.agent.outputFile", "Output file")}>
+          <BackgroundAgentProcessRow label={msg("chat.toolCall.agent.outputFile", "输出文件")}>
             <span className="block break-all rounded-md bg-background px-2 py-1 font-mono text-foreground-subtle">
               {outputFile}
             </span>
@@ -225,61 +210,75 @@ export function AgentToolCallBlock(context: ToolCallBlockRenderContext) {
   const fallbackLabel = formatAgentMessage(intl, "chat.toolCall.agent.fallback", "SubAgent");
   const primaryText = getAgentPrimaryText(toolCall, fallbackLabel);
   const agentName = getAgentKindLabel(toolCall, "", context.authoritativeAgentType);
-  const configuredAgentsFromContext = useSubagentsContextStore((state) => {
-    const candidates = Object.values(state.contexts).filter(
-      (candidate) => candidate.workspacePath === context.workspacePath && candidate.loaded,
-    );
-    // One remote path may map to several workspaceIdentity values; with identity missing, prefer
-    // the default color over guessing a bucket and mixing in another remote workspace's agents.
-    return candidates.length === 1 ? candidates[0]?.agents : undefined;
-  });
-  const configuredAgentsFromHook = useSubagentsStore((state) => state.agents);
-  const configuredAgents =
-    configuredAgentsFromContext && configuredAgentsFromContext.length > 0
-      ? configuredAgentsFromContext
-      : configuredAgentsFromHook.length > 0
-        ? configuredAgentsFromHook
-        : useSubagentsStore.getState().agents;
-  const configuredAgentColor = useMemo(() => {
-    const lookupName = normalizeAgentLookupValue(agentName);
-    if (!lookupName) {
-      return undefined;
-    }
-    return configuredAgents.find((agent) => {
-      const name = normalizeAgentLookupValue(agent.name);
-      const id = normalizeAgentLookupValue(agent.id);
-      return name === lookupName || id === lookupName;
-    })?.color;
-  }, [agentName, configuredAgents]);
-  const agentColor = agentName
-    ? (configuredAgentColor ?? getAgentColor(toolCall) ?? resolveSubagentColorFromName(agentName))
-    : null;
-  const agentNameDetail =
-    agentName && agentColor ? <AgentNameText color={agentColor} name={agentName} /> : null;
-  // Only the parent Agent tool decides the parent block's done/running boundary. Child tools are
-  // expanded-area detail and must not keep the parent's running state alive, or after the parent
-  // Agent completes, the gradient and child summaries would linger, contradicting the protocol's
-  // parent-tool lifecycle.
+  // 显式配置仍是身份色来源；未配置时按原始名称取 workflow 颜色，不能让选择器失效。
+  const configuredColor =
+    useToolPresentationCapabilities().agentColor?.(agentName) ?? getAgentColor(toolCall);
+  const identityColor = configuredColor
+    ? SUBAGENT_WORKFLOW_COLOR[configuredColor]
+    : agentName
+      ? workflowAgentColor(undefined, agentName)
+      : undefined;
+  // 通用中文占位名散列会命中红色，误导为异常；身份未就绪时用中性头像和正文色，不按翻译文案取色。
+  const faceColor = identityColor ?? "var(--color-foreground-subtle)";
+  // 头像只读取父工具状态；停止使用中性等待表情，不能误报为成功。
+  const faceStatus =
+    toolCall.status === "pending"
+      ? "pending"
+      : context.isRunning
+        ? "running"
+        : toolCall.status === "completed"
+          ? "done"
+          : toolCall.status === "failed"
+            ? "failed"
+            : "pending";
+  // 使用块级 flex，避免 kindDetail 行盒的基线留白使头像与名称高于描述。
+  const agentNameDetail = (
+    <span
+      className="flex items-center gap-2"
+      style={{ color: identityColor ?? "var(--color-foreground)" }}
+    >
+      {context.showIcon !== false ? (
+        <WorkflowAgentFace
+          avatarIndex={undefined}
+          name={agentName || fallbackLabel}
+          color={faceColor}
+          status={faceStatus}
+          showCompletionMark={faceStatus === "done"}
+          className="size-4 min-h-4! min-w-4!"
+        />
+      ) : null}
+      <AgentNameText name={agentName || fallbackLabel} />
+    </span>
+  );
+  // Agent 父块的完成/进行中边界只由父 Agent tool 决定。
+  // 子 tool 是展开区明细，不能反向续住父块运行态，否则父 Agent completed 后
+  // 仍会显示渐变和子工具摘要，和协议里的父工具生命周期不一致。
   const isAgentVisuallyRunning = context.isRunning;
   const collapsedChildSummary = isAgentVisuallyRunning
-    ? getLatestExploreChildSummaryFromChildren(intl, childToolCalls, context, {
+    ? getLatestAgentChildSummaryFromChildren(intl, childToolCalls, context, {
         includeChildActionKindLabel: true,
       })
     : null;
   const backgroundAgentInfo = readBackgroundAgentInfo(toolCall);
   const activityContent = getAgentActivityContent(toolCall);
   const activityThought = toolCall.thought?.trim();
-  // The Agent block and its child tools already express provenance through nesting; another
-  // subagent source badge would be duplicate noise.
+  // Agent 块和它内部的子工具都已经通过层级表达了来源，
+  // 继续显示子智能体来源 badge 会制造重复噪音。
   const sourceLabel = undefined;
+  // 名称和摘要各自兜底会产生“SubAgent SubAgent”；等待时用状态替换重复摘要，并移除末尾重复状态。
+  const hasDuplicateSummary = primaryText.trim() === (agentName || fallbackLabel).trim();
+  const showPendingInSummary = hasDuplicateSummary && toolCall.status === "pending";
+  const summaryText = hasDuplicateSummary
+    ? showPendingInSummary
+      ? context.statusLabel
+      : ""
+    : primaryText;
   const collapsedPrimaryText = useMemo(
-    () => <span className="truncate">{primaryText}</span>,
-    [primaryText],
+    () =>
+      summaryText ? <span className="truncate text-foreground-subtlest">{summaryText}</span> : null,
+    [summaryText],
   );
-  const expandedPrimaryText = useMemo(
-    () => <span className="truncate">{primaryText}</span>,
-    [primaryText],
-  );
+  const expandedPrimaryText = collapsedPrimaryText;
   const summaryAction = useMemo(
     () =>
       context.agentSummaryAction
@@ -341,6 +340,7 @@ export function AgentToolCallBlock(context: ToolCallBlockRenderContext) {
           />
         ) : null}
         <AgentChildToolList
+          nestedToolRenderer={context.nestedToolRenderer}
           childToolCalls={childToolCalls}
           workspacePath={context.workspacePath}
           theme={context.theme}
@@ -376,31 +376,51 @@ export function AgentToolCallBlock(context: ToolCallBlockRenderContext) {
     <>
       <ToolLayout
         toolId={toolCall.toolId}
-        icon={AGENT_TOOL_ICON}
-        showIcon={context.showIcon !== false}
+        icon={null}
+        showIcon={false}
         canToggle={false}
         forceOpen={false}
         summaryAction={summaryAction}
-        // Product boundary: Agent/Task keeps only a one-line summary in the parent conversation; the
-        // full child timeline is viewed via the side tab / phone drawer, so no auto-expand and no
-        // manual expand entry here.
-        kindLabel={fallbackLabel}
-        expandedKindLabel={fallbackLabel}
+        // 产品边界：Agent/Task 在父对话中只保留单行摘要；完整 child timeline 统一从
+        // 右侧 tab / 手机抽屉查看，因此这里既不自动展开，也不提供手动展开入口。
+        kindLabel={null}
+        expandedKindLabel={null}
         kindDetail={agentNameDetail}
         expandedKindDetail={agentNameDetail}
         sourceLabel={sourceLabel}
         autoCollapseOnComplete
+        prioritizePrimaryText
         primaryText={
-          collapsedChildSummary ? collapsedChildSummary.primaryText : collapsedPrimaryText
+          collapsedChildSummary ? (
+            <span className="min-w-0 truncate text-foreground-subtlest">
+              {collapsedChildSummary.primaryText}
+            </span>
+          ) : (
+            collapsedPrimaryText
+          )
         }
         expandedPrimaryText={expandedPrimaryText}
-        secondaryText={collapsedChildSummary?.secondaryText}
+        secondaryText={
+          collapsedChildSummary?.secondaryText ? (
+            <span className="min-w-0 truncate text-foreground-subtlest">
+              {collapsedChildSummary.secondaryText}
+            </span>
+          ) : undefined
+        }
         expandedSecondaryText={null}
-        summaryContentSeparator="·"
         animateSummaryContent
         disableSummaryContentAnimation={context.disableSummaryContentAnimation}
         summaryContentKey={
           collapsedChildSummary?.animationKey ?? `agent:${toolCall.toolId}:${primaryText}`
+        }
+        // 运行与完成由行首头像 / 勾区分；仅等待、失败、停止保留状态文字。
+        showStatusLabel={!showPendingInSummary && faceStatus !== "running" && faceStatus !== "done"}
+        statusIndicator={
+          faceStatus === "failed" ? (
+            <XIcon aria-hidden className="size-3.5" />
+          ) : toolCall.status === "stopped" ? (
+            <SquareIcon aria-hidden className="size-3.5" />
+          ) : undefined
         }
         statusLabel={context.statusLabel}
         statusTooltip={toolCall.status === "failed" ? context.errorText : undefined}

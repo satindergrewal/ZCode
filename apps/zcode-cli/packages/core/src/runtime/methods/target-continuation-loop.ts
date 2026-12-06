@@ -1,3 +1,7 @@
+import {
+  telemetryInputOrigin,
+  TELEMETRY_INPUT_ORIGIN_ATTRIBUTE,
+} from "./input-intent-persistence.js";
 import type { AgentRuntimeInternal } from "../internal.js";
 import { traceContextToLogContext } from "../deps.js";
 import type { ContinueActiveTargetLoopOptions, TurnResult } from "../types.js";
@@ -57,7 +61,19 @@ export async function runActiveTargetContinuationLoop(
   this: AgentRuntimeInternal,
   options: RunActiveTargetContinuationLoopOptions,
 ): Promise<TurnResult | null> {
-  const traceContext = options.traceContext ?? this.rootTraceContext;
+  const originalTrace = options.traceContext ?? this.rootTraceContext;
+  const inputOrigin = telemetryInputOrigin(options.intent, originalTrace.attributes);
+  // continuationIntent survives only the first turn; its origin must ride the whole
+  // auto-continuation causal chain.
+  const traceContext = inputOrigin
+    ? {
+        ...originalTrace,
+        attributes: {
+          ...originalTrace.attributes,
+          [TELEMETRY_INPUT_ORIGIN_ATTRIBUTE]: inputOrigin,
+        },
+      }
+    : originalTrace;
   const verificationConfig = this.config.targetCompletionVerification;
   const maxVerifierFailureContinuations = Math.max(
     0,
@@ -70,7 +86,6 @@ export async function runActiveTargetContinuationLoop(
   );
   const backgroundDeferralDeadlineMs =
     verificationConfig?.backgroundDeferralTimeoutMs ?? DEFAULT_BACKGROUND_DEFERRAL_TIMEOUT_MS;
-
   let verifyBeforeContinue = options.verifyBeforeFirstContinue === true;
   let lastResult: TurnResult | null = null;
   let yieldToPendingCommands = options.yieldBeforeFirstContinue !== false;

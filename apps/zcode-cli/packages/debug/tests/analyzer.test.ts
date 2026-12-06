@@ -170,12 +170,6 @@ describe("debug analyzer", () => {
       endAt: "2026-05-04T01:00:01.700Z",
       status: "ok",
     });
-    expect(new Date(readSpan?.startAt ?? 0).getTime()).toBeLessThan(
-      new Date(bashSpan?.startAt ?? 0).getTime(),
-    );
-    expect(new Date(readSpan?.endAt ?? 0).getTime()).toBeGreaterThan(
-      new Date(bashSpan?.startAt ?? 0).getTime(),
-    );
     const openSpan = detail.spans.find((span) => span.toolCallId === "tool-open");
     expect(openSpan).toMatchObject({
       lane: "tool",

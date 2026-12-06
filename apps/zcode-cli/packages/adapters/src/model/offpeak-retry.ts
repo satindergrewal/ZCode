@@ -1,24 +1,17 @@
-/* Adapter-level special casing for the off-peak task queueing protocol.
-   Applies only to requests whose Model Config declares the off-peak-queue protocol: business codes 3105/3102
-   may mean other things elsewhere in the bigmodel API, so keep them out of the global failure-provider-business-codes map.
-
-   - 429 (business code 3105) = queued reply: wait min(Retry-After, 5min) per probe, unbounded idempotent probing;
-     //     the caller freezes the attempt budget (else the default 11 reads as an API failure, D24 rule 2); abort runs through the sleep.
-   - 400/3102 = ticket unusable (active 3h expiry / ready voided): fail immediately with the stable flag;
-     //     desktop recognition switches to "re-draw by same task_id -> resume" (4.6), not a plain failure.
-   //   - D24 rule 1 (drop first dispatch) is not implemented in the adapter: with the gateway hung, the 5min ready-TTL expiry handles it
-     3102 -> requeue and resume; wait bound = TTL + one clamped probe <= 10min, honoring the rule's intent with one less state
-     machine (the simplification is written back into tech-design 4.3). */
+/* off-peak 排队协议只对显式声明 off-peak-queue 的请求生效。
+   429/3105 等待不消耗普通重试预算；3102 过号、3106 运行超时均携带过期标记，
+   由 Host 结束本次任务，不自动补号。其他 provider 不采用这些业务码语义。 */
+import { isOffPeakTicketExpiredCode } from "@zcode/shared";
 import type { ClassifiedModelFailure } from "./failure-classifier.js";
 import { isProviderBusinessError } from "./model-execution.js";
 
 /**
- * Keep cross-package value parity with @zcode/shared/src/off-peak-types.ts (wire contract):
- * providerId is injected per-turn via runtimeModel and the flag travels in task terminal error text; change both sides together.
+ * ⚠ 与 desktop 侧 @zcode/shared/src/off-peak-types.ts 的同名常量跨包同值（wire 契约）：
+ * providerId 随 per-turn runtimeModel 注入，错误标记随 task 终态错误文本回传，改动须两侧同步。
  */
 export const OFF_PEAK_TICKET_EXPIRED_MARKER = "off-peak-ticket-expired";
 
-/** Per-queue-wait clamp (D24 rule 2): min(Retry-After, 5min); without the header, a conservative 60s probe. */
+/** 单次排队等待钳制（D24 规则 2）：min(Retry-After, 5min)；无 Retry-After 时保守 60s 探测。 */
 export const OFF_PEAK_QUEUE_WAIT_CAP_MS = 5 * 60_000;
 export const OFF_PEAK_QUEUE_WAIT_DEFAULT_MS = 60_000;
 
@@ -27,8 +20,8 @@ export type OffPeakFailureDecision =
   | { kind: "ticketExpired" };
 
 /**
- * Detect off-peak-specific failure semantics; return null for non idle-plan providers (zero impact).
- * Pass the error after unwrapRetryError (only ProviderBusinessError exposes business codes).
+ * 判定 off-peak 特有失败语义；非 idle plan provider 一律返回 null（零影响）。
+ * error 需传 unwrapRetryError 之后的原始错误（ProviderBusinessError 才能读到业务码）。
  */
 export function resolveOffPeakFailureDecision(params: {
   offPeak: boolean;
@@ -39,11 +32,11 @@ export function resolveOffPeakFailureDecision(params: {
   const businessCode = isProviderBusinessError(params.error)
     ? params.error.providerCode
     : undefined;
-  // The current server contract uses 3102; 3001 stays for old gateways during rolling deploys.
-  if (businessCode === "3102" || businessCode === "3001") {
+  // 3102/3106 按新契约区分；3001 仅保留旧网关兼容，不将新的 3104 无效票据归为过期。
+  if (isOffPeakTicketExpiredCode(businessCode) || businessCode === "3001") {
     return { kind: "ticketExpired" };
   }
-  // The real queue signal is HTTP 429 (3105 with Retry-After); a bare 429 without business codes queues too.
+  // 排队真实信号 = HTTP 429（3105 带 Retry-After）；无业务码的裸 429 同样按排队处理。
   if (businessCode === "3105" || params.failure.statusCode === 429) {
     return {
       kind: "queued",

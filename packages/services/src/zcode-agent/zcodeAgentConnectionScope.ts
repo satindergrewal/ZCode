@@ -22,6 +22,7 @@ import type {
   ZCodeAgentRuntimePolicy,
   ZCodeAgentWorkspaceTarget,
 } from "./zcodeAgent.js";
+import { isRemoteInputPredictionEnabled } from "./inputPredictionSwitch.js";
 
 export type ZCodeAgentV4ClientMode = "desktop-continuous" | "web-remote-replayable";
 
@@ -35,6 +36,8 @@ export interface ZCodeAgentV4ConnectionContext {
    // delta awareness is a property of the connection, not a per-subscription choice. Absent = legacy consumer.
    */
   workflowRunDeltas?: boolean;
+  pluginDiscoveryUi?: boolean;
+  historyFirst?: boolean;
 }
 
 const TRUSTED_CONNECTION_FIELD = "__zcodeTrustedV4Connection";
@@ -85,6 +88,8 @@ export function readTrustedZCodeAgentV4Connection(
     clientMode: context.clientMode,
     // True only: absent and false both mean legacy consumer; key presence is the downstream signal.
     ...(context.workflowRunDeltas === true ? { workflowRunDeltas: true } : {}),
+    ...(context.pluginDiscoveryUi === true ? { pluginDiscoveryUi: true } : {}),
+    ...(context.historyFirst === true ? { historyFirst: true } : {}),
   };
 }
 
@@ -104,6 +109,8 @@ function withTrustedConnection<T extends object>(
   delete forwarded["subscriberScope"];
   // Trusted bit like clientMode: the UI subscribe path cannot pick its own delta encoding.
   delete forwarded["workflowRunDeltas"];
+  delete forwarded["pluginDiscoveryUi"];
+  delete forwarded["historyFirst"];
   forwarded[TRUSTED_CONNECTION_FIELD] = context;
   return forwarded as T;
 }
@@ -118,6 +125,20 @@ function withTrustedUnsubscribeRoute<T extends object>(
   delete forwarded[TRUSTED_UNSUBSCRIBE_ROUTE_FIELD];
   forwarded[TRUSTED_UNSUBSCRIBE_ROUTE_FIELD] = route;
   return forwarded as T;
+}
+
+/** sendText.source 或 createSession.firstInput.source 是 extension（CLI 契约 conversation-input-source.md §2）。 */
+function carriesExtensionInputSource(envelope: { type: string; payload: unknown }): boolean {
+  const payload =
+    envelope.payload && typeof envelope.payload === "object"
+      ? (envelope.payload as {
+          source?: { kind?: unknown };
+          firstInput?: { source?: { kind?: unknown } } | null;
+        })
+      : undefined;
+  if (envelope.type === "sendText") return payload?.source?.kind === "extension";
+  if (envelope.type === "createSession") return payload?.firstInput?.source?.kind === "extension";
+  return false;
 }
 
 function workspaceKey(target: ZCodeAgentWorkspaceTarget): string {
@@ -218,9 +239,16 @@ function createHello(context: ZCodeAgentV4ConnectionContext): HelloMessage {
       compression: "none",
       workspaceHookReview: true,
       independentPlanState: true,
-      // This host relays workflowRun.* key deltas; clients must see it to echo it in clientHello
-      // (that capabilities schema is .strict(); legacy hosts would fail the handshake otherwise).
+      genUiContext: true,
+      // This host relays `workflowRun.*` key-level deltas; clients must see it to echo it in
+      // clientHello (that capabilities schema is .strict(); legacy hosts would fail the handshake).
       workflowRunDeltas: true,
+      pluginDiscovery: true,
+      historyFirst: true,
+      // 手机远控输入预测：受 Host 开关控制；缺席/false 时手机不得发起 inputPrediction。
+      inputPrediction: isRemoteInputPredictionEnabled(),
+      // 手机任务列表预加载：rowsRange 支持 residency=resident-only（只读热会话）。
+      residentRowsRange: true,
     },
     auth: {},
   };
@@ -253,6 +281,8 @@ export function createZCodeAgentConnectionScope(
   let boundClientId: string | null = null;
   /** Delta declaration from clientHello; trusted relays have none and forward the downstream's. */
   let clientWorkflowRunDeltas = false;
+  let pluginDiscoveryUiSupported = false;
+  let clientHistoryFirst = false;
   let commandQueryWorkspaceKey: string | null = null;
   let currentTransportFlowState: V4ConnectionFlowState = "drained";
   let flowClosed = false;
@@ -271,12 +301,18 @@ export function createZCodeAgentConnectionScope(
         // The delta bit belongs to the downstream end: relays do not consume frames, only forward
         // the downstream clientHello declaration.
         ...(downstream.workflowRunDeltas === true ? { workflowRunDeltas: true } : {}),
+        ...(downstream.pluginDiscoveryUi === true ? { pluginDiscoveryUi: true } : {}),
+        ...(downstream.historyFirst === true ? { historyFirst: true } : {}),
       };
     }
     return {
       connectionId: context.connectionId,
       clientMode: context.clientMode,
       ...(clientWorkflowRunDeltas ? { workflowRunDeltas: true } : {}),
+      ...(role === "terminal-client" && pluginDiscoveryUiSupported
+        ? { pluginDiscoveryUi: true }
+        : {}),
+      ...(clientHistoryFirst ? { historyFirst: true } : {}),
     };
   };
 
@@ -666,6 +702,29 @@ export function createZCodeAgentConnectionScope(
       });
 
   const overrides: Partial<IZCodeAgentService> = {
+    onDynamicSessionLifecycle(params) {
+      return (listener) =>
+        base.onDynamicSessionLifecycle(params)((snapshot) => {
+          if (snapshot.state === "stopping") {
+            const topic = conversationTopic(snapshot.sessionId);
+            const key = workspaceKey(params);
+            // 只清当前 session 的 owner；不能使其他任务或 sessions-index 的订阅失效。
+            for (const entry of owned.values()) {
+              if (workspaceKey(entry.target) === key && entry.topic === topic) forget(entry);
+            }
+            for (const group of [...pendingByOwnership.values()]) {
+              for (const pending of [...group]) {
+                if (workspaceKey(pending.target) !== key || pending.topic !== topic) continue;
+                pending.invalidatedByRuntimeRestart = true;
+                removePendingOwnership(pending);
+                pending.frames.length = 0;
+                pending.stagedBytes = 0;
+              }
+            }
+          }
+          listener(snapshot);
+        });
+    },
     async helloConversationV4() {
       assertOpen();
       helloIssued = true;
@@ -680,6 +739,8 @@ export function createZCodeAgentConnectionScope(
       }
       boundClientId = parsed.clientId;
       clientWorkflowRunDeltas = clientSupportsWorkflowRunDeltas(parsed);
+      pluginDiscoveryUiSupported = parsed.capabilities?.pluginDiscoveryUi === true;
+      clientHistoryFirst = parsed.capabilities?.historyFirst === true;
       handshakeComplete = true;
     },
     async setConnectionFlowStateV4(params) {
@@ -702,6 +763,11 @@ export function createZCodeAgentConnectionScope(
     },
     async sendConversationCommandV4(params) {
       assertOpen();
+      // extension 来源只由扩展网关经 app-control 注入（docs/plugins/extension-host.md §17.8）；app-control 直接调
+      // 基础 agent 服务，不经任何连接作用域。渲染进程、手机与 relay 的命令都从这里进入，带这个来源就是伪造。
+      if (carriesExtensionInputSource(params.envelope)) {
+        throw new Error("fault.command.extensionSourceUntrusted");
+      }
       if (role === "terminal-client") {
         assertReady();
         if (params.envelope.clientId !== boundClientId) {
@@ -888,6 +954,13 @@ export function createZCodeAgentConnectionScope(
         withTrustedConnection(workspaceTarget(params), forwardedConnection(params)),
       );
     },
+    onDynamicPluginUiToolResult() {
+      assertOpen();
+      // 页面创建只属于本地桌面；手机回放和 relay 不拥有原生 guest。
+      if (role !== "terminal-client" || context.clientMode !== "desktop-continuous")
+        return RpcEvent.None;
+      return base.onDynamicPluginUiToolResult();
+    },
     onDynamicCuaPermissionObservation() {
       assertOpen();
       // Permission dialogs are a local desktop side effect; phone replay attachments consume
@@ -915,6 +988,10 @@ export function createZCodeAgentConnectionScope(
       // Resource facts are not session stream; neither desktop continuous nor phone replay subscribes.
       if (disposed || role !== "trusted-host-relay") return RpcEvent.None;
       return base.onDynamicMcpResourceSamples();
+    },
+    onDynamicRemoteConversationTelemetry() {
+      if (disposed || role !== "trusted-host-relay") return RpcEvent.None;
+      return base.onDynamicRemoteConversationTelemetry();
     },
     onDynamicMcpTelemetry() {
       assertOpen();
@@ -1070,3 +1147,6 @@ export function createZCodeAgentConnectionScope(
     },
   };
 }
+
+// Share RPC 复用同一内部 carrier 写入规则，不能复制一套连接身份拼装。
+export { withTrustedConnection as withTrustedZCodeAgentV4Connection };
