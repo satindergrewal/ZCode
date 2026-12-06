@@ -1,0 +1,170 @@
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	132	const PLAN_MODE_GOAL_CONTINUATION_SKIPPED_MESSAGE = "Goal recorded in plan mode; automatic continuation is skipped.";
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	503	// Perf fix: the AI SDK's tool_call already carries the full input in model.streaming;
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	504	// scheduled is only a lifecycle boundary, and re-carrying Write/Edit's large args amplifies them over both stdio and to the renderer.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	528	// The GUI protocol attachment uses kind/localPath/dataBase64, while the core runtime only knows type/path/content.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	529	// Do the semantic conversion at the protocol boundary so the renderer's transport shape never leaks into the agent.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	530	// Display metadata (filename/mimeType/sizeBytes) passes through faithfully at the boundary,
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	531	// so TurnStarted events and v4 userInput rows no longer rely on basename/extension guesses for attachment display.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	567	// video: zero-copy localPath (the agent side reads the file for the size check); web builds an inline data URL from dataBase64.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	674	// The eventStore sequenceNumber is the internal full ledger, including high-frequency model intermediates such as
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	675	// tool_input_delta that the protocol filters out. The ZCode Protocol seq is the UI/replay recovery key and
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	676	// must be renumbered consecutively over the protocol-visible event stream, never exposing the internal sequenceNumber.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	677	// subagent mirror/live-only events with sequenceNumber=0 never entered the parent eventStore; they too must
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	678	// get their own seq by eventId, not share one zero mapping.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1005	// Legacy import versions reused global fixed ids such as msg_import_0/msg_import_1.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1006	// A second imported session's saveMessage upsert would rebind the previous session's messages,
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1007	// keeping the old time_created, ending with crossed messages, inverted order, or empty restores. Before re-importing, clean only
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1008	// the current session's migrated messages, preserving real messages the user went on to write in the imported session.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1044	// History imports do not execute models; when unbound, keep message content and never demand a current selection or fabricate a source.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1083	// The new-share import path reused the legacy model field, referencing a dead variable and losing the unbounded semantics;
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1084	// it now shares the structured-selection contract with plain imports; importing does not require an executable model.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1140	// An imported session is resumed immediately after creation; persist the current identity first so resume cannot degrade to path-only identity.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1270	// If a plain session/create allowed a caller-supplied id it would overwrite the active record in context.sessions,
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1271	// taking over a running session, leaking runtimes, or misrouting later setModel/sendPrompt.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1322	// The app owns default model/reasoning persistence; session/create receives thoughtLevel explicitly.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1323	// Workspace Preferences must be read from persistence: agent-memory-only reads lose the user's last choice across restarts.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1329	// A workspace default thoughtLevel may come from a previous model. When a new session inherits a different model,
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1330	// never force an unsupported tier onto the runtime, or creation throws Unsupported reasoning effort.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1343	// History imports used to write only the legacy snapshot, so the taskId was not a real protocol sessionId and
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1344	// setModel/sendPrompt hit a nonexistent runtime. This writes history into the sessionStore at creation and resumes,
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1345	// making the import a resumable, model-switchable ZCode session from the first moment.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1409	// Keep the original create-failure cause; close is only a best-effort cleanup of the half-initialized runtime.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1427	// * V4 cold subscription used to reuse resumeSession; even with the return value discarded it still built a full legacy
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1428	// * snapshot for large histories. Runtime activation and legacy representation are two jobs; this keeps
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1429	// * the pre-snapshot ordering and side effects, and lets V4 hydrate from its own durable projection.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1454	// Diagnostics: cold recovery reaches here only when the persisted record is missing too; the error text alone cannot be
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1455	// told apart from readSession's "runtime not live", so log both layers' state and the wait duration.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1474	// A V4 history-session cold subscription passes only sessionId; rebuilding the workspace from the directory
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1475	// alone would degrade identity to a path key, missing the workspaceID-isolated
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1476	// provider registry, misjudging available models as unavailable and permanently triggering restoreWarning.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1490	// The model is restored only via the app's one-way migration/current entry; never construct a selection from messages or caller hints first.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1506	// createRecord hardcodes createdAt/updatedAt to Date.now(); resuming an old session
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1507	// makes sessions-index treat it as just-created (with the empty pre-hydration title, the sidebar
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1508	// shows the old session vanished and a "new task just now" appearing). The resume path backfills the store's real times.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1517	// For the first projection seed only: a valid model with empty tier; not a second executable runtime selection.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1565	// After the atomic repair returns false the runtime would still materialize with the old directory/path and run tools
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1566	// in the wrong cwd. Read the original persisted facts; an in-memory path repair on an existing identity must not pose as persisted.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1607	// core resumeFromStore re-reads the database; a NULL identity repair must persist first, not only change the bootstrap memory value.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1636	// Accept only the exact shape built from the current app-server cwd; never fuzzy-search remote: prefixes in arbitrary paths.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1646	// Explicit-id lookup reads persisted identity only, for the Host to repair stale indexes; never activate a runtime to identify a child.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1713	// Diagnostics: hydrate reuses the child-task seed read; when a task index/legacy ACP task leaves a stale id,
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1714	// "persisted record missing" gets wrapped as v4.hydrate; log the call phase, not just the error text.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1809	// No usage store (should not happen): return an empty snapshot instead of throwing, so the UI can render an empty state.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1854	// Task-index resync needs only title/search text/visibility/status; a full single-row history can reach ~15MB and saturate host stdio.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1855	// Build as full first, then trim large payloads, so index-derived fields stay consistent with full at the source.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1860	// * Narrow read of V4 cold-recovery usage: reuses the legacy snapshot's metering without mapping the full protocol snapshot.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1921	// Compatibility guard: legacy replayable streams have no unsubscribe RPC. Record only real subscribes,
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1922	// not the deliveryKind that session/read writes, or ordinary reads block resident reclamation forever.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1945	// The legacy input path must keep subagents read-only too; never bypass V4 user-input admission.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1987	// Legacy attachment payloads also pin this selection via the same canonical intent, without touching the Session first. This only borrows the
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	1988	// shared metadata builder (not a V4 ACK/replay entry); without V4 admission the seq keeps its existing 0.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2031	// Background-turn failures surface through state/event streams; this backstop prevents unhandled rejections in the protocol process.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2033	// session/send is only the "submit user input" protocol request; it must not synchronously await the whole model generation.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2034	// Waiting for the first token or the whole turn would trip the host timeout beyond 30s and block later session/resume, list, etc.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2035	// ACK immediately on input; the background turn reports progress via session event/state.updated.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2070	// The real compact model request runs in the background, but Stop still interrupts via record.activeAbortController.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2071	// Without registering the controller, the in-flight compact model request runs to natural completion.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2080	// Background-compact failures surface through the compact timeline/state.updated; this backstop prevents unhandled rejections.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2150	// /goal writes goal state, not a plain prompt; aside from pause, running it mid-turn would bypass the frontend queue and pollute the current turn.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2151	// pause is the control-plane command for the user stopping the active goal; it must be able to interrupt the current assistant turn or verifier.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2192	// pause is a state-control action; the UI already reflects the result via the goal panel and runtime settlement.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2193	// Returning "Goal paused Objective..." renders a meaningless assistant bubble that repeats the goal body.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2277	// * Only the child record is registered after the core copy. The V4 running fork reuses this host lifecycle
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2278	// * but never enters forkSession's active-turn guard/workspace fork; runtimeConfig can be pinned at the fork point.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2307	// Copying history is allowed with an unbound parent too; never pick a default model or resolve an empty string just because of the fork.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2320	// A fork branches the parent's live state; copying messages alone would restore the new record from workspace defaults,
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2321	// so the post-fork model/mode would be overwritten by the newest defaults. Inherit the parent's settings explicitly before resume.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2429	// Idle-dispatch turn same-shape backstop marker, for offpeak-port to reject recursive OffPeakCreate.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2460	// admission is not the end of the turn. Early cleanup loses automation attribution and the Stop controller;
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2461	// the ACK was already returned by session/send; background releases this turn's resources on real completion only.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2578	// Background goal-continuation failures surface via state/event streams; this backstop prevents unhandled rejections.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2608	// Release the active lock as soon as the continuation itself ends; snapshot/command discovery is broadcast afterwards,
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2609	// and holding the lock longer would misjudge consecutive /goal commands as an existing active turn.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2698	// A background bash cancel is a runtime-state change, not a normal prompt terminal.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2699	// Emit state.updated immediately so desktop continuous and phone replayable each refresh their projection at their own snapshot boundary.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2709	// Full session-config commands must not lose reasoning through identity strings; the shared setter validates/saves atomically.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2744	// Connection switches and first sends across devices can race. session/promotion... placeholder
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2745	// the conditional close must decide atomically on the agent record, never on the renderer's stale snapshot.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2749	// On session close, abort still-running plugin UI tool calls; the registry keeps no orphans.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2751	// App-provided tools: end every pending page call of this session and drop the registrations.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2753	// Drop all of this session's resource subscriptions (a uri unsubscribes from the server only at refcount zero).
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2975	// * Pure-configuration event set: they change only the session selection (model/collaboration mode), not user-message activity.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2976	// * These events do not bump record.updatedAt (= sessions-index lastActivityAt),
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2977	// * so config ops never drive the sidebar to reorder by activity time.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2978	// * - ModelSelected / SessionModeChanged: pure config changes (model/mode switches).
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2979	// * - SessionTitleUpdated: the title is session metadata; cold recovery re-emits title events for the v4 projection,
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2980	// *   which must not present history tasks as just-active and float them to the top.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2981	// * - SessionResumed: opening/resuming is a read, not activity. The cold-recovery path just backfilled
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2982	// *   record.updatedAt from the store's real time (see the resumeSession op note);
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2983	// *   if a resume event then stamped Date.now() over it, opening/refreshing a task would float it to the top and reorder the whole list.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2984	// * - WorkspaceHookAdmissionUpdated: cold recovery re-evaluates workspace hook admission, not user activity;
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2985	// *   missing it from the set, a post-SessionResumed admission event would show history tasks as "just now".
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2986	// * - HookRun*: hook lifecycle is an internal turn/session execution detail; a normal turn already has message/tool
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	2987	// *   activity events maintaining time; a cold-recovery SessionStart hook must not manufacture user activity by itself.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3005	// * record.persistence is the protocol-side mirror of the runtime's session-persisted fact: deferred = draft (not in session/list,
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3006	// * not in sessions-index, reclaimable by a conditional close with expectedPersistence="deferred"). The first-send path promotes eagerly at
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3007	// * accepted time (the close race needs an atomic check, see startPromptTurn / admission), but ANY path that persists via the runtime for the first time
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3008	// * must move the session out of draft. A hub-started session is rowed by the runtime via a controlOnly
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3009	// * kickoff turn: no first send, record stays deferred, sessions-index treats it as draft and skips it, and it never appears in the sidebar.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3010	// * So align once with runtime truth at the single ingress of the event stream: after persisting, the runtime emits at least one event
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3011	// * (SessionTitleUpdated first_input), and the ingest right after pushes the session into sessions-index.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3012	// * A test-stub runtime may lack the method (as never); absence means no alignment.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3027	// The desktop v4 main line has no legacy session/event deliveryKind subscription; the top notice must not
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3028	// keep depending on that legacy gate. Send only content-less lifecycle metadata, parallel to the v4 projection, never blocking it.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3033	// This notify used to log only on throw; success was silent, so "the agent never sent" and
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3034	// "sent but silently dropped host-side" were indistinguishable. The CLI's own jsonl logs debug level, enough to close the loop at the source.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3055	// A subagent runtime reuses the parent runtime's external event sink, but raw child events
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3056	// still belong to the child session. Ingesting unconditionally under the parent record id would leave the child topic
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3057	// frozen once opened and could wrongly bump the parent task's activity time. Route by the event's own sessionId
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3058	// and return; parent mirror events carry the parent sessionId and continue through the existing path below.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3071	// Recovery candidates serve the initial UI only; once a user's new choice lands, a later clear must not revive them.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3078	// The debug bypass does not depend on chat subscription; place it before the deliveryKind check so diagnostics survive legacy unsubscribes.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3080	// v4 channel: authoritative events feed the v4 projection/publishers unconditionally. v4 subscription does not depend on the legacy
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3081	// deliveryKind subscription state; the gateway paces frames per subscriber profile.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3127	// Perf fix: providers split Write/Edit inputs and reasoning/text outputs into many tiny deltas.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3128	// Merge adjacent diffs at the protocol boundary under a deterministic byte budget; the renderer still appends per delta without waking per packet.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3129	// Text feel uses SessionEvent.timestamp for low-frequency flush; never a live setTimeout, or replay cannot reproduce the boundaries.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3287	// Must apply before the session runtime can raise its first ask; close waits for an in-flight snooze persistence.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3360	// automation-port needs this session's live model/mode/thought; the record is built after the app.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3361	// Lazy-bind through a mutable holder: by the time CronCreate calls create() mid-turn, the record exists.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3372	// Dynamic-workflow gradual-rollout gate (docs/dynamic-workflow/launch.md, "Gray release" / "On demand: activation"):
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3373	// same reading as offPeakPort: this create/resume's args win; on absence, the workspace-level verdict the Host synced into the process.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3374	// The value and the "must be explicit boolean" rationale live in resolveDynamicWorkflowRuntimeGate.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3384	// Fix rationale: the protocol-side tool allow/deny lists are a session-level security boundary and belong in runtimeConfig,
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3385	// never only prompt-text constraints, or builtin and dynamic MCP tools could still escape the call surface.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3393	// The desktop-continuous session/create has the UI resolve enabled MCP from ~/.zcode/.agents first,
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3394	// but the protocol app-server itself never reads the UI/main-side MCP store; createRecord did not inject
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3395	// params.mcpServers into runtimeConfig, so logs showed runtimeHasMcpConfig=false and tools never started.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3396	// MCP is startup-time configuration: write runtimeConfig.mcp once at the session create/resume boundary.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3398	// Previously only the TUI path (tui-prompt-handler) injected titleGeneration;
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3399	// sessions created by the ZCode Protocol app-server (desktop/web/mobile) got none, so
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3400	// shouldAttemptSessionTitleGeneration's `if (!config.titleGeneration) return false`
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3401	// always hit, title generation never fired, and sidebar titles stuck at the first_input user query.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3402	// Enable a default here; whether to generate is still gated by runtime on parent/taskType/turnNumber.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3403	// Automation execution sessions explicitly disable renaming, so answers cannot overwrite the original user-query title.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3406	// Identity isolation is separate from path execution: core writes only identity into session.workspace_id,
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3407	// while workingDirectory stays the real path on the remote machine; local workspace stays undefined.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3410	// The ZCode Protocol app-server used to inject no awaitable interaction broker,
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3411	// so core's permission / AskUserQuestion fell back to deny-by-default and the UI never saw a blocking request.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3412	// Blocking interactions become server-to-client JSON-RPC requests; the app releases the runtime via the response.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3445	// The protocol server is a trusted desktop/web/mobile host; the rollout toggle is injected explicitly here,
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3446	// never read from workspace/project config or env; removing the field rolls back to the hard block.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3500	// Root cause: remote sessions (SSH/WSL/Docker) still got automationPort, registering the Cron tool remotely;
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3501	// a remote workspace has no reliable local scheduler trigger boundary, so disable it uniformly at session init,
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3502	// never relying only on UI or prompt-text constraints.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3672	// Under SSH the latency concentrates in the session snapshot, but legacy logs hold only the total.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3673	// Past the threshold, log each sub-stage to separate sqlite waits, message reads, and projection builds.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3696	// goal is durable business state of session_target; never swallow a snapshot-restore failure,
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3697	// or the UI believes a history session has no goal. Keep the runtime projection and log at the protocol layer.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3936	// core records an unavailable event for unworkable rewinds, and such events carry no createdMessageId.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3937	// They are not a new active-branch start; the protocol projection must not trim messages with them, or consecutive edits empty the visible messages.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3980	// The success receipt of the internal /rewind conversation <messageId> can be projected as
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	3981	// assistant text by legacy events. It is only a control-command ACK for edit/retry; never render it to the user on refresh or recovery.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	4007	// After consecutive rewinds, the ledger's target prefix no longer equals the active branch prefix.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	4008	// Prefer the keptMessageIDs the runtime saved at rewind time, or the old branch revives in snapshot/readMessages.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	4041	// The persisted ledger of a conversation rewind keeps rolled-back branches.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	4042	// UI snapshot/readMessages must project the active branch, or after an edit-resend both the misedited original and the new message appear.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	4054	// Protocol cold recovery creates the runtime from session.path; clean legacy identity/cwd cross-contamination before materializing.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	4084	// The provider registry may drop the current model mid-turn. Never rewrite in-flight requests; once turn/compact/
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	4085	// goal continuation releases the active lock, they pass through this safety boundary and complete the same agent fallback immediately,
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts	4086	// without waiting for the user's next send and without handing the fallback duty back to the renderer.

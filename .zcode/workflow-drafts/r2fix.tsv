@@ -1,0 +1,5 @@
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1914	* word for word; ensureResumably single-flights per session and shares one activation with concurrent subscribes.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1921	* the double write scrambles the sequence ledger and the transcript freezes (symptom: the live view stuck at "working for xx s").
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	2263	// renderer-reported artifact/path. Markdown is model-controlled text, so the URI authority
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	2799	// subscribe's snapshot; flushIndex is a natural no-op with no subscribers.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	3225	// handling only seq regressions would leave resume and later TurnStarted waiting forever for an uncoverable old gap.

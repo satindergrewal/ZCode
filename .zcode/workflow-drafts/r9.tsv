@@ -1,0 +1,192 @@
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-progress-payload.ts	2	// RunEvent -> session event payload (bounding + derived fields)
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-progress-payload.ts	4	// Split from dynamic-workflow-run-launch.ts (max-lines gate): the launcher emits events, cold replay mints payloads; both roads pass
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-progress-payload.ts	5	// through this one function, so payloads are byte-identical on both sides (apps/zcode-cli/packages/dynamic-workflow/docs/
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-progress-payload.ts	6	// execution-engine.md, "Events"). Pure function: no journal, no runtime.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-progress-payload.ts	18	// * RunEvent -> protocol-event mapping (THIS COMMENT IS THE CONTRACT): type is the event discriminant, payload the same
+apps zcode-cli/packages/bootstrap/src app/dynamic-workflow-run-progress-payload.ts	19	// * event object minus type, bounded via {@link boundDynamicWorkflowRunEventPayload}.
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-progress-payload.ts	20	// * Field names deliberately unreshaped -- the reader (detail page event log) interprets payload per event kind, and the engine's vocabulary is that schema.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	25	// * (executing is not an observable event; compaction is never emitted in v1.) Two more are emitted by the DRIVER
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	26	// * over the same two tracks: escalation-raised / escalation-resolved (workflow-driver.ts's escalation bridge).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	46	// * Derived fields live OUTSIDE the payload on purpose: the payload must stay "what the engine emitted" verbatim, or the event log
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	47	// * displays our加工. Each field alone is not an observable fact, but without them downstream would re-create a contract:
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	49	// *   - actorSessionId: Boundary C events carry no session id (the driver mints it). Having the
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	50	// *     renderer compose it from (runId, actorRef) copies the sanitize contract into the UI layer; call
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	51	// *     the SAME minting function here and the two sides cannot drift (test-pinned equal). EVERY event naming a subagent gets it
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	52	// *     (see {@link actorSessionRefOf}): actor-created, plus the repeat-birth-fact ask node-dispatched
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	53	// *     and cache-hit node-settled -- the read side pulls a dispatching instance plus its subagent into the bounded
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	54	// *     table, and points the subagent's sessionId back at this run's session via these two; that id can come only from here.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	55	// *   (A second derived field once existed, spentTokens: legacy budget-updated carried only the remainder. usage-updated
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	56	// *   now carries the spent total itself, produced in the same synchronous step as dwf_run.spent_tokens; derivation retired.)
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	68	//   * The process default concurrency D at payload-minting time (key predates the "default concurrency" concept, kept for old clients); derived on
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	69	//   * run-started and run-caps-changed (docs/dynamic-workflow/concurrency.md
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	72	//   * Engine events carry only its own caps.maxConcurrency; "is this number worth displaying" compares against the default --
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	73	//   * a host fact (machine cores) the engine neither sees nor should. The projection records this run's own bound when caps.maxConcurrency !=
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	74	//   * concurrencyCeiling (higher or lower), and the UI concurrency chip takes
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	75	//   * min(shared cap, run bound).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	77	//   * An in-place retune's run-caps-changed carries the NEW caps; same criterion: != default writes the bound,
+Apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-progress-payload.ts	78	//   * == default clears it (lift this run's own bound). Both events must therefore receive the same default -- this one.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	82	//   * This run's subagent model (canonical picker string); derived on run-started, present ONLY if set.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	83	//   * Unlike concurrencyCeiling it compares against no default:
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	84	//   * the engine does not know the concept at all (the model surface is host-side), so absent = subagents on the session model.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	85	//   * Cold replay emits the same key from the same run-launched; payloads byte-identical.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	89	//   * Model bindings the script names (name -> canonical string); used on actor-created (derived model) and ask
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	90	//   * node-dispatched (derived actorModel): when the persona names a model, the subagent's canonical string
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	91	//   * (docs/dynamic-workflow/presentation.md, "Reduction"). Like
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	92	//   * subagentModel: the engine records names only, never resolutions; the mapping is a host fact.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	96	//   * A hole's type-argument source (site id -> Verdict); derives type on hole-reached only
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	97	//   * (docs/execution-engine.md, "Holes"). Engine events lack it -- types are compile-time facts, the engine knows site ids only;
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	98	//   * readers (notification emitter, timeline type badge) must read it at arrival. Lookup miss = no fill; the UI falls back to the
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	99	//   * payload's holes[].type.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	103	//   * The stamp set when this event persisted (epoch ms); derives reachedAt on hole-reached. Live reads
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	104	//   * timeCreated of the just-appended event from the sequence-capture layer; cold replay has StoredEvent.timeCreated
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	105	//   * -- the same number on both sides, payloads byte-identical. Absent (legacy journal without the column) = no fill.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	129	// run-settled carries one extra bit, resumable:
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	130	// the resume gate's predicate exists only in the CLI; projection and UI carry the bit, never re-derive from status.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	131	// Predicate = stopped AND NOT superseded; cold replay gives orphan-converged
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	132	// rows the same key -- two roads, one predicate (isResumableSettlement). stopReason/supersededBy pass through on the payload.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	133	// run-started adds resumedFrom: engine events lack it (the engine reads no lineage), but the card must draw that edge.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	134	// The same seam adds concurrencyCeiling (= default concurrency): the engine emits its own caps only, and "is this bound
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	135	// the default" compares against the host's (field docs above). Independent of each other; each absent when not derivable.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	136	// run-caps-changed rides the SAME seam and default: after an in-place retune the read side needs it to decide write-or-clear for the new bound,
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	137	// else the event is two numbers without a scale.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	171	// The third derived field (apps/zcode-cli/packages/dynamic-workflow/docs/execution-engine.md, "Token telemetry for subagents"): the telemetry fact layer only on these two events
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	181	// * Adds the subagent's canonical model string: actor-created writes model; the repeat-birth ask node-dispatched writes
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	182	// * actorModel (the read side builds the dispatched subagent, model included, from it). Present only when the persona names a model AND this
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	183	// * run's binding table knows it; on miss (only an assertion bypassing 9010 can) no fill -- session creation will say so with a DriverError;
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	184	// * never guess on its behalf.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	197	// * hole-reached gains two host-derived fields (docs/execution-engine.md, "Holes"; key names pinned by shared's
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	198	// * v4 reducer): type, the hole's type-argument source; reachedAt, the arrival instant. Each absent when not derivable.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	215	// * Three events: actor-created (the subagent's birth) plus the two repeat-birth-fact ask events carrying actor
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	216	// * (apps/zcode-cli/packages/dynamic-workflow/docs/execution-engine.md, "Events") -- dispatch, and
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	217	// * cache-hit settlement. When the latter's answer was read from a predecessor the payload carries sourceSessionId and the read side prefers it; this fills
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	218	// * this run's own, so once an answer was produced in-run the read side points here (docs/dynamic-workflow/presentation.md,
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	219	// * "Reduction"). world-read dispatch/settlement carry no actor, no fill -- no transcript to open; a live
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-progress-payload.ts	220	// * settlement is no birth event and carries no actor; no fill either.
+apps/zcode-cli/packages/core/src/runtime/methods/subagent.ts	1	/* eslint-disable max-lines -- subagent runtime wiring ties child runtime, tool pool, permissions, MCP and the activity watchdog together; splitting needs its own migration. */
+apps/zcode-cli/packages/core/src/runtime/methods/subagent.ts	114	// A Core Server override outranks persisted profiles and parent-model inheritance, but is still just a standard Selection.
+apps/zcode-cli/packages/core/src/runtime/methods/subagent.ts	145	// An empty agent prompt is not a semantic segment; hard-joining \n\n would leak the missing
+apps/zcode-cli/packages/core/src/runtime/methods/subagent.ts	146	// segment boundary into persistent Memory's head. Compose non-empty bodies only; block edges are the builder's job.
+apps/zcode-cli/packages/core/src/runtime/methods/subagent.ts	212	// Outward interaction ports (permission broker + provider runtime headers): one derivation shared with dwf actors and legacy
+apps/zcode-cli/packages/core/src/runtime/methods/subagent.ts	213	// workflow children; routing identity lands on this runtime's session.
+apps/zcode-cli/packages/core/src/runtime/methods/subagent.ts	233	// Browser Use: the subagent shares tabs with the conversation (tabOwner: "parent") so the user sees its tabs in the panel
+apps/zcode-cli/packages/core/src/runtime/methods/subagent.ts	234	// and it sees the conversation's; workspace/clientMode register back through forChildSession for parent-side resolution.
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	235	// Subagent end only deregisters, never closes tabs. Without forChildSession (CLI headless) fall back to the child session's own scope.
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	257	// The legacy plan enum lacks the base permission; inherit the full state post-split so the constructor cannot fall back to build.
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	260	// Model choice reaches beyond request.model: MCS, builtin search and token/media budgets pre-shape inside the
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	261	// child runtime by default model. A synchronous child must point its whole execution
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	262	// config at the parent turn's snapshot; the runner may not background it, and the provider registry is cleaned in the parent turn's
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	263	// finally, so the snapshot never becomes restorable session config.
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	267	// The execution model reaches Context only via the child Active Model; envInfo keeps no second copy of model facts.
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	269	// Explore child runtimes never inherited the main session's streaming config: Protocol desktop defaults
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	270	// modelStreaming on, yet child requests fell back to generateText. Some OpenAI-compatible endpoints return SSE data: frames on
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	271	// non-streaming too, which generateText parses as plain JSON and reports
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	272	// Invalid JSON response; inheriting the parent config puts the child on the same streamText semantics as the main line.
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	277	// The child reuses only the parent runtime's resolved instructions snapshot; Project Context is not inherited.
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	287	// The dynamic-workflow rollout gate must inherit structurally:
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	288	// parent off + child on turns the Agent tool into a rollout-bypass backdoor. The default path (child inherits the parent registry's
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	289	// visible tool names) suffices, but a CUSTOM agent profile writing explicit
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	290	// allowedTools: ["CreateWorkflow"] skips that intersection; this is the only remaining gate.
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	292	// launch.md "On demand: activation", Children: a subagent inherits the parent's CURRENT tool surface --
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	293	// parent unactivated -> child on-demand too (no /workflow entry in the child session; effectively no workflow tools);
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	294	// parent activated -> child born registered.
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	298	// Fix rationale: the default subagent moved from Explore to general-purpose.
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	299	// The toolset must not key off DEFAULT_SUBAGENT_TYPE, or the default general agent would downgrade to the read-only search toolset.
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	314	// A foreground child's lifetime is awaited by the parent Agent tool: real parent/child spans. A background child
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	315	// may outlive the parent Tool/Turn: keep causality as an independent Trace via Link.
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	319	// The child runtime inherits the parent's model-request admission port: the subagent's request providers are equally visible and
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	320	// must feed governor signals like the parent (parent observer -> child observer).
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	324	// The child runtime still uses request.sessionId for event persistence and trace filing; blocking interactions
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	325	// (permission / AskUserQuestion / provider runtime headers) route to the parent session --
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	326	// the desktop UI only knows the parent task's sessionId. Derivation converges in deriveChildClientPorts;
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	327	// dwf actors and legacy workflow children share the road.
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	339	// Explore uses its own read-only permission config; general-purpose and custom agents inherit the parent permission service.
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	346	// Explore child runtimes expose WebFetch but never inherited the main runtime's
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	347	// HTTP client port, so the tool threw a config error before any request instead of a network failure.
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	359	// Child events already persist under childSessionId, but the legacy path mirrored only a few tool
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	360	// events to the parent sink: subscribing to the child topic yielded only opening-time hydration, no live updates. Raw child events merely
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	361	// notify the parent runtime's external sinks without re-appending, so nothing double-persists; bootstrap routes
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	362	// by event.sessionId into the child publisher.
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	381	// The parent mirror keeps its semantics: the parent sees subagent summaries/tool activity only; raw child
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	382	// bodies never pollute the parent timeline.
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	400	// Terminal resume restores existing history only; a pre-model-init failure must not become an empty session creation.
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	417	// Recovery imports history only; the profile-chosen model stays the execution authority and updates the cold-recovery selection record.
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	423	// The parent used to publish SubagentSpawned before the child's first executeTurn persisted.
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	424	// Concurrent derivation would read the catalog one child short in between; persistence is now the pre-publish gate.
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	434	// Same-model resumes do not re-insert the divider; config changes reuse the existing event and transcript record.
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	456	// A child Runtime's first input comes from the parent Agent, not a real user; keep the source fact so the
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	457	// Subagent Turn is not misclassified as user in Trace and success-rate reports.
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	506	// Keep Selection's explicit-intent sparse shape; comparing it with Active Model's full effective
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	507	// options would fail reuse on defaults and make the child re-interpret the mutable Registry.
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	577	// Child MCP must use the same descriptors as the parent's startup snapshot,
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	578	// never re-derived from another registry view.
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	615	// The child control channel is not bound by profile tool lists; the global toolDisallowlist still applies at the runtime registration boundary.
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	650	// The child owns no connection lifecycle; reuse the startup snapshot the parent constructor built.
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	897	// The visible-skills list shows plugin skills as qualified names and states bare aliases also load.
+apps zcode-cli/packages/core/src/runtime/methods/subagent.ts	898	// When the child calls by bare alias, bind back to the filtered metadata first, so the parent does not load a global same-name skill.
+apps/zcode-cli/packages/core/src/runtime/methods/steering.ts	71	// Attachment input may have no body; the legacy check looked at input only, so accepted attachments could never enter the authoritative queue.
+apps/zcode-cli/packages/core/src/runtime/methods/steering.ts	451	// pendingInputs holds both the future queue and the current-turn guide; checking only the
+apps/zcode-cli/packages/core/src/runtime/methods/steering.ts	452	// array head let earlier queued messages block later explicit guides forever. delivery is the consumption lane;
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	453	// keep admission FIFO inside the guide subsequence only; plain queue stays put for outer promotion.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	480	// * When the current product turn is stopped/interrupted, or a FIFO barrier blocks safe inlining, re-route unconsumed
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	481	// * guides into the plain queue in place. Consumable text-only guides keep running in the current active turn.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	574	// Deleting only the in-memory queue/events leaves admitted durable session_input rows.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	575	// After LRU eviction commands/queries degrade to unknown, and a CLI restart would misreport a user's own deletion as
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	576	// inputDiscardedOnRestart. Write the cancelled terminal first; never let the UI queue vanish before it.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	607	// rebuildProjection has an await above; recheck before taking the lock so both ends cannot read unclaimed at once.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	671	// On event-write failure the reservation must hold; never let the second end execute twice.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	679	// * (v4 per-item queue op): remove one entry by id from the active turn's pendingInputs,
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	680	// * emitting TurnSteerDiscarded([id]). The v4 ProductProjection consumes it and drops the queue row.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	681	// * Legacy queues were renderer-local with no per-item op; v4 queue lives in the CLI projection, hence this native ability.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	682	// * Returns whether removed (id miss / no active turn -> false).
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	701	// held fallback (stop/completion keeps the queue as held): held items exist only in the
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	702	// event log/projection (the active turn ended); locate via projection then emit TurnSteerDiscarded.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	739	// * Drop a held item by id (the executor of heldQueueDisposition=clearQueueAndSend):
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	740	// * the active turn's in-memory pendingInputs dies with the turn; held queues' authority is the event log --
+apps zcode-cli/packages core/src/runtime/methods/steering.ts	741	// * after the projection confirms not drained/discarded, emit TurnSteerDiscarded(user_removed).
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	783	// * Clear all queued input (executor of clearQueueAndSend):
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	784	// * first lift the active turn's in-memory items (no later roundtrip drain), then sweep held leftovers via the projection.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	785	// * Returns the discarded count.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	845	// * (v4 per-item edit): replace a queued input's text by id, re-emitting TurnSteerQueued (same id).
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	846	// * The v4 reducer's onTurnSteerQueued updates in place (position kept). Miss / no active turn -> false.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	859	// held fallback: held items live only in the event log/projection; locate via projection and
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	860	// re-emit the same-id TurnSteerQueued (the v4 reducer updates in place, keeping position).
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	891	// After a body edit the canonical text must update too, or structured-quote restore shows the old body.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	922	// * (v4 reorder): move pendingInputId before beforePendingInputId (null = to the tail),
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	923	// * emitting TurnSteerReordered(new order). The v4 reducer reorders queue rows. Miss -> false.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	937	// held fallback: reorder on the projection then emit TurnSteerReordered (the v4 reducer reorders).
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	985	// Target anchor gone -> fall back to the tail; never drop the item.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	991	// Reordering the array without intent.queuePosition keeps the live queue right but
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	992	// writes the admission-time position back post-drain, forking cold/hot projection facts.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1018	// * (v4 setAutoDrain): flip the queue autoDrain grant bit (session-level, independent of the active turn).
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1019	// * Appends QueueAutoDrainChanged for the v4 projection; the held derivation (completed+queue>0+autoDrain=false
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1020	// * -> choice routing) and later heldQueueDisposition commands close the send semantics.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1029	// false->true means the user resumes a paused queue. Legacy paused items exist only in the event projection, not in the new
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1030	// activeTurn.pendingInputs; during resume the CLI outer layer promotes item by item under full-projection FIFO.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1036	// The grant bit enters both the runtime (drain gate) and the event log (the projection's paused-queue derivation).
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1047	/** Once the CLI projection confirms the queue is empty, allow core to consume guides at later tool-batch boundaries again. */
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1053	// * (v4 setFollowupMode): flip the followup routing mode (session-level).
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1054	// * Appends FollowupModeChanged for the v4 projection; while running, computeInputRouting chooses between
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1055	// * enqueue (queue) and guide by it.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1074	// * (v4 switchModelConfig): append a ModelSelected event for the projection after a selection change.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1075	// * The v4 reducer's onModelSelected updates config provider/model/thought and the effective context window,
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1076	// * and (mid-run) emits the modelChange marker. The actual provider-client switch is app.setModel's job;
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1077	// * this writes the post-switch full model-capability tuple into the same event.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1096	// A model-switch event must read the window from the Active Model created here, never copy the Runtime Config.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1102	// previousModelSelection=null is the explicit empty-to-X model boundary; truthiness checks would lose it.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1121	// * (v4 switchCollaborationMode): append SessionModeChanged after a command-surface mode switch.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1122	// * app.setMode only updates runtime config + persisted preference, no event (session-mode-port's
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1123	// * enterPlanMode/exitPlanMode cover the plan tool path only); the v4 projection's config.mode update relies on this backfill.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1158	// Guide dequeue removes in-memory first, event second; during full consumption never capture the authorized target from a stale projection.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1174	// A queue head already reserved by sendQueuedNow only its reservation owner may promote; plain roundtrip drain
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1175	// must pause, or during a stop barrier the same input gets consumed by the current turn twice.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1177	// Plain queue promotion belongs to bootstrap after session-ready + goal gate; the runtime's inline drain
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1178	// takes the earliest guide-subsequence item -- the future queue must neither jump it nor block the current turn's guide.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1182	// A steer is the new real user query. The post-drain model request must switch to that queryId;
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1183	// keeping the original turn query would attribute later tool requests to the previous user message.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1206	// Delivery semantics default to queue (queued consumption = own turn); guide is explicitly tagged by the v4 command surface
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1207	// via inputRouting. Persist to metadata so cold recovery restores the same split.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1218	// Pin the new marker only on real guide consumption without attachments; approval feedback keeps the legacy contract.
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1349	// (queues do not survive restart): first sweep the ledger's leftover admitted -- the event log is
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1350	// in-memory; after a crash the projection has nothing and the ledger is the only trace (background wake included: background
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1351	// children die with the CLI restart, their unconsumed notices unrecoverable). Keep the trace (discarded/session_resumed)
+apps zcode-cli/packages/core/src/runtime/methods/steering.ts	1352	// non-silent, so user/diagnostics can ask where this input went.

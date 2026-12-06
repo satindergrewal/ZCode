@@ -1,0 +1,132 @@
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-observation.ts	4	// Synthesis rules for snapshot/list/detail. Split out of dynamic-workflow-run-service.ts: the service file carries entries and gates,
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-observation.ts	5	// this file carries the pure synthesis rules of "registry + journal -> outward read surface" (no IO, no state).
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-observation.ts	45	// * Artifact merging lives in dynamic-workflow-run-artifact-projection.ts (this file sits at oxlint's 400-line cap).
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-observation.ts	46	// * Re-export as-is instead of fixing imports at four call sites: they want "the observation surface", and this split was a line-count
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-observation.ts	47	// * constraint, not a boundary change; turning it into a cross-module rename would point git blame at an intent-free commit.
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-observation.ts	71	//   * This run's live control surface (docs/dynamic-workflow/concurrency.md, "The control path"). Parallel to
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-observation.ts	72	//   * {@link controller}, not merged: that one is the only channel for "stop this run", this one for "change one
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-observation.ts	73	//   * setting of this run"; their recipients (harness signal vs engine and seat gates) differ too.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-observation.ts	75	//   * All three entry-creation paths build one (submit / amend / resume); launch wires its two ends. Entry present but handle's
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-observation.ts	76	//   * setMaxConcurrency returning false means "the settled between those two steps" -- retuneConcurrency
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-observation.ts	77	//   * returns not_live on that.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-observation.ts	92	//   * The model binding table the run's script names (in-memory copy of modelBindings on the run-launched
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-observation.ts	93	//   * event; docs/dynamic-workflow/launch.md, "Models the script names"). Same rule per-entry as {@link subagentModel}:
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-observation.ts	94	//   * all three creation paths set it, immutable afterwards, entry present -> read the entry. Absent = the script named no model.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-observation.ts	98	//   * This run's script file (in-memory copy of the absolute path on the run-launched event). Same per-entry rule as {@link subagentModel}:
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-observation.ts	99	//   * all three creation paths set it (submit/amend use the given one, resume copies it once from the event header),
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-observation.ts	100	//   * fixed for the entry's lifetime, so the copy and the event cannot diverge. Absent = this run has no file.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-observation.ts	106	//   * The blank-facts table of the CURRENTLY effective script (docs/execution-engine.md, "Holes"): the snapshot's type/line and
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-observation.ts	107	//   * the progress payload's type read it. All three creation paths set it from compile artifacts; one fill swaps in the effective script's table,
+apps zcode-cli/packages/bootstrap/src app/dynamic-workflow-run-observation.ts	108	//   * through which nested in-function holes appear. Swapped together with scriptText; both must describe the same script.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-observation.ts	112	//   * The currently effective phase table (holes placeholder by name): submit/amend copy the declarer's table, resume reads it back,
+apps zcode-cli/packages/bootstrap/src app/dynamic-workflow-run-observation.ts	113	//   * and after fill it becomes the effective script's table (the same one the engine records on hole-filled). The snapshot's before/after reads it.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-observation.ts	123	//   * The session-quiet probe handed over by this run's driver (workflow-driver-quiescence.ts). The driver
+apps zcode-cli/packages/bootstrap/src app/dynamic-workflow-run-observation.ts	124	//   * backfills it at construction, so a fresh entry lacks it -- in that gap the run has not built one actor session; asking it is meaningless.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-observation.ts	126	//   The only reader is amend: after superseding an in-flight predecessor it must confirm those sessions finished writing
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	127	//   before continuing the unfinished ask (inFlight). The probe's owner is this entry -- one per run, born and dying with the driver,
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	128	//   never a process-level registry.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-observation.ts	144	// A run's terminal states (pending/running excluded).
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-observation.ts	145	// This is the SINGLE authority on "what counts terminal": journal-side SQL only pre-filters for index friendliness; before converging, check
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	146	// against this set again, so a future non-terminal state means one edit here.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-observation.ts	160	// defaultConcurrency likewise comes from the caller (reading it probes core count = IO): absent = "no default verdict this read".
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	170	//   * holes (docs/execution-engine.md, "The run snapshot"), projected by the caller under the same rule as pendingQuestions
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	171	//   * (waiting must read the engine's stall table, live state beyond IO); empty = whole field absent.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-observation.ts	179	// The single implementation of status synthesis (see {@link synthesizeRunStatus}). The snapshot vocabulary has no pending,
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	180	// so it folds at the last step: runStatusToTaskStatus reports pending and running both as running --
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	181	// exactly the existing "in the registry == running" behavior (without it, a just-submitted run's first poll reads lost).
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	186	// reports / artifacts / elapsed are read only on terminal: their only consumers are the terminal notification and terminal TaskOutput,
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	187	// while snapshots get polled repeatedly by the background tracker; reading them in flight has no reader, only cost.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-observation.ts	190	// Elapsed for the lineage (docs/dynamic-workflow/transcript-and-notifications.md, "How long it took").
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	193	// Real terminal word + stop reason + structured failure (apps/zcode-cli/packages/dynamic-workflow/docs/execution-engine.md): the snapshot base's
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	194	// status is the background task tracker's generic vocabulary (stopped -> cancelled, errored -> failed); the notification
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	195	// can only tell the truth through these three fields. Absent before terminal (no ending to tell yet).
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	214	// In-memory copy wins over journal, same rule as every gap field above: in the few microtasks between submit -> createRun
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	215	// the row does not exist yet, and AmendWorkflow's resolveInput reads this snapshot exactly then.
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	220	// Subagent model: entry present -> read the entry (all three creation paths set it, see RunRegistryEntry.subagentModel);
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	221	// only a cold row -- no entry in this process -- scans event headers once (a bounded scan of eight, not the whole journal).
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	222	// It lacks the concurrency bound's "value not worth mentioning" criterion: it exists only when explicitly set; presence is the whole information.
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	223	// Absent = running on the session model.
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	227	// Script file: same per-entry rule as the subagent model (entry present -> read it; only cold rows scan event headers once), likewise
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	228	// "present only if recorded". The terminal notification uses it to phrase the next step as "edit that file in place", so the snapshot must carry it.
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	232	// Script-named models: same per-entry rule as the subagent model. AmendWorkflow and the GUI "configure" use it to carry same-name bindings forward.
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	240	// With zero rows the whole field is absent (same rule as reports): the read side hides the whole pending block, rendering no empty node.
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	244	// User-facing artifacts. Note: distinct from the adjacent output
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	245	// (entry.terminal.artifact = the script's top-level return value, also called artifact inside the engine): two different things.
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	246	// This is the output the script published to the user via artifact.*; that is the return value for the model.
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	250	: // After a restart this process's registry is empty; artifacts come from the journal record only (migration 0020's
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	251	// result_json). The in-memory terminal in the other branch wins -- it is the fresh value just handed over by the engine.
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	259	// * On both read surfaces (getTask snapshot and getRunDetail), maxConcurrency
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	261	// * appears ONLY when != default concurrency (higher or lower): a run on the default has nothing to say -- it IS the
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	262	// * default behavior, and every row carrying a default-equal number makes the model read "no limit" as "a limit". With the default
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	263	// * absent (caller gave none) the whole field stays out: no criterion, a number would be a guess.
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	265	// * One implementation for both read surfaces: judging twice, "does default-equal count as present" would eventually fork at some tuning.
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	278	// * On both read surfaces, subagentModel.
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	280	// * One rule: present only if set. Unlike {@link runConcurrencyField} there is no default to compare -- "running on the
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	281	// * session model" is not a string this field could hold, and filling the current session model in would make the read side
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	282	// * read "unset" as "set, equal to the session model" -- different meanings in amend's three states.
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	284	// * One implementation for both read surfaces, same argument as the concurrency bound.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-observation.ts	292	/** modelBindings on both read surfaces: the same rule as {@link runSubagentModelField}; present only if recorded (and non-empty). */
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-observation.ts	302	// * scriptPath on both read surfaces. Rule verbatim as
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	303	// * {@link runSubagentModelField}: present only if recorded, no default to compare -- "this run has no
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	304	// * script file" is not a path this field could hold, and a guessed path would make the model edit a file
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	305	// * unrelated to this run. One implementation for both read surfaces.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	312	// * reports and reportCount on the terminal snapshot: journal nodes with kind="report" (written once, always
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	313	// * completed, the reported item on result), insertion order = report order.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	315	// * Why from the journal, not the projection: workflowRuns.reports is a bounded memory-only display surface
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	316	// * (empty after cold recovery), while these rows are the durable home of those items. The completion notification must carry artifacts on
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	317	// * failed/cancelled too -- a run that died on ask 12 still did 11 asks' work, and recovering it is the very
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	318	// * point of report -- so it must read the durable copy.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	320	// * Reads only the first {@link DYNAMIC_WORKFLOW_SNAPSHOT_MAX_REPORTS} items, at most
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	321	// * {@link DYNAMIC_WORKFLOW_SNAPSHOT_MAX_REPORT_BYTES} bytes; the total is one count(*)
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	322	// * (docs/execution-engine.md, "Reading the journal"). Fix rationale: this used to read the whole node table plus every
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	323	// * report item into memory -- a report-sated run would decode GiB-scale items at settlement, while the notification's
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	324	// * character budget fits only dozens. A count bound alone is not enough: at 1 MiB per item, 256 items are 256 MiB. With zero rows both
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	325	// * fields are absent: the notification side hides the whole reports section instead of rendering an empty one.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	361	// In-memory terminal wins: the settlement just handed over by this process is fresher than the journal row (possibly not yet written).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	363	// Reaching here, entry !== undefined means "a live run held by this service": a terminal state on the row can only be a foreign write;
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	364	// ignore it and report running truthfully. Non-terminal rows (pending/running) are trusted as always -- the engine wrote them itself.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	365	// Deliberately intercepting terminal only: rows with journalStatus absent still fall to pending below (finer tier,
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	366	// and the introspection surface treats it as a model-visible distinction).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	392	// * Logical terminal -> the background task tracker's generic vocabulary. The tracker (shared with bash/subagent tasks) knows neither
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	393	// * stopped nor errored: stopped folds to cancelled, errored to failed; the real words surface via the snapshot's
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	394	// * runStatus / stopReason.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	411	// * Stop reason: in-memory terminal first (the settlement just handed over here), then the journal row. Meaningful for stopped only;
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	412	// * other states return undefined.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	414	// * Same priority as {@link synthesizeRunStatus}: NO stop reason while the live entry exists. One written on the row can only be
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	415	// * a foreign write, and the three read surfaces must agree -- status "running" with
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	416	// * reason "interrupted" is harder to debug than either being wrong.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	431	// * journal row (+ optional in-memory entry) -> the common cross-section of list and detail.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	433	// * Timestamps read the JOURNAL row, deliberately bypassing {@link snapshotOf}'s new Date(0) fallback: after the entry
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	434	// * is evicted that start time is fake, while the introspection surface's time is what the model judges "how long ago" by.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	442	// Reads the JOURNAL's status, not the synthesized one: the semantics are "the journal says unfinished and this
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	443	// session cannot prove otherwise". (On this branch both are necessarily equal -- not this session, not in the registry, no in-memory
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	444	// terminal to cover the journal -- written literally so the assertion survives future truth sources.)
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	466	// * A run with only an in-memory entry (the submit -> createRun microtask gap) -> common cross-section.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	468	// * Attribution always true (it sits in this session's registry), so possiblyInterrupted never appears. Timestamp from
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	469	// * registration -- not a fallback guess but the run's real commit time (the journal row writes the same millisecond
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	470	// * Date.now()).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	509	// result: null is a legal artifact (ask<T | null> returns it), hence the !== undefined test, not truthiness --
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	510	// the decoder likewise writes the key only for non-NULL columns.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	526	// In-memory terminal wins: the settlement just handed over here carries the original (full ProviderStop detail); the journal row is
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	527	// its shape after one JSON round trip; only an evicted entry falls back to the latter.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	535	// Failures before the engine was constructed (spawn impossible, constructor threw) put a wrapped plain Error in the
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	536	// registry -- code may be absent at runtime. Classify as DriverError instead of inventing a code: that failure
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	537	// truly comes from the driver layer outside the engine.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	564	// * A journal log event -> the port's logTail item.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	566	// * Bound via {@link boundDynamicWorkflowRunEventPayload} instead of slicing here: the string cap
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	567	// * (2048) and the agent-item-safe truncation rule are already written port-side; a second copy would fork at some tuning.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	568	// * The query pushes down type='log', so non-log events mean implementation drift -- return an empty message rather than
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	569	// * crashing the whole detail surface.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	577	// Persisted-at passes through as-is; absent on legacy journals without the column (the read side then omits age).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	615	// * The resume gate's single predicate: stopped is resumable,
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	616	// * except superseded -- its unfinished work belongs to the successor; replaying means doing the same thing twice over a workspace the successor is editing.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	617	// * errored/completed are not. {@link DynamicWorkflowRunSessionSummary.resumable} uses the same one:
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	618	// * if the UI re-derived from status, the two predicates would diverge one day: button lit, command rejected.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	633	// * Enumerated row -> session enumeration summary. All three choices deliberately share sources elsewhere:
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	634	// *   - resumable uses the resume gate's own predicate ({@link isResumableRecord});
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	635	// *   - label uses the derivation chain shared by both read surfaces ({@link resolveDynamicWorkflowRunLabel}); a fallback
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	636	// *     coined here would show one run under different names in /dwf list and on the tool card;
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	637	// *   - updatedAt reads the journal row's timeUpdated directly (RunRecord carries no time, hence the enumeration row input).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	648	// The fourth read surface follows the same priority ({@link synthesizeRunStatus}): with a live entry, a terminal on the row is a foreign write;
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	649	// report running and withhold stop reason and failure both. Without this branch, the session list alone would show a run as
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-observation.ts	650	// stopped while snapshot/list/detail all say running.

@@ -1,0 +1,115 @@
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	12	// Layering discipline:
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	13	// - this class does no network IO: physical frames go to the host via host.emitWireFrame (stdio notification / test collector).
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	14	// - command side effects are not implemented here: once the inbox rules, they go through host.executeCommand
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	15	//   and unimplemented commands return a structured error.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	16	// - the flush timer is the only source of time; the publisher itself stays pure advancement (boundary unchanged).
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	152	// The conversation projection keeps product turnIds as strings for row-indexing;
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	153	// calls leaving the gateway for runtime file summary/fallback need the contracts branded type restored.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	191	// * Two families share this table: previews of sent attachments (attachmentRead) and the bytes of dwf user-facing artifacts
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	192	// * (workflowRunArtifactRead). Sharing is deliberate: their invalidation rules are identical word for word (TTL, byte budget,
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	193	// * oldest evicted first, cleared by sessionId on session destroy), while two tables would mean two independent byte budgets
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	194	// * and the "how many bytes may be cached" constraint would become unstatable.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	196	// * Key spaces are distinguished by a leading tag segment (att / dwfart), not by field count or content: both families key
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	197	// * on NUL-separated four-or-five segments where the count matches and contents can collide (an artifact id named "1" and an
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	198	// * attachmentIndex 1 look alike); only an impossible-to-equal leading segment is provable isolation.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	200	// * bytes=null means the read is in flight: the entry does not count against the budget and is not evicted by it (evicting an
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	201	// * awaited entry just re-reads the whole file for the next chunk, which is exactly what this table exists to prevent).
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	226	// * The logical-frame fallback bypasses the 1MiB cap, chunking, and the receiver's atomic-assembly boundary; both the production
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	227	// * host and test hosts must therefore accept physical wire explicitly; the type layer no longer allows falling back to logical frames.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	236	// * sessions-index: session -> owning workspaceId (the bucket key for list topics).
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	237	// * Unimplemented (legacy host): the whole sessions-index path stays inactive (no-op) and does not affect conversation.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	247	// * config seed: the session runtime's current truth (model selection, reasoning depth, collaboration mode).
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	248	// * Projection initial values must not hardcode empties. The runtime's startup default model, the project-persisted mode preference, and the
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	249	// * previous selection restored on resume live only in the runtime (ModelSelected is emitted only after
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	250	// * switchModelConfig and may be absent from the log); the seed is their only path into the projection.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	251	// * Unknown session returns null (gateway skips, initial value stays empty); unimplemented (legacy host/test stub) likewise.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	268	// * sessions-index: draft decision. Sessions persisted as deferred with no first input stay out of the list.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	269	// * The legacy workspace prepare path pre-creates deferred sessions (historically the list read sqlite and
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	270	// * deferred rows were not persisted, hence invisible); once sessions-index derives from the live registry those ghost drafts
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	271	// * appear as "new tasks" in the sidebar. After the first sendText promotes persistence to immediate,
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	272	// * the event flow triggers fanOutToIndex and the session enters the list. Unimplemented (legacy host/test stub): no filtering.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	276	// * sessions-index: build lightweight summaries for all of a workspace's sessions straight from the persisted store (cold-start seed).
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	277	// * Sessions without a live publisher enter the list through it; loaded sessions are overridden by the gateway's live projection.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	278	// * The store read is async, so returning a Promise is allowed (the gateway awaits on subscribe; a sync stub returns the array directly).
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	282	// * 3.3.6 remote-history compatibility: claim idempotently with the exact task allowlist, then return the strict identity summary.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	283	// * Non-remote workspaces return null; on failure degrade to an empty array, later subscriptions carrying the allowlist retry.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	290	// * workspace-config: a workspace's config directory (config options + slash commands).
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	291	// * Both the subscribe-time seed and the invalidateWorkspaceConfig re-pull go through here.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	292	// * Unimplemented (legacy host / test stub): the workspace-config path degrades to an empty directory snapshot.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	327	/** The real Highspeed elapsed time lands in the transcript on CLI terminal state; host side effects must be detached. */
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	382	// * Paginated event log of a workflow run (the detail page's audit surface). Absent = the session runtime lacks the
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	383	// * capability (no dwf journal -> no run service at all); the gateway returns a structured capability-unsupported error.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	401	// * Terminology: artifact = output the script published to the user via artifact.*, NOT the run's top-level return value.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	423	// * A workflow run's workspace transcript: the two arrive together and are absent together.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	424	// * Authorization is on the host side (the run belongs to this session); denied and unknown both return undefined.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	435	// * Hydration: read the session's persisted events to rebuild the projection for cold subscription (fork child / resume /
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	436	// * app-restart). synthesized=true means the event log cannot cover the transcript and events were reverse-synthesized from it;
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	437	// * then even an existing cold publisher (built by the fork resume's racing ingest) must be REBUILT, or history never enters
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	438	// * the projection. synthesized=false (complete event log) keeps the existing live publisher (streaming must not be interrupted by a rebuild).
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	439	// * Unimplemented (legacy host): cold subscription degrades to an empty projection.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	540	/** Commit the publisher watermark only after every downstream accepted the physical wire. */
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	570	// * Normalize errors thrown by the host / FileSystemPort into attachment faults with stable codes.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	571	// * A structured fault code from the host passes through untouched; otherwise decide by FileSystemPortError.code;
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	572	// * no match keeps the original error for upper layers to treat as "unknown", instead of guessing a definite class.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	608	// * Parent-record attribution and terminal time for a detached subagent child. The child has no record of its own; the publisher can only be
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	609	// * released with the parent record, or by a low-frequency tick after turn end with no subscribers past the grace window; otherwise it lingers until process exit.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	822	// Turn facts must never block the conversation projection in reverse; strict-schema failures only log a diagnostic.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	829	// Permission observations are live-UI hints only; schema or projection failures must not block the conversation main line.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	889	// Rejecting only the current waiter would leave TurnStarted inside the raw gap alive;
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	890	// after the command is cancelled the gap gets filled and late events still enter the canonical projection.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	891	// The event failure must be pinned into sequence state; later drains only advance the cursor and never apply again.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1012	// delete/clear already wrote the durable session_input as cancelled, but this session's
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1013	// persistent command index may have cached a stale empty result. Invalidate before releasing the live pin,
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1014	// or after LRU eviction the same commandId still reads unknown and gets re-executed.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1027	// The persistent index may have been queried before this user message existed; invalidate before unpinning,
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1028	// so a later LRU-eviction re-read hits the just-committed transcript instead of the stale empty seed.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1033	// Assistant conservation: the projection rejected a body stream (the classic subscribe-mid-turn /
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1034	// missed-TurnStarted shape) -> clear the hydrated flag so the next subscription re-hydrates missing
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1035	// segments from persisted facts; a silent drop keeps content missing until the user manually refreshes.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1054	// A subagent child uses the parent record's external sink but keeps its own session topic. Register such
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1055	// detached live sessions explicitly, so an accidentally present cold publisher is never misread as a running child.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1075	// A child is a one-shot session: no record and no successor turn; its publisher used to linger until process exit.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1076	// Record the terminal time so pruneDetachedChildPublishers can release after grace; a new child turn revokes it.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1086	// * Low-frequency tick backstop: release detached child publishers that are terminal, subscriber-less, and record-less.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1087	// * A released child re-subscribes through the normal cold resume (the child is persisted as subagent_child in the session store). Returns the released count.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1110	// * Advance a session's latest summary into its workspace's sessions-index publisher and flush to list subscribers.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1111	// * The projection must keep advancing with no list subscribers, so the next snapshot read sees authoritative current state;
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1112	// * high-frequency streaming deltas (ModelStreaming) do not recompute the list, avoiding jitter (previews update on turn settle/other events).
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1113	// * Legacy host without getSessionWorkspaceId: a whole-path no-op.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1117	// Workflow progress is a high-frequency stream too (measured 4000 events in 8s), but the list must keep moving:
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1118	// leading+trailing window throttle; events inside a window merge into one frame at window end, terminals still deliver within one window.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1129	// A fork child's resume first builds a transient draft publisher from a few live events;
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1130	// synthesized hydration fills in the inherited history afterwards. If fan-out happened only on ingest(event),
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1131	// a child with no further runtime event would stay on its draft baseline forever;
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1132	// the task-index syncer would never observe draft->visible and never create the sidebar task row.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1135	// This publish already carries the merged within-window summary: the pending trailing frame is satisfied here, not sent twice.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1195	// * sessions-index subscription: subscribe to a workspace's session list (parallel to conversation subscribe;
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1196	// * the same RPC method dispatches on the topic prefix). Cold start: store summary seed + live-projection override for loaded sessions.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1215	// ensure may cross async store/claim boundaries; if dispose happens before the await returns, the subscription must not be registered.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1229	// The initial logical frame can already fail physical encode on the 16MiB cap;
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1230	// failure after registering the subscription/in-flight reservation must roll back, or a ghost owner that can never unsubscribe remains.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1262	// The claim must not bind to the first construction: once an empty seed enters the Map it blocks retries forever.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1263	// The re-read only fills missing entries, so cold-store defaults never override a live projection.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1294	// * workspace-config subscription: subscribe to a workspace's config directory (parallel to conversation subscribe;
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1295	// * the same RPC method dispatches on the topic prefix). The subscribe-time seed pulls current config through the host hook.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1333	// * Config-directory publish entry (called by the host after provider-registry application / workspace default changes,
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1334	// * carrying the already-built directory; no host re-pull, avoiding a second throwaway app from buildWorkspaceState).
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1335	// * Conflation happens in the publisher (no frame when unchanged); with no publisher, build one synchronously with an empty seed
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1336	// * holding the latest state, so later subscribers get a complete snapshot from it.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1375	// Concurrent subscribes during the await may have registered a publisher for the same workspace; first registration wins.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1424	// Hydration on first subscription rebuilds the projection from authoritative sources:
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1425	// - no publisher (cold) -> build + replay;
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1426	// - publisher present but event log cannot cover the transcript (fork child: resume's ingest raced in
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1427	//   a cold publisher holding only fork events) -> REBUILD synthesized from the transcript;
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1428	// - publisher present with a complete event log (streaming live) -> keep it; a replay would double-count and interrupt the stream.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1446	// subscribeReserved already built the wire projection; starting the clock after it would put large-session
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1447	// row filtering/window truncation outside both the restore and encode spans. The start must cover build and physical encode.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1453	// Trusted injection in the same family as clientMode: the capability bit comes from this connection's clientHello and absence
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1454	// always means legacy consumer (whole-key patch + legacy-UI trimming). resync/rehydrate reuse the bit recorded on the subscription, never re-fetch.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1487	// replacement is admitted only after encode succeeds; clear the old scheduling state then, and keep failure paths off the old owner.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1601	// * v4/conversation/rowsRange: fetch one window of history rows upward by the beforeRowId cursor.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1602	// * Read-only query, no subscription; the data source is the session projection's full rows. A cold session (opened straight after
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1603	// * restart) reuses the same cold-recovery + hydration pipeline as subscribe to build the projection first.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1618	// clientMode picks the row-visibility filter tier: desktop continuous (default) / disconnected-recovery replayable.
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1638	// * Kin to rows/range and plans: read-only, stateless, safe to re-send on timeout. Deliberately NOT a v4 command:
+apps/zcode-cli/packages/bootstrap/src/zcode-protocol-v4/v4-gateway.ts	1639	// * a command ACKs with that closed "mutation result" discriminated union; a read-only page does not belong to that vocabulary.

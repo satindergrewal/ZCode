@@ -1,0 +1,254 @@
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-submit.ts	2	// Dynamic Workflow Run Service: the three launch entries (submit / amend / resume) and "compile once".
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-submit.ts	4	// dynamic-workflow-run-service.ts hits oxlint's max-lines cap (400), so the submit/
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-submit.ts	5	// resume entries and their shared mintRunId move here (compileOnce lives in dynamic-workflow-run-compile.ts); the public surface still
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-submit.ts	6	// exports from dynamic-workflow-run-service.ts. The two entries point opposite ways and never share a gate (invariant 1 in that header),
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-submit.ts	7	// but they share one registry, one stall table and one settlement ledger -- all three passed in explicitly
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-submit.ts	8	// via {@link DynamicWorkflowRunEntryContext}; this file holds no state of its own.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-submit.ts	59	// * Service-internal state the two entries need. All REFERENCES, never copies: registry and stall table are the service's own,
+apps zcode-cli/packages/bootstrap/src app/dynamic-workflow-run-submit.ts	60	// * trackSettlement is its settlement ledger (terminal into entry, failure normalization, settlement notify), caps is the submit-side
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-submit.ts	61	// * bound computed from the live concurrency probe (resume keeps the caps recorded in journal, not this).
+apps zcode-cli/packages/bootstrap/src app/dynamic-workflow-run-submit.ts	68	//   * This launch's caps. Input is the REQUESTED bound (CreateWorkflow / AmendWorkflow's
+apps zcode-cli/packages/bootstrap/src app/dynamic-workflow-run-submit.ts	69	//   * max_concurrency, normalized by the tool layer to a number or absent): absent = default concurrency; given -> floor, at least 1, no ceiling.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-submit.ts	109	// * The order is the whole semantics:
+apps zcode-cli/packages/bootstrap/src app/dynamic-workflow-run-submit.ts	110	// *   1. PRECHECK the predecessor (exists AND boundaries complete) -- on rejection nothing is touched, predecessor keeps running;
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-submit.ts	111	// *   2. mint the new id;
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	112	// *   3. cancel an in-flight predecessor with { superseded: newRunId } and AWAIT its own settlement promise -- not a timeout,
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	113	// *      not journal polling; the predecessor thus settles as stopped(superseded, supersededBy);
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	114	// *   4. boundedly wait for the aborted turn's tail writes, then ask which sessions are safe to count -- only that affects the in-flight
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	115	// *      ask continuation; the completed prefix's boundary is a journal fact (full argument in the comment below);
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	116	// *   5. build the cache from the settled predecessor -- precheck passed, so a rejection here is a host failure and propagates;
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	117	// *   6. launch through the same path as a fresh submit, carrying resumedFrom and the cache.
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	119	// * The legacy flow made submit({resumeFrom}) return not_amendable for an in-flight predecessor, forcing the model into
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	120	// * TaskStop -> poll stopped -> resubmit; this method folds stop and settlement-wait into the service, killing the race.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-submit.ts	140	// In-flight detection reads THIS process's registry, not the journal state: journal running + absent from the registry = another
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	141	// process's (or dead process's) run; this service can neither stop nor wait for it -- treat as settled and let the import build's terminal gate speak
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	142	// (non-terminal throws; see below).
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	147	// Await the predecessor's own settlement promise (the same promise as waitForTask; trackSettlement guarantees it never rejects).
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	158	// The quiet gate (apps/zcode-cli/packages/dynamic-workflow/docs/execution-engine.md, "What is imported").
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	160	// Root cause: dispose() is synchronous; for a session with an in-flight turn it only hangs state.turn.then(close, close)
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	161	// without waiting; the engine settles immediately after cancelAsk aborts the turn. So the await live.settlement above
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	162	// guarantees "the run settled", NOT "the aborted tail finished writing". Counting the predecessor session's messages
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	163	// right now may miss one or catch a half-landed part -- and that count becomes the continuation point
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	164	// (inFlight.messageBoundary) the driver truncates the copy to. Completed prefixes are exempt: their boundary was
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	165	// journaled at ask settlement -- a fact, not a live observation.
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	167	// So ask the driver once which sessions are quiet, and negotiate continuation only for those. This is NOT masking a race with a timeout:
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	168	// a session still landing at the deadline is not treated as quiet; it simply gets no inFlight -- exactly the
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	169	// pre-feature behavior (drop the whole in-flight transcript, restart the ask from the complete prefix). Rather lose one optimization
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	170	// than truncate a transcript with a moving count.
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	172	// Two shapes wait zero seconds, both having no suspicious count to speak of:
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	173	//   - no live entry for this predecessor in this process (long terminal, or a row left by a dead process) -> no driver, nothing
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	174	//     writing its sessions;
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	175	//   - the whole assembly has no transcript access -> counts unreadable, no inFlight possible (the builder equally
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	176	//     needs messageCount to negotiate); waiting would be pure waste.
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	177	// Both land on "absent = all quiet" (see AmendImportOptions.quietSessions).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	187	// The precheck just passed: run exists, boundaries complete; a rejection here leaves only "predecessor non-terminal" --
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	188	// registry says not in flight while journal says running (another process holds it). Not a model-fixable input; raise as a wiring fault.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	194	// Usage baseline: read the row AGAIN after the predecessor settles. The precheck copy predates the stop and would miss the
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	195	// last turns' spend -- revising an in-flight run is this path's most common use. Unreadable row counts as 0 (just cleaned up).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	198	// Args carry over only when the caller says so (the GUI "configure" reruns the predecessor's own script; see the port field docs); the tool path
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	199	// passes none, so amendment stays arg-less. A predecessor without args (inline script / legacy row) leaves the whole field absent.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	210	// Display name inherits the predecessor: an amendment is the next version of the same work; a new name in cards/notifications reads as a different workflow.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	221	// resolveInput has normalized it to a number or absent here (absent = default concurrency). If the port inherited again,
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	224	// the subagent model likewise does not inherit from the predecessor, same argument as the bound above: "omit = keep predecessor" is a
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	225	// TOOL-surface tri-state; AmendWorkflow's resolveInput normalized it to a choice or absent here (absent = back to the
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	226	// session model). A second port-level inheritance would never let "back to the session model" (null) reach here.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	228	// Script-named models likewise do not inherit via the port: "same-name keeps the predecessor's binding" is the tool surface's rule;
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	229	// resolveInput has normalized it to a table here.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	231	// The script file is NEVER inherited from the predecessor: the amendment records which file THIS revision's script came from (a path
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	232	// submit is that file; an inline submit is the just-written draft). Keeping the predecessor's path would have the model edit the old script next time.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	252	/** Requested concurrency bound; absent = default. Normalized in {@link DynamicWorkflowRunEntryContext.caps}. */
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	259	/** Models the script names (name -> structured choice); normalized to canonical strings with the subagent model before persistence. Absent = none named. */
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	270	// * This run's usage baseline (spentTokens after the predecessor settles). Present on amend, absent on fresh submit (= 0).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	278	// * Launch tail shared by submit and amend: compile -> anchor -> registry entry -> fire-and-forget launch.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	279	// * Returns runId (synchronously: the registry entry exists before this function returns; see below).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	285	// The normalized bound is computed ONCE: it must land in dwf_run.caps_max_concurrency via EngineConfig and also serve as the
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	286	// entry's gap copy (the only place getTask/getRunDetail can read it before the journal row exists).
+Apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-submit.ts	287	// Computing twice lets the two read surfaces disagree in the instant the default changes.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-submit.ts	289	// Canonical string form (providerId/modelId[$reasoningLevel]). The port takes structured choices, while the journal
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-submit.ts	290	// event, both read surfaces and progress payloads want a string -- normalize once here, carry downstream.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-submit.ts	293	// Same normalization point for the binding table: structured choice -> canonical string; the table recorded on run-launched and on the entry is the same one.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-submit.ts	296	// Launch anchor: amend inherits the predecessor, direct launch uses the explicit value, chat uses the active turn;
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-submit.ts	297	// none present -> mint one. The engine records it on run-launched for the entry's lifetime.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-submit.ts	298	// The script's phase table joins the run's subagent model and anchor: an amendment continues the predecessor's inputId
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-submit.ts	299	// but uses the NEW script's phase table and never inherits its model, so neither goes into resolveLaunchAnchor.
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	315	// The subagent model rides along with the phase table (also excluded from resolveLaunchAnchor: an amendment never inherits the predecessor's model).
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	316	// Zero SQL -- it lives on this event; dwf_run has no column for it (no migration, deliberately).
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	318	// Script-named models ride along with the subagent model (also excluded from resolveLaunchAnchor). Zero SQL.
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	320	// Subagent permission mode: the session's mode AT RUN CREATION (docs/dynamic-workflow/launch.md, "Permissions
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	321	// inside a run"). Not into resolveLaunchAnchor -- an amendment is a new run and never inherits; resume does not pass here.
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-submit.ts	327	// Which phase-table stops are open holes (docs/execution-engine.md, "Holes"): holes stand by name in the declarer's
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	328	// table (9010 guarantees unique names), indexed by the compile artifacts' open hole names. No holes -> field absent.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	339	// The live control surface and AbortController are created together and enter the entry together (see RunRegistryEntry.control):
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	340	// "stop this run" and "change one setting" must both be available from the same instant, and both must exist
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	341	// before launch -- retune can arrive in any microtask after submit returns.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	353	// The effective bound (= the persisted one). Same gap argument: AmendWorkflow's resolveInput reads
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	354	// getTask to decide "what carries over", and revising a just-started run lands exactly in that gap.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	356	// The subagent model's gap copy, same rule as the bound (see RunRegistryEntry.subagentModel). This is the ONLY
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	357	// normalization point of "structured choice -> canonical string": run-launched records it, and both read surfaces and
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	358	// the run-started payload read it, so the format cannot fork across the three.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	360	// The binding table's gap copy, same rule as the subagent model (see RunRegistryEntry.modelBindings).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	365	// Hole-facts and phase tables (see RunRegistryEntry.holes / phaseNames): one fill swaps both to the effective script's.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	368	// Usage baseline gap copy, same rule as the bound: before the journal row lands, the read surfaces can read usage only from the entry,
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	369	// and revising a just-started run lands in those microtasks -- reporting 0 would tell the detail view "this lineage spent nothing".
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	371	// The real settlement promise replaces this below; a placeholder keeps types happy (synchronously visible).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	405	// Hole types read the entry's CURRENT facts table: after a fill swaps the table, new holes inside function bodies get their type too.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	407	// lineage pointer and cache table travel together (launch -> harness -> EngineConfig): the former lands dwf_run's
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	408	// resumed_from (written once at createRun), the latter lives only for this execution.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	437	// Runs replaced by an amendment get their own reason: for the caller it is a different action than an unrecoverable terminal (inspect successor vs give up).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	445	// A legacy run's journal script was written against the facade of its time and may not typecheck after refactors.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	446	// compileOnce hard-fails on a dirty script (that is the wiring-error channel), but for resume it is a user-visible business branch:
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	447	// structured rejection + bounded diagnostics, pointing UI/TUI/tool surface at AmendWorkflow
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	448	// instead of a generic "execution failed". The diagnostics share one Program with the subsequent compile -- still "compile once".
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	465	// Server-side prior (the engine re-validates at construction; defense in depth): when the record was rewritten externally
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	466	// (scriptText and scriptHash inconsistent) build no entry, do not start -- an engine-side synchronous throw would book the entry as a
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	467	// failed terminal, masking the fact that the record is still repairable.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	479	// A revised run's resume: rebuild the import cache.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	480	// Consumed hits are real rows in this run's journal and short-circuit replay as always; unconsumed imports live only in memory,
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	481	// and without rebuild this continuation becomes a live rerun. The rebuild is the same pure function over the same predecessor
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	482	// journal as at commit, so determinism holds -- the re-derives the divergence point from this run's record row (imported-cache.ts's
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	483	// reconcileRecorded), so the two sides cannot drift.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	485	// A rebuild failure never sinks the resume: the predecessor journal is a liveness dependency but only an accelerator --
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	486	// losing it costs money, never correctness. With the predecessor cleaned up or the boundary gate failing, start cache-less as always;
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	487	// unconsumed imports degrade to live execution while the run's own journal rows still replay one by one.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	501	// The currently effective phase table: after a fill, the one on the last hole-filled; otherwise run-launched's declaration table.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	504	// Same rule as the submit path: new entry = new AbortController + new control surface. The previous life's handle binds the
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	505	// already-settled engine; keeping it would let retune talk to a dead engine.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	511	// This run's effective bound: the RESUME path trusts the journal row (an in-place retune already wrote the new value into
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	512	// caps_max_concurrency, so the row's value is the bound for this life). Copying into the entry leaves
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	513	// retuneConcurrency and both read surfaces with one rule: entry present -> read the entry.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	522	// Subagent model: read the event header once into the entry (see RunRegistryEntry.subagentModel). The value was pinned on
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	523	// run-launched at creation and never changes, so the copy cannot fork from the event; after copying, both read surfaces
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	524	// keep one rule: entry present -> read it; only cold rows scan events.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	526	// Binding table: same read and same argument as the subagent model.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	531	// Hole facts come from this compile of the row's (effective) script; the phase table reads back from the event (hole-filled's, once filled).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	555	// The subagent model is not passed down either: it lives on run-launched with the anchor, pinned at creation; the launch side
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	556	// reads it back from the event header itself (the same read that filled the entry). Same discipline as caps/args:
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	557	// a run's identity includes which model it runs on; resume replays the recorded one and never accepts a new.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	561	// Unlike the stall table, each entry builds its OWN control surface (bound to this life's engine and seat gates).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	592	/** The binding table's only normalization point: structured choice -> canonical picker string. Empty table == absent (no empty-shell key). */
+apps zcode-cli/packages/bootstrap/src/app/create-app.ts	146	// Root cause: text materials reuse the upload artifact path, but the legacy data-URL decoder accepted media only, rejecting legitimate previews twice.
+apps zcode-cli/packages/bootstrap/src/app/create-app.ts	223	// Initialization and the parent turn must use the same Host source, or the CLI storage.dir's other definition vanishes on the first turn.
+apps zcode-cli/packages/bootstrap/src app create-app.ts	320	// Plugin conversation references: the identity catalog is frozen once at App (Session runtime)
+apps zcode-cli/packages/bootstrap/src/app/create-app.ts	321	// creation. Cold recovery rebuilds the App and naturally gets the new catalog; existing Sessions do not hot-load new Plugins.
+apps zcode-cli/packages/bootstrap/src app create-app.ts	485	// Database startup has run the versioned migrations; recovery only reads new fields and never re-migrates per session.
+apps zcode-cli/packages bootstrap/src app create-app.ts	488	// Read/parse failures of the selection entry must not sink standalone history recovery; keep the real storage error,
+apps zcode-cli/packages bootstrap/src app create-app.ts	489	// and never mask the failure by reading legacy messages or a default model.
+apps zcode-cli/packages bootstrap/src app create-app.ts	498	// Observation: a validation failure affects the runtime binding only, not the saved intent; but once unbound, a later highspeed-only
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	499	// turn has no chance to rebind. It used to be silently blanked within a 600ms window where the Registry was ready but entitlements
+apps zcode-cli/packages/bootstrap/src/app/create-app.ts	500	// unresolved, surfacing only at card-expiry downgrade with no fallback target and nothing in the logs.
+apps zcode-cli/packages/bootstrap/src app create-app.ts	509	// Existence-only checks would rebind a missing-tier/deleted selection into the Runtime,
+apps zcode-cli/packages/bootstrap/src app create-app.ts	510	// undoing unbound-init. History recovery does not demand an executable model; only a complete selection binds.
+apps zcode-cli/packages/bootstrap/src app create-app.ts	512	// The recovery result is a saved intent, not a runtime binding. Blank/tier-deletion here used to hide the original intent from the Host's
+apps zcode-cli/packages/bootstrap/src app create-app.ts	513	// Selection View forever, surviving neither account switches nor config restores.
+apps zcode-cli/packages/bootstrap/src app create-app.ts	529	// Pass only the caller's original mode; project/global defaults must not pose as an invocation override,
+apps zcode-cli/packages/bootstrap/src app create-app.ts	530	// or interactive resume could never restore the actually persisted session mode.
+apps zcode-cli/packages/bootstrap/src app create-app.ts	601	// Process-level concurrency governor: the run service gets a narrow port for the
+apps zcode-cli/packages/bootstrap/src app create-app.ts	602	// driver (one request-admission port per actor runtime); the main runtime hooks its observer (deps below) --
+apps zcode-cli/packages bootstrap/src app create-app.ts	603	// no queueing, no cooldown, but in-flight counting and signal feeding. Process-level singleton: quotas live on the account, not per session.
+apps zcode-cli/packages bootstrap/src app create-app.ts	604	// No more adapter-level addStatusSink feeding: one event feeds at most once per ticket.
+apps zcode-cli/packages bootstrap/src app create-app.ts	612	// The model factory is constructed before all three workflow-child assembly lines: the script bridge, dwf actor
+apps zcode-cli/packages bootstrap/src app create-app.ts	613	// runtime and expert facade all SHARE the parent session's factory; only then do Models created after a Registry view
+apps zcode-cli/packages bootstrap/src app create-app.ts	614	// update see it, and children never freeze their own copy.
+apps zcode-cli/packages bootstrap/src app create-app.ts	641	// Workflow run service: the side that actually starts the engine after CreateWorkflow's confirm is Allowed.
+apps zcode-cli/packages bootstrap/src app create-app.ts	642	// When the journal narrowing fails (store without dwf_* tables) the service is NOT constructed -- the port stays undefined
+apps zcode-cli/packages bootstrap/src app create-app.ts	643	// and CreateWorkflow falls back to the placeholder diagnostic path. A logged visible degradation, never a
+apps zcode-cli/packages bootstrap/src app create-app.ts	644	// silently-dropped persistent run path (see dynamic-workflow-run-service.ts's header).
+apps zcode-cli/packages bootstrap/src app create-app.ts	667	// The persona's identity (effective name + system) -> the context builder's workflow-subagent path.
+apps zcode-cli/packages bootstrap/src app create-app.ts	668	// Anonymous/no-system leaves fields absent; the builder omits the named clause and persona section accordingly.
+apps zcode-cli/packages bootstrap/src app create-app.ts	673	// The actor tool surface is subtractive (all tools minus plan and meta tools); expressible only via configOverrides
+apps zcode-cli/packages bootstrap/src app create-app.ts	674	// (request.opts.tools is allowlist-shaped).
+apps zcode-cli/packages bootstrap/src app create-app.ts	676	// Permission surface: subagents run the launching session's permission mode (plan aside); unrecorded = YOLO.
+apps zcode-cli/packages bootstrap/src app create-app.ts	679	// Model surface: runSubagentModel is THIS run's own choice (subagent_model); present, it overrides
+apps zcode-cli/packages bootstrap/src app create-app.ts	680	// wholesale and ranks above the pin -- the main agent is unaffected. With neither, no override: the child runtime's
+apps zcode-cli/packages bootstrap/src app create-app.ts	681	// baseline already is the parent's current model (the factory baseline; see script-workflow-child-runtime.ts).
+apps zcode-cli/packages bootstrap/src app create-app.ts	682	// A resume-carried pin pins the last actually-run model (the persisted half of the persona-freeze invariant, see
+apps zcode-cli/packages bootstrap/src app create-app.ts	683	// workflow-actor-model.ts's priority table); parentSelection takes the parent's CURRENT choice,
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	684	// same source as the factory baseline, so the pin comparison cannot drift.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	689	// A persona-named model (the script's agent(..., { model })) ranks above the run choice.
+apps zcode-cli/packages bootstrap/src app create-app.ts	718	// The persona no longer replaces the subagent system prompt wholesale via request.opts.systemPrompt; it layers
+apps zcode-cli/packages bootstrap/src app create-app.ts	719	// onto the base via workflowActor.
+apps zcode-cli/packages bootstrap/src app create-app.ts	720	// request here is a factory-signature placeholder: empty opts means "override nothing".
+apps zcode-cli/packages bootstrap/src app create-app.ts	722	// The permission prompt's origin badge names this subagent: <persona name> (<siteId>@<ordinal>).
+apps zcode-cli/packages bootstrap/src app create-app.ts	724	// The subagent's Browser Use: the parent's port, child-port derived via forChildSession (tab ownership is the
+apps zcode-cli/packages bootstrap/src app create-app.ts	725	// actor's own sessionId). The actor runtime calls closeBrowserSession at run dispose,
+apps zcode-cli/packages bootstrap/src app create-app.ts	726	// closing the tab and deregistering (dynamic-workflow/docs/execution-engine.md, "Subagent sessions").
+apps zcode-cli/packages bootstrap/src app create-app.ts	729	// submit profile -> submit_result shapes:
+apps zcode-cli/packages bootstrap/src app create-app.ts	730	// untyped injects no port (core's registration gate is port presence, so the tool does not exist -- a fully untyped
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	731	// subagent has nowhere to submit anyway); mono injects port + typed schema; generic inject the port only (generic schema).
+apps zcode-cli/packages bootstrap/src app create-app.ts	733	// Unfolding: dwf's JsonSchema is an interface without index signature, contracts' is a Record;
+apps zcode-cli/packages bootstrap/src app create-app.ts	734	// a literal spread gains the implicit index signature, no converter needed between the packages.
+apps zcode-cli/packages bootstrap/src app create-app.ts	738	// Escalate port rides with the submit port: both are control channels of the actor session, and port presence
+apps zcode-cli/packages bootstrap/src app create-app.ts	739	// IS core's registration gate. Always passed (the run service always builds it), never opt-in --
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	740	// the actor most likely to hit an unforeseen wall is exactly the one the author did not mark.
+apps zcode-cli/packages bootstrap/src app create-app.ts	747	// Where user-facing artifact bytes land: the same tool-artifact store as the main session and workflow
+apps zcode-cli/packages bootstrap/src app create-app.ts	748	// subagents, so artifacts share the directory tree of other large results.
+apps zcode-cli/packages bootstrap/src app create-app.ts	754	// The progress projection seam: one engine event -> one parent-session event -> v4's workflowRuns state key.
+apps zcode-cli/packages bootstrap/src app create-app.ts	755	// Going through the runtime append chain (not pushing eventSink directly) is required: only it persists,
+apps zcode-cli/packages bootstrap/src app create-app.ts	756	// backfills sequenceNumber and fans out, making cold recovery and replayable reconnect free.
+apps zcode-cli/packages bootstrap/src app create-app.ts	758	// Identity gate, runtime-not-ready and append-failure degradation paths all live in this sink (with their unit tests);
+apps zcode-cli/packages bootstrap/src app create-app.ts	759	// see dynamic-workflow-run-progress-sink.ts's header.
+apps zcode-cli/packages bootstrap/src app create-app.ts	766	// Orphan convergence scope: this app's sessions. At construction, non-terminal runs THIS session left in the journal
+apps zcode-cli/packages bootstrap/src app create-app.ts	767	// (dead-process relics) converge to failed; sibling sessions' in-flight runs are never touched.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	769	// A fill landing on a run without a draft mints the draft (docs/dynamic-workflow/launch.md, "The draft after a fill"):
+apps zcode-cli/packages bootstrap/src app create-app.ts	770	// the inline rule has one implementation, in the tool layer; inject it here rather than copying it into the run service.
+apps zcode-cli/packages bootstrap/src app create-app.ts	772	// The session's permission mode at run creation (recorded on run-launched; subagents follow).
+apps zcode-cli/packages bootstrap/src app create-app.ts	773	// Lazy, same as onRunEvent: launches only come from tool calls or v4 commands, when the runtime is necessarily ready.
+apps zcode-cli/packages bootstrap/src app create-app.ts	775	// An in-flight engine pins this session resident. The 2026-09-15 bug: the engine was not in the runtime task registry, so the
+apps zcode-cli/packages bootstrap/src app create-app.ts	776	// resident pool closed an App with in-flight runs as idle (10 min) and resume started a second engine.
+apps zcode-cli/packages bootstrap/src app create-app.ts	777	// Lazy runtime fetch, same as onRunEvent: the run service is an AgentRuntime dependency, constructed earlier;
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-submit.ts	778	// launches only come from tool calls or v4 commands, when the runtime is necessarily ready.
+apps zcode-cli/packages bootstrap/src app create-app.ts	782	// Launch anchor: CreateWorkflow runs inside the parent's active turn,
+apps zcode-cli/packages bootstrap/src app create-app.ts	783	// whose inputId is the message the subagent's agent_step attaches to. If trace.turnId does not match the active turn
+apps zcode-cli/packages bootstrap/src app create-app.ts	784	// (theoretically impossible), hand back to the submit side's fallback mint; never record another turn's id as the anchor.
+apps zcode-cli/packages bootstrap/src app create-app.ts	795	// The dwf snippet service: EvalWorkflowSnippet's execution surface. Deliberately NOT dependent on the dwf journal:
+apps zcode-cli/packages bootstrap/src app create-app.ts	796	// a snippet is fully transient (in-memory journal) and must not inherit the run service's durability premise;
+apps zcode-cli/packages bootstrap/src app create-app.ts	797	// so even with the run port unconstructed for lack of journal, the experiment channel works.
+apps zcode-cli/packages bootstrap/src app create-app.ts	870	// With dynamic workflows disabled, do not provide the dynamic-workflows skill:
+apps zcode-cli/packages bootstrap/src app create-app.ts	871	// none of the ten tools exist; letting the model read "how to write workflow scripts" only invites calls to nonexistent tools.
+apps zcode-cli/packages bootstrap/src app create-app.ts	913	// With the rollout disabled, the builtin /workflow must not expand (DWG-03). The catalog side already removes it from the / panel,
+apps zcode-cli/packages bootstrap/src app create-app.ts	914	// but the name can still be typed; both paths must conclude identically. Standalone CLI TUI and headless
+apps zcode-cli/packages bootstrap/src app create-app.ts	915	// read --workflow-mode explicitly; absent (in-process embedders) sets no gate, see the runtimeConfig field docs.
+apps zcode-cli/packages bootstrap/src app create-app.ts	921	// /workflow's expansion point is the on-demand session's activation (launch.md, "On demand: activation"):
+apps zcode-cli/packages bootstrap/src app create-app.ts	922	// before executeTurn, so the turn's first model request already carries the ten tools. no-op for alwaysOn / already-activated sessions.
+apps zcode-cli/packages bootstrap/src app create-app.ts	923	// Ask the runtime, not the closure's runtimeConfig: config is copied at construction and the closure cannot see flips.
+apps zcode-cli/packages bootstrap/src app create-app.ts	975	// On App close, stop the dwf runs this session owns:
+apps zcode-cli/packages bootstrap/src app create-app.ts	976	// the engine lives in this App's closure; closing the App without stopping it leaves journal rows running until the next orphan sweep.
+apps zcode-cli/packages bootstrap/src app create-app.ts	1022	// Previewing one attachment used to decode the whole session via messages(); long sessions scanned
+apps zcode-cli/packages bootstrap/src app create-app.ts	1023	// every part synchronously, and unrelated bad rows failed the target preview. Read by session/message instead.
+apps zcode-cli/packages bootstrap/src app create-app.ts	1033	// A live row's ref is still the original path; reading it directly diverges hot previews from the cold-recovery artifact once the source file is
+apps zcode-cli/packages bootstrap/src app create-app.ts	1034	// deleted or overwritten. The same message/index must prefer the immutable copy.
+apps zcode-cli/packages bootstrap/src app create-app.ts	1044	// The message row lands before later FileParts one by one; while the target part is not yet visible, still use the
+apps zcode-cli/packages bootstrap/src app create-app.ts	1045	// input.ref already authorized by the current projection; never open a transient preview-failure window.
+apps zcode-cli/packages bootstrap/src app create-app.ts	1130	// wire/staging stays decoded chunks throughout; only after the full checksum commit does the
+apps zcode-cli/packages bootstrap/src app create-app.ts	1131	// CLI process restore the legacy data-URL artifact shape, keeping the provider read chain compatible.
+apps zcode-cli/packages bootstrap/src app create-app.ts	1147	// Derived media is a rebuildable cache; a real IO failure never damages the durable data URL, and the final request projection re-ensures.
+apps zcode-cli/packages bootstrap/src app create-app.ts	1160	// Reads must stay inside the session runtime: artifacts via the session store, paths via the current
+apps zcode-cli/packages bootstrap/src app create-app.ts	1161	// FileSystemPort, so SSH/WSL/Docker hit the right remote filesystem.
+apps zcode-cli/packages bootstrap/src app create-app.ts	1194	// Directory/symlink/gone each means "this attachment is no longer a shareable file": raise with a stable code
+apps zcode-cli/packages bootstrap/src app create-app.ts	1195	// so the share precheck classifies deterministically instead of guessing from error text.
+apps zcode-cli/packages bootstrap/src app create-app.ts	1222	// The artifact remains the immutable fact; a derived-file failure only lets the gateway fall back to artifact chunks.
+apps zcode-cli/packages bootstrap/src app create-app.ts	1249	// The dwf event log read surface. An OPTIONAL capability: without the journal the whole run service is not constructed,
+apps zcode-cli/packages bootstrap/src app create-app.ts	1250	// this method is absent with it, and the v4 gateway returns a structured capability-unsupported error -- "no events" vs
+apps zcode-cli/packages bootstrap/src app create-app.ts	1251	// "this session lacks the capability" must be distinguishable by the renderer.
+apps zcode-cli/packages bootstrap/src app create-app.ts	1269	// The workflow run's USER-FACING ARTIFACT read surface. Three registered together,
+apps zcode-cli/packages bootstrap/src app create-app.ts	1270	// absent together: three slices of one journal read surface; partial presence would hand the UI a side panel with a card
+apps zcode-cli/packages bootstrap/src app create-app.ts	1271	// that cannot open. All three port members are optional (stub ports skip), hence per-member probes.
+apps zcode-cli/packages bootstrap/src app create-app.ts	1272	// Terminology: artifact = the output the script published to the user, NOT the port's output (top-level return value).
+apps zcode-cli/packages bootstrap/src app create-app.ts	1326	// A dwf run's session-level lifecycle read surface (in-flight count + settlement subscription). Consumer: the host provider registry's
+apps zcode-cli/packages bootstrap/src app create-app.ts	1327	// safety boundary: subagents share this session's live adapter; replacing the registry during an in-flight run would dispose
+apps zcode-cli/packages bootstrap/src app create-app.ts	1328	// their bound per-request resources. Absence condition as above.
+apps zcode-cli/packages bootstrap/src app create-app.ts	1330	// The dwf run enumeration surface (post-restart discovery). Same absence condition; the port's listRunsForSession
+apps zcode-cli/packages bootstrap/src app create-app.ts	1331	// is an optional member -- without the method, this capability is not registered either.
+apps zcode-cli/packages bootstrap/src app create-app.ts	1357	// Re-arming the tracker must follow a successful resume immediately: registry entry (reclaim guard), backgroundWorks
+apps zcode-cli/packages bootstrap/src app create-app.ts	1358	// entry (cancellable), terminal notification. port.resume has already replaced the registry entry,
+apps zcode-cli/packages bootstrap/src app create-app.ts	1359	// so the waiter hangs on the new settlement promise (run service header, invariant 5).
+apps zcode-cli/packages bootstrap/src app create-app.ts	1370	// The hub directly launching a saved workflow. Same capability-absence rule as the
+apps zcode-cli/packages bootstrap/src app create-app.ts	1371	// resumeWorkflowRun family: with the whole dwf port absent (stub/unit-test hosts) do not register -- the GUI gets
+apps zcode-cli/packages bootstrap/src app create-app.ts	1372	// capability-unsupported and shows it as-is, instead of misreading "direct launch unsupported" as a failed launch.
+apps zcode-cli/packages bootstrap/src app create-app.ts	1373	// Isomorphic to the /goal control turn: first the unified user-execution boundary (else shell selection is empty before the first
+apps zcode-cli/packages bootstrap/src app create-app.ts	1374	// persistence and cold recovery falls back to legacy), then runtime resolve + validate + compile + launch turn + submit.
+apps zcode-cli/packages bootstrap/src app create-app.ts	1387	// The GUI "configure". It
+apps zcode-cli/packages bootstrap/src app create-app.ts	1388	// reuses the predecessor's script, so the port must amend AND read the script back; lacking either, do not register -- the GUI gets capability-unsupported.
+apps zcode-cli/packages bootstrap/src app create-app.ts	1389	// Same user-execution boundary as startSavedWorkflow: a cold-recovered session restores the Session boundary before the settings turn lands.
+apps zcode-cli/packages bootstrap/src app create-app.ts	1405	// The skill catalog belongs to context-init results. Cold recovery must restore the Session boundary first, then read
+apps zcode-cli/packages bootstrap/src app create-app.ts	1406	// the NEW runtime's snapshot; never scan independently with the old cwd after resume.

@@ -614,6 +614,13 @@ export interface RemoteSessionReconnectedEvent {
   workspaceIdentity: string;
 }
 
+export interface BotRemoteWorkspaceReconnectedEvent {
+  sessionId: string;
+  workspacePath: string;
+  workspaceIdentity: string;
+  target: RemoteTarget;
+}
+
 export interface EmbeddedBrowserOpenUrlRequest {
   url: string;
   disposition: "default" | "foreground-tab" | "background-tab" | "new-window" | "other";
@@ -905,6 +912,11 @@ export interface IPlatformService {
 
   /** 订阅 Source transport 自动重连后的 logical session 换代事件。 */
   onRemoteSessionReconnected?(handler: (event: RemoteSessionReconnectedEvent) => void): () => void;
+
+  /** Subscribe to bot-triggered remote workspace reconnect success; returns a disposer */
+  onBotRemoteWorkspaceReconnected(
+    handler: (event: BotRemoteWorkspaceReconnectedEvent) => void,
+  ): () => void;
 
   /** 检查目录是否已在其他窗口打开；如果是则激活该窗口并切到对应 tab */
   activateOrSetWorkspace(path: string): Promise<{ activated: boolean }>;

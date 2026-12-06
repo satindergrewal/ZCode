@@ -1,0 +1,134 @@
+apps zcode-cli/packages bootstrap/src/app/dynamic-workflow-import.ts	588	// * journal is self-contained only for the consumed prefix; unconsumed imports come back through this rebuild, and two different tables would mean
+apps zcode-cli/packages bootstrap/src/app/dynamic-workflow-import.ts	589	// * "rebuild" becoming "build another one".
+apps zcode-cli/packages bootstrap/src/app/dynamic-workflow-import.ts	593	// *   - consumed hits are REAL rows in this run's journal; replay does not need the table -- the run's self-containedness does not depend on it;
+apps zcode-cli/packages bootstrap/src/app/dynamic-workflow-import.ts	597	// * missing_boundaries are the same thing -- "no cache available this time". The predecessor journal is thus the revised run's
+apps zcode-cli/packages bootstrap/src/app/dynamic-workflow-import.ts	598	// * liveness dependency, but only an accelerator: losing it costs money, never correctness. Log info to explain the bill later.
+apps zcode-cli/packages bootstrap/src/app/dynamic-workflow-import.ts	601	// * process and nothing writing its sessions. Passing an empty set would make the rebuilt table miss one
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	137	// The boundary check reads only an ask row's status and message_boundary, never its answer.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	146	// * Gate 3's predicate, shared by precheck and build: a missing marker has two causes -- a journal written before the marker column
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	147	// * existed, or driver-side accounting failure -- both mean "this run's boundary accounting is untrustworthy", hence strict over the whole
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	148	// * table, not just the rows that would be imported. Unfinished asks lacking boundaries are NORMAL (they never enter the import prefix), so only completed rows count.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	159	// * The three dependencies the import-cache build needs. Field names match DynamicWorkflowRunServiceDeps verbatim (this interface is a
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	160	// * structural subset), so the run service's two call sites pass deps through untouched -- one more rename layer is one more
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	161	// * wiring that can drift, and drifted wiring reads as silent degradation like "transcript hooked up but honesty check never runs".
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	166	//   * Session-transcript read side. When present, one extra SOURCE HONESTY check runs ({@link honorsBoundary}); when absent the
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	167	//   * candidate is still accepted -- the driver-side seed fulfillment still fails loudly, which is the corruption-level backstop.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	182	//   * Predecessor session ids that are QUIET (no turn being written). Affects only in-flight-ask continuation: the completed prefix's boundary is a
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	183	//   * journal fact, independent of how long the session is now.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	185	//   * ABSENT = ALL QUIET, not "none quiet". The two call sites each hold half: amend just aborted the in-flight predecessor whose
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	186	//   * interrupted turn may still be landing its last messages, so it passes the driver-computed set; the resume-side rebuild
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	187	//   * ({@link rebuildImportedCacheForResume}) faces a long-settled predecessor with no driver in this process,
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	188	//   * nothing writing its session -- absence means exactly that. The reverse polarity would make the rebuilt table miss one
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	189	//   * inFlight versus the committed one, and both sides must be the same table (see the file header).
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	195	// * Reads the predecessor journal and builds an {@link ImportedRunCache}. PURELY DETERMINISTIC: the same journal state always yields the same table.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	218	// The amendable set = any terminal state, deliberately NOT reusing plain resume's isResumableRecord: that predicate gates
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	219	// byte-identical resume (stopped), while amendment is most useful for exactly the two it excludes:
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	220	// real script failures (fix the bug, keep the cache) and completed (warm-start an extension). The two sets differ on purpose.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	229	// Ask rows grouped by actor ONCE: previously every candidate actor scanned the whole node table (O(actors x rows)).
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	288	// * An actor's importable prefix + transcript source. Any missing ingredient returns undefined (the actor reruns fresh).
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	29	//     messages, a larger M coming back is not written by a single byte, so "predecessor messages appended after this session's history"
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	290	// * DEGRADE, DON'T FAIL is the motto here (the opposite of the gate's all-or-nothing): missing prefix, missing persona, no session on the chain,
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	291	// * a cleaned-up source session -- all just "this actor has no cache"; no cache row in the journal means no cache, no lying.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	292	// * The only whole-run rejection is untrustworthy boundary accounting, which would truncate an ALREADY-ACCEPTED candidate at the wrong point.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	298	/** The actor's ask rows (grouped by actor, see {@link groupAsksByActor}). */
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	30	//     can never silently happen;
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	307	// The persona is the frozen identity the engine landed at createActor, so normally present; absence means the row was
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	308	// rewritten by some external force. Runtime comparison has nothing to compare against -- drop the candidate rather than pass {}.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	31	//   - while the successor has no own messages, a larger M copies a LATER snapshot of the same ask; order still comes from the index
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	32	//     (seed ids are pure over (session, index); recopy is upsert), so it is just extra context, never a corruption.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	322	// No ancestor on the chain holds a session for this actor (never created, or cleaned up). Full-fidelity transcript is this feature's
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	323	// verdict; without a transcript there is no context to continue -- degrade to a fresh actor.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	33	// This is also the blanket rule for every FUTURE non-journal fact: no need to prove each one cannot grow; the copy point closes it once.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	335	// The transcript count is READ ONCE: the source-honesty check and the in-flight ask's continuation position use the same number.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	336	// Reading twice means two observation windows on one fact, and they can disagree.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	35	// One exception must be called out: it is this table's FIRST number that is not a pure function of the journal -- the
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	36	// boundary of an in-flight ask's continuation (inFlight) is the predecessor session's CURRENT message count, not a journal column.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	363	// Empty prefix and no continuation deal: this candidate carries not one byte; accepting it only makes the engine create a session for an empty table.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	376	// * The ask still IN FLIGHT when the predecessor stopped (docs/execution-engine.md, "What is imported"). Five conditions, all required:
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	378	// *   1. a row exists right after the prefix and is running -- cancelled asks keep their running row, so stopped
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	379	// *      runs have one too; failed and seq holes are not "in flight", just two other reasons a prefix stops;
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	38	// It is mostly stable across the two constructions, relying on "the predecessor has settled and nobody writes its session":
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	380	// *   2. the transcript source is the predecessor's OWN row's session: the unfinished half of the conversation exists only there; a source
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	381	// *      resolved from earlier ancestors carries only complete prefixes (each hop guarantees prefix equivalence only);
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	382	// *   3. the session count is readable (transcript side present and readable) -- no count, no continuation point, nothing for the driver to truncate to;
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	383	// *   4. the session is QUIET, see {@link AmendImportOptions.quietSessions};
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	384	// *   5. the count is STRICTLY GREATER than the prefix boundary. A queued-never-dispatched ask has no extra transcript to carry, and a count
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	385	// *      equal to the boundary (or 0) would make the driver seed a "nothing but the prefix" or empty segment
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	386	// *      while marking the actor as continued -- divergence detection and transcript content would then disagree.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	388	// * Any condition failing means just NO CONTINUATION (the completed prefix still imports), matching this module's degrade-don't-fail motto.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	39	//   - at commit, {@link AmendImportOptions.quietSessions} guarantees it (the superseded predecessor just aborted; the driver waits for
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	40	//     its turn to land; sessions not waited for do not continue);
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	41	//   - at rebuild the predecessor is long terminal and has no driver in this process, so nobody is writing; the set is omitted
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	42	//     (absent = all quiet).
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	434	// * while the cache claims it never happened. Stopping at the first non-completed row is the only self-consistent reading (spec, "What is imported").
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	44	// But "mostly" is not "always", and need not be: two paths let a rebuild compute a LARGER M -- the predecessor was resumed
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	45	// again and wrote more turns (a superseded predecessor cannot be resumed, so only "revise a long-stopped run, then
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	456	// The boundary must be present: gate 3 already vetted the whole predecessor, so this is not an optimistic read but the invariant kept.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	46	// resume it" constructs this), or a late background notification landed in that session. Both only make M LARGER,
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	468	// * Walk back the resumed_from chain to the MOST RECENT ancestor run holding a session for this actor name.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	47	// and correctness never depends on M being stable:
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	470	// * Why walk the chain: if actor X hit the cache for all of run B, then B never created a session for it (lazy creation), so when B->C
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	471	// * revises and must continue X, the transcript lives in A. The count boundary survives prefix copies, so at ANY session-holding
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	472	// * ancestor, the boundary value B copied is directly usable -- that is the foundation chain-amendment stands on.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	474	// * resolvedModel and the session come from the SAME row: the pin means "do not switch models while continuing this transcript"; taking it
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	475	// * from another row is making a promise about a transcript it does not belong to.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	477	// * Cycle defense (seen) is pure defense: supersede only points to earlier finished runs, no cycle is constructible. But a corrupt
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	478	// * graph would loop forever here, and the defense costs one Set.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	48	//   - the copied-in side has its gate shut tight: seedActorTranscript writes only into targets that are empty or hold
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	49	//     nothing but this session's seed messages (property 2 in workflow-actor-transcript.ts). Once the successor writes its own
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	491	// Push the by-name row lookup into SQL and skip persona: previously every candidate actor, at every chain generation, read the whole actor table
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	492	// (system prompts included) and filtered by name.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	494	// 0 = this generation has no such actor (the chain breaks for this name); >1 = duplicate names, session-by-name becomes a dice roll.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	495	// Both stop here instead of walking further up: an earlier generation's session is not THIS transcript's source.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	50	//     messages, a larger M coming back is not written by a single byte, so "predecessor messages appended after this session's history"
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	51	//     can never silently happen;
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	510	// * The source session's current message count; undefined on read failure.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	512	// * Two readers share this single read (see {@link buildActorCandidate}):
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	514	// *   - the SOURCE HONESTY check (count >= prefix boundary). It stitches the driver's FAIL-LOUD semantics to the spec's DEGRADE
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	515	// *     semantics: the driver's seedActorTranscript throws DriverError on a short session (corruption level,
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	516	// *     property 3 there), while the spec says missing transcript degrades silently to a fresh run. Both are right, at different scopes:
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	517	// *     FORESEEABLE missing ingredients (cleaned/truncated session) should drop the candidate at build time, and the driver-side
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	518	// *     failure thus degenerates to a backstop for what truly should never happen.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	519	// *   - the in-flight ask's continuation position (see {@link resolveInFlightAsk}).
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	52	//   - while the successor has no own messages, a larger M copies a LATER snapshot of the same ask; order still comes from the index
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	521	// * Read failure counts as "cannot honor": the builder does not classify session-store errors, and any unreadable source is not a usable source.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	522	// * The counting semantics must match the driver's accounting and core's rehydration -- three readers, one access surface, see
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	523	// * the header of workflow-actor-transcript.ts.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	53	//     (seed ids are pure over (session, index); recopy is upsert), so it is just extra context, never a corruption.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	54	// This is also the blanket rule for every FUTURE non-journal fact: no need to prove each one cannot grow; the copy point closes it once.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	547	/** Actor coordinate key (same shape as the engine's refToString). */
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	552	/** Groups the predecessor's ask rows by actor, journal order preserved within a group. */
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	56	// The only IO is the journal read and the transcript-count read (both injected via narrow ports); this module never touches session storage.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	585	// * Resume-side entry: rebuild the revised run's import cache. ANY failure degrades, never rejects the resume.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	587	// * Shares {@link buildImportedCache} with the commit side -- not convenience but a correctness premise: a revised run's
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	591	// * Three reasons why rebuild-failure differs utterly from commit-time build failure:
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	592	// *   - the revised run already exists; rejecting resume turns a resumable run into a permanently stuck one;
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	594	// *   - unconsumed imports degrade to live re-execution: correct, just spending tokens that could have been saved.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	596	// * So the gate's three reasons are not even distinguished here: for resume, run_not_found (predecessor cleaned up) and
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	600	// * WITHOUT {@link AmendImportOptions.quietSessions}: by here the predecessor is long terminal with no driver in this
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	602	// * inFlight versus the committed one, and both sides must be the same table (see the file header).
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	78	// * Structurally a strict subset of the engine's JournalStorePort (production passes the journal itself). Narrowed for the same reason as
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	79	// * {@link ActorTranscriptStore}: the builder reads only these three; typing the whole port would make "the import build depends on
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	80	// * the journal's full ability set (writes included)" a true statement -- it writes not one byte. Predecessor-read-only is an invariant; let the type say it.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	89	// * Node kinds the import cache reads: asks (continuation prefix) and world rows (world-read queue). report/artifact rows never
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	90	// * enter the cache, not one is read -- a predecessor may have reported 65,536 items (docs/execution-engine.md, "Reading the journal").
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	11	// Both paths share one construction rule: a revised run's journal holds only the consumed execution prefix; unconsumed imports must be rebuilt.
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	12	// Completed entries come from the journal alone, in journal insertion order; an unfinished ask's boundary also depends on the source transcript.
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	14	// One exception must be called out: it is this table's FIRST number that is not a pure function of the journal -- the
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	15	// boundary of an in-flight ask's continuation (inFlight) is the predecessor session's CURRENT message count, not a journal column.
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	17	// It is mostly stable across the two constructions, relying on "the predecessor has settled and nobody writes its session":
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	18	//   - at commit, {@link AmendImportOptions.quietSessions} guarantees it (the superseded predecessor just aborted; the driver waits for
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	19	//     its turn to land; sessions not waited for do not continue);
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	20	//   - at rebuild the predecessor is long terminal and has no driver in this process, so nobody is writing; the set is omitted
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	21	//     (absent = all quiet).
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	23	// But "mostly" is not "always", and need not be: two paths let a rebuild compute a LARGER M -- the predecessor was resumed
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	24	// again and wrote more turns (a superseded predecessor cannot be resumed, so only "revise a long-stopped run, then
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	25	// resume it" constructs this), or a late background notification landed in that session. Both only make M LARGER,
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	26	// and correctness never depends on M being stable:
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	27	//   - the copied-in side has its gate shut tight: seedActorTranscript writes only into targets that are empty or hold
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	28	//     nothing but this session's seed messages (property 2 in workflow-actor-transcript.ts). Once the successor writes its own
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	5	// This module is amend-resume's ONLY predecessor reader; three call sites share it:
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	6	//   1. port.amend's precheck ({@link preflightAmendImport}): decides before stopping the in-flight
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	7	//      predecessor -- run_not_found / missing_boundaries; when rejected the predecessor keeps running and no row is created;
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	8	//   2. port.amend building the cache after the predecessor settles ({@link buildImportedCache});
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-import.ts	9	//   3. port.resume when record.resumedFrom is present: rebuilds the same table after a crash.

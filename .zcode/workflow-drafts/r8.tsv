@@ -1,0 +1,154 @@
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	10	// docs/dynamic-workflow/authoring.md, "Choosing a model per subagent") > this run's subagentModel
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	11	// (CreateWorkflow / AmendWorkflow's subagent_model, docs/dynamic-workflow/launch.md) >
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	114	// * Maps the persona model, the run choice and the journal pin onto AgentRuntime model config. Pure function.
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	119	// * Priority: persona-named model > this run's subagentModel > resume pin > parent session's current model.
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	12	// the resume pin (the last model actually run, from the journal) > the parent session's current model.
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	129	// * OMIT = INHERIT, EXPLICIT = REPLACE. resume/amend's resolveInput already runs this rule for subagentModel and
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	130	// * max_concurrency; the pin is the same rule applied to the IMPLICIT default: in a run without subagentModel, a
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	131	// * subagent's default is not "the parent's current model" but "the model this subagent actually ran last". Once the run has
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	132	// * subagentModel there is no default to inherit and the pin is mute; hence the pin ranks BELOW the run choice -- it guards
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	133	// * silent drift, while AmendWorkflow with subagent_model is exactly the explicit, user-visible decision (confirm dialog and
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	134	// * tool output both say "Subagents run on ..."). The legacy pin-above order made every resumed subagent with live work
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	135	// * run on the predecessor's model while run-launched and the dialog said otherwise.
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	136	// * The switch history survives: the new run's own dwf_actor row records the new choice and the predecessor's row keeps the old model, so the lineage
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	137	// * preserves "at which run it changed".
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	139	// * Why a pin at all -- it is the PERSISTED HALF of the persona-freeze invariant: the persona freezes at agent(),
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	14	// 2026-09-26 addendum: the persona model is back -- not the retired tier, but a concrete model name, resolved against the catalog into the
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	140	// * and resume rebuilds the actor from the journal. Without a pin, a parent whose main model changed between runs would
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	141	// * silently alter a frozen identity MID-TRANSCRIPT: asks before the resume by model X, after by model Y,
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	142	// * with nothing recording the change.
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	144	// * The v1 pin-miss policy (the no-run-choice path): rather fail than silently switch models. When the pin points at a model the
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	145	// * host can no longer construct (provider gone, model retired) this does NOT fall back to the parent model -- that is exactly
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	146	// * the silent identity change the pin guards. A malformed pin fails here as {@link WorkflowActorPinnedModelError};
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	147	// * a syntactically valid but host-absent model cannot be checked at session creation (that would touch the host Registry, machinery this
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	148	// * pure function deliberately avoids) and surfaces as a node error on the FIRST ask's model call -- accepted
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	149	// * deliberately: failing loudly late beats silently running another model. To switch models on resume there is one road:
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	15	// binding table at launch; this module only looks it up ({@link resolveActorPersonaModel}).
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	150	// * AmendWorkflow with subagent_model -- the run-choice branch.
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	152	// * This function does NOT produce the "which model finally ran" fact: that must be journaled, and the authority is the built child
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	153	// * runtime itself (runtime.getSessionModelSelection()). Letting the runtime say it avoids "policy thinks A,
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	154	// * runtime runs B" divergences that only double-computation creates. Persisting: dynamic-workflow-run-launch.ts's
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	155	// * journalActorResolvedModel.
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	16	// Sibling module to workflow-actor-tools.ts on the same seam: one owns the tool surface, one the model surface,
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	161	// The persona names a model: it is this subagent's explicit choice; run choice and pin are just the defaults it replaces.
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	165	// Run choice present: override whole; do not even parse the pin -- it is the default this run exists to replace.
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	17	// both expanded by the driver-side runtime factory when building the AgentRuntime.
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	171	// The pin IS the parent's current model: let the child runtime's baseline express it. "No override" is the STRONGER
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	172	// form: the baseline inherits the reasoning options too, while an identity-based override would swap them for an equivalent missing options.
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	176	// The parent changed its main model between runs. Keep the pin -- silent model switches are what it guards; to switch,
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	177	// go through AmendWorkflow's subagent_model (the branch above).
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	178	// Reasoning options are not recomputed on this path: the pin guards model IDENTITY (providerId/modelId); the journal records those two segments only.
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	188	// Parse the journal's pin. NO default provider: the pin is a locally written providerId/modelId;
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	189	// a missing provider segment means the record was not written in this format (or was edited); patching the parent's provider in
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	190	// would guess a new identity -- what the pin guards. Fail loudly.
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	26	//   * The parent session's CURRENT model selection (runtime.getSessionModelSelection()). Useful only when there is no run-level
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	27	//   * choice: to compare against the pin (is the pinned model the current main model?), deciding whether the pin branch should
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	28	//   * override at all. Absent while the parent has no selection.
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	32	//   * This run's own subagent model (CreateWorkflow / AmendWorkflow's subagent_model, read back from the journal's
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	33	//   * run-launched event). The WHOLE choice, reasoning tier included: when the user says the subagent runs
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	34	//   * GLM-5.3-Flash$high, that tier is part of the choice and must not be dropped here.
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	36	//   * Position: HIGHEST. It is the user's explicit statement for this run; present, the pin and parent model are just the
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	37	//   * defaults it exists to replace (see the function docs below). The main agent is unaffected -- this describes subagents only.
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	41	//   * The model this actor's persona names, resolved through this run's binding table into a whole choice (reasoning tier included;
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	42	//   * {@link resolveActorPersonaModel}). Position: HIGHEST -- written for this one subagent and approved by the user in the
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	43	//   * confirm dialog's bindings, more specific than "the run's subagent default model".
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	51	//   * Overrides folded into AgentRuntimeConfig. EMPTY OBJECT = no override: the child runtime's baseline already is
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	52	//   * the parent session's model choice (script-workflow-child-runtime.ts), so with neither run choice nor pin, write
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	53	//   * nothing at all: inherit the parent model.
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	6	// and "lite"/"main" have long been the same road -- inherit the parent session's current model.
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	61	// * Thrown when the pinned model cannot be constructed. Carries the pin itself: the debugger needs which model the journal pinned,
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	62	// * not a guess from a generic "invalid model reference" message.
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	76	// * The persona named a model absent from this run's binding table. Reachable only via a type assertion bypassing the compiler's 9010 rule
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	77	// * (compile-time closure of the name set; the whole table resolved at launch); carries the name and the names the table has, so the
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	78	// * debugger knows which script line and what's missing. Fail loudly rather than quietly falling back to the run's subagent model -- that runs a model the user never approved.
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	8	// So this module answers one question: WHICH model should this actor's session run on. Four sources, by priority:
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	9	// the model the persona names (the script's agent(..., { model }), resolved through run-launched's binding table;
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	96	// * Persona model name -> whole choice (docs/dynamic-workflow/launch.md, "Models the script names"). Pure function.
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	98	// * Names match the table VERBATIM: lowering reduces model("x") to "x"; the persona carries the exact string the script wrote,
+apps zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	99	// * and the table's keys are that. Returns undefined when the persona names none (defer to run choice / pin / parent model).
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	101	//   REQUIRED, not optional: optionality invites a silent-degradation runtime path -- git.* works in production but silently
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	102	//   becomes "not a git repo" in a half-wired assembly, and both failures look identical in the script. Prefer the wiring error
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	103	//   surfacing at compile time (this package's existing practice for fileSystemPort).
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	110	//   REQUIRED, not optional, same argument as executionPort: optionality invites silent degradation -- without the table
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	111	//   escalate either hangs forever (worst) or silently degrades to "capability absent", indistinguishable to the model from
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	112	//   "the author gave no escalation". Prefer the wiring error at compile time.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	122	//   OPTIONAL, same argument as actorTranscriptStore: assemblies without a store (pure replay, fake driver,
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	123	//   minimal stub) have nowhere to put bytes. Absence is NOT silent degradation -- content members reject the node with a named
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	124	//   ArtifactStoreUnavailable (script-catchable; the node journals as failed) instead of
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	125	//   falling back to the workspace or publishing an empty artifact. Preset members (chart/table/...) unaffected: declarations,
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	126	//   they never pass through the driver.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	130	//   This run's parent session id, used ONLY for artifact publishing: the store scopes writes by session
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	131	//   (zcode-artifact://<session>/<id>); that scope is the parent session.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	133	//   Paired with artifactStore (production provides both from the same app session); half-provided publishing fails
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	134	//   loudly with ArtifactStoreUnavailable, see {@link ArtifactPublishDeps}. The actor session id does not use this field -- mintActorSessionId mints that.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	139	//   Per actor-site submit profiles, computed at compile time by deriveActorSubmitProfiles (the submit path's
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	140	//   compileOnce). Optional: absent = every actor generic (legacy behavior), so assemblies without profiling
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	141	//   (snippet, fake driver, existing tests) stay byte-identical.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	146	//   The process governor's narrow port. Present, the driver gives every actor runtime a ModelRequestAdmission (via the
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	147	//   runtimeFactory input down into runtime deps): every model-request ATTEMPT passes the gate first, and cap changes fan out as
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	148	//   concurrency-changed. Absent = actors ungated (zero changes for fake/pure-replay assemblies). The engine is unaware
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	149	//   (v1's acquireSlot deleted).
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	154	//   This run's seat gate (docs/dynamic-workflow/concurrency.md, "Retuning a live run"): this run's
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	159	//   Optional: absent = this run's bound never changes mid-flight (snippet/fake/legacy assemblies), admission byte-identical
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	160	//   to before. PRESENCE also never changes a never-lowered run: requests above the bound pass in place; the gate emits
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	161	//   no event and holds no ticket.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	165	//   The actor sessions' transcript access (production: the session store itself). Two users, and MUST be the same one:
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	166	//   the ask-boundary count, and the seed-truncation copy (see workflow-actor-transcript.ts's module docs).
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	168	//   Optional: assemblies without session storage (pure-replay tests, minimal stub runtimes) have no transcript to count;
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	169	//   absent = no boundary accounting, the cost being THIS RUN CANNOT BE A REVISION'S PREDECESSOR (the service-side
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	170	//   no-marker-predecessor gate blocks it), never a wrong boundary. Seeded session creation fails loudly when absent --
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	171	//   the engine already decided to continue a transcript from the import facts; no access surface then is a wiring error.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	176	//   This run's id. Actor session ids scope by it -- a runId-less scheme would collide the same
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	177	//   site x ordinal actor of two concurrent runs into one session id (createSessionId("wf-actor-" + refToString(actor))
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	178	//   is that bug). Default "run" only preserves legacy test assemblies.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	182	//   Clock and timers (apps/zcode-cli/packages/dynamic-workflow/docs/execution-engine.md): the run stall clock, transient-failure backoff
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	183	//   re-dispatch and the bounded wait for session quiet. Injectable for fake test time; stallAfterMs defaults 20 min;
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	184	//   quiesceMs defaults {@link AMEND_TRANSCRIPT_QUIESCE_MS}; random for backoff jitter.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	192	//   Hands over this driver's SESSION-QUIET PROBE (workflow-driver-quiescence.ts). Called exactly once, at construction;
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	193	//   the caller hangs the probe on its run's registry entry -- amend asks it before continuing an in-flight ask.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	195	//   A callback rather than a tuple from createAgentRuntimeWorkflowDriver: the driver instance is built by the ENGINE
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	196	//   in makeDriver(sink), so the assembly never sees the return value. Absent = the caller does not care about quiet
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	197	//   (test assemblies, direct-harness paths).
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	203	// * Per-actor-session live state. per-actor FIFO (engine-guaranteed) -> at most one in-flight ask per session, so
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	204	//   currentInstance/pendingSubmit/accepted/cancelled are all "current instance" semantics; no per-instance split needed.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	212	//   The submit_result shape actually registered for this session. Taken from the static profile at creation; the ONLY mutating path is the runtime guard
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	213	//   (workflow-driver.ts ensureSubmitProfileFits): mono schema mismatching the actual ask downgrades to
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	214	//   generic, never back up.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	224	//   Stalled escalation Q&As, keyed by qid. Unlike pendingSubmit these MUST be plural: one turn may fire several
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	225	//   escalate calls in parallel, each an independent Q&A (bounded by escalationsUsed).
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	229	//   Escalations used by the current ask (cap-short-circuited attempts excluded -- see makeEscalatePort).
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	230	//   Per-ask counter, reset in startAsk; NOT reset by nudge turns (a nudge stays in the same ask).
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	240	//   Turn ordinals started on this session. One use: telling whether the engine started ANOTHER turn after askTurnEnded
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	241	//   (nudge takes exactly that road), i.e. whether this ask's exchange truly ended -- boundary accounting wants the END of the whole
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	242	//   exchange, not any single turn's end.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	246	//   The current in-flight turn's tail chain (executeTurn with onTurnResolved/onTurnRejected). One reader:
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	247	//   dispose waits for it before closing the runtime -- the accept path's askStats lands after settle (the turn resolves
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	248	//   only after submit), and a synchronous close would race that tail.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	252	//   This actor's model-activity surface: admission port + session-event observation (the source of waiting/executing badges).
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	259	//   Driver-side transient re-dispatches in the current ask: runner-reported transient failures (stream-recovery exhausted etc.) do not settle the node; re-run per the backoff curve.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	260	//   Reset in startAsk.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	4	// workflow-driver.ts hits oxlint's max-lines cap (400), so the driver's dependency bag
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	47	// * The actor runtime factory: given session id/actor/persona and the session submit port, produce an assembled
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	48	// * child AgentRuntime. Injecting submitPort registers submit_result for that session (core's gate is port presence).
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	5	// (AgentRuntimeWorkflowDriverDeps), the runtime factory signature (ActorRuntimeFactory) and each actor session's
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	50	// * "How to build a runtime" as an injection point: production wraps createScriptWorkflowAgentRuntime (real model adapter
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	51	// + full deps); tests use a minimal deps bag + scripted model adapter. The driver owns lifecycle and bridging only.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	53	// * May return a Promise: production persists the actor session and creates the task link before returning, and
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	54	// * session_task_link.child_session_id has an FK to session(id), so the session row must exist before the link.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	55	// The engine's ensureSession awaits createActorSession, so awaiting here is safe -- by the first ask's
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	56	// dispatch the session is fully persisted.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	6	// live state (SessionState) move here, shared by workflow-driver.ts / workflow-driver-escalation.ts /
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	64	//   * The actor's submit profile. The factory picks the submit_result kind: untyped -> do NOT inject submitPort (core's
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	65	//   * gate is port presence, so no tool); mono -> port + workflowSubmitSchema (typed);
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	66	//   generic -> port only (today's generic schema). The driver looks it up per actor site in deps.actorSubmitProfiles;
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	67	//   absent = generic.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	7	// workflow-driver-helpers.ts; the public surface (ActorRuntimeFactory) still exports from workflow-driver.ts.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	71	//   * Session escalate port. Injection isomorphic to submitPort:
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	72	//   port presence registers escalate for the session (core's gate is port presence); ALWAYS injected, never
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	73	//   opt-in -- the actor most likely to hit an unforeseen wall is the one the author did not mark.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	77	//   * The amend-resume session seed, present only when this actor consumed >= 1 imported ask entry.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	79	//   One thing the factory needs from it: resolvedModel is the PREDECESSOR-resolved model pin, to outrank
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	8	// Types only here; zero runtime code.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	80	//   tier re-resolution like a journal pin (silently switching models under a continued transcript is what pins prevent). The transcript copy itself is not the factory's job -- the driver does it AFTER the factory returns (the session row must exist first;
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-types.ts	81	//   message.session_id has an FK to session(id)).
+apps/zcode-cli/packages/bootstrap/src/app/workflow-actor-model.ts	5	// The persona model tiers (model?: "main" | "lite") are retired: after the provider rework the host has no lite source,

@@ -1,0 +1,117 @@
+Apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-start.ts	246	// (runtime-task registry = reclaim guard, BackgroundTaskStarted, terminal waiter, settlement notify).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	102	// (3)(4) Tri-state normalization for both settings, the same code as the tool.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	110	// The no-catalog message is written for the model ("omit subagent_model"); the GUI wants the reason code; with a catalog, the
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	111	// resolution diagnostics (candidate names etc.) help humans too and ride in message.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	120	// A bound equal to the default IS "no own bound": the snapshot carries maxConcurrency only when != default; one reading on both sides
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	121	// keeps "unchanged" comparisons true (the sheet sends null even with the stepper parked on default; this also catches callers passing numbers). Above-default
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	122	// bounds are this run's own, same as below-default.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	131	// (5) Nothing changed -> no new run: an amendment stops the in-flight run; no reason to pay that for a zero diff.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	136	// (6) The fork (docs/dynamic-workflow/launch.md, "On the agent"): only a concurrency change on an in-flight run applies
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	137	// in place -- same runId, no stop, no successor, no import cache. A not_live from the port (settled, or pending but engine
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	138	// not yet built) walks the table below into today's-style amendment.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	140	// The sheet's null passes to the port verbatim: only the port knows the default number; never guess twice. Absent can only mean
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	141	// "given equals default" (folded above), where the intent is precisely back-to-default.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	147	// An in-place retune also counts as "this session uses workflows" (launch.md, "On demand: activation"): post-settings
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	148	// notifications want GetWorkflowRun. retunedSettings settles synchronously; activate before it.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	160	// (7) The carried-over script ("Keeping the predecessor's script", same read road). Read AFTER the fork: an in-place
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	161	// retune keeps the same script, so a run without an archived script or with an uncompilable one can still retune its bound.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	168	// (8) Compile. The stored script may predate the current facade; on failure stop here, old run untouched.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	180	// (8b) Script-named models: this run reruns ITS OWN script, every name bound at launch; keep that table
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	181	// and re-resolve against the catalog (docs/dynamic-workflow/launch.md, "On the agent"). A since-vanished model stops here --
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	182	// same reason code as an unresolvable sheet selection; old run untouched.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	196	// ---- Up to here: zero side effects. ----
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	198	// The new run's script file, same rule and same code as the tool's script carry-over:
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	199	// if the predecessor's script file still holds these bytes, keep recording it; otherwise write a fresh draft as "not from a file".
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	200	// Without it, the model's only later road to amend this run is re-inlining the whole script. Best effort: failure
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	201	// = absent, the run starts anyway. This is the only pre-amend persistence; worst case an unreferenced draft file.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	218	// (8) Amend. The settings- prefix distinguishes logs/cards from model tool calls (tool_*) and hub launches (launch-).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	237	// Rerunning the predecessor's own script reads exactly the predecessor's launch args.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	255	// The name comes from the run's own only: an unnamed run carries none; cards/panels/notifications fall back like any unnamed run.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	256	// This used to fall back to run <id>, making the settings card and panel titles a run id,
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	257	// and the fake name propagated down the amendment chain.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	265	// Wire name ceiling predates "default concurrency", kept for old clients; it carries the default D.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	269	// Post-(9)(10) failures log without rollback: the new run is in flight, stoppable from the panel; withdrawing it mints an orphan.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	271	// Background tracking: synthesize an AmendWorkflow descriptor through the executor's registry (terminal waiter,
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	272	// settlement notify included). input.name feeds the notification subject; the tool name routes dispatch under "workflow".
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	284	// Success activates the tool surface (launch.md, "On demand: activation"): the new run's notifications want GetWorkflowRun.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	304	// The session is persisted by now (it owns a run); the title seed would go unused; an honest value suffices.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	331	// * The in-place settlement (the fork row of launch.md "On the agent"): same runId, no
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	332	// * supersededRunId, and NO second background task -- this run is already tracked; re-registering would clear the
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	336	// * no run card (two cards for one run read as two runs). No display either -- this road does not compile.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	349	// The default-equal end IS "default", so the whole field drops -- same reading as the amendment road (the sheet's
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	350	// null at default vs the port's always-absolute answer; the fold happens here). Wire key ceiling carries D.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	377	// Log and move on: the bound HAS taken effect; rolling back a line does not restore it, nor is undoing the retune what the user asked.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	393	/** The run's own name (absent when unnamed): both the settings turn and synthetic tracking follow this; never a run id as title. */
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	44	// * omit = keep, null = back to default (session model / default concurrency), value = set.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	53	/** The rejection vocabulary, verbatim equal to shared's workflowRunSettingsRejectionReasonSchema. */
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	69	// * GUI "configure": revise a run with the same script and new settings.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	71	// * The SECOND caller of port.amend and port.retuneConcurrency, isomorphic to the AmendWorkflow tool:
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	72	// * the same tri-state normalization (resolveAmendSubagentModelChoice / resolveAmendMaxConcurrency, not copied), the same
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	73	// * routing, compile and background tracker (synthesizing an AmendWorkflow descriptor). Differences: no model turn, no
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	74	// * confirm dialog (clicking Apply in the sheet IS consent, and the script is the approved one), args inherit the predecessor
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	75	// * (inheritArgs), and a queued controlOnly settings turn records it into the session.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	77	// * Concurrency-only changes on an in-flight run take effect IN PLACE at the fork below: same runId, no stop, no successor.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	79	// * Fixed order: every step before port.amend / port.retuneConcurrency fails side-effect-free -- the old run
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	80	// * keeps running, no new row, no messages.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	89	// The capability registers only when the port has amend and getScript; missing here = wiring fault, not user input.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	93	// (1) The run must exist and belong to this session -- a command sent to a session amends only that session's runs.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-settings.ts	98	// (2) A completed run replays every ask from cache; new settings have nowhere to land. A superseded run lives on in its successor.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	103	// parse_error / read_error: file exists but broken. Same next step as not-found for the GUI and the user (this name won't
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	104	// run), so normalize to not_found; but the message says file problem, not name problem, so the user fixes the file not the name.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	124	// (2) Compile. Any diagnostic rejects -- the same principle as CreateWorkflow for non-compiling scripts (launching a
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	125	// doomed run only delays the same error). Diagnostics go into message, bounded.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	127	// Script-named models resolve through the same code as CreateWorkflow (docs/dynamic-workflow/launch.md, "Models the script
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	128	// names"); unbound names are 9011, rejected as compile_failed together with the diagnostics.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	143	// ---- Up to here: zero side effects: no run, message, event or task. ----
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	147	// Port absent (stub / unit-test hosts): the GUI gets the capability-unsupported surface. Never degrade into "pretend launched".
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	151	// Init context and persist the parent session BEFORE submitting. An actor's session_task_link references
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	152	// the parent via parent_session_id; without the parent row the first actor creation fails on the FK.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	153	// The parent session titles itself with the workflow name; later launch turns reuse it idempotently. On submit failure the GUI
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	154	// reclaims the empty session via deleteSession after the rejected ACK.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	157	// Direct launch activates the tool surface (launch.md, "On demand: activation"): post-launch notifications want the model to call
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	158	// GetWorkflowRun; after persistence, so the entry has a session to hang on.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	161	// (3) toolCallId: launch- prefix, distinguishable in logs/tool cards from model tool calls (tool_*) and resume re-arms.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	164	// Launch anchor: a direct launch has no user turn; mint a UUID v7 serving as both
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	165	// the run's run-launched.inputId and the controlOnly launch turn's inputId -- the launch turn's run card and the subagents'
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	166	// agent_step therefore hang under one message.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	168	// The declared phase table reads the same "analysis -> bounded display graph" projection as the launch turn display
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	169	// (phases come from the control-flow layer; the causality graph alone has none), then the same createWorkflowPhaseNames -- one script, one sidebar track, both roads.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	172	// The concurrently-running table indexes into phaseNames, so it must come from the same graph, the same projection.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	176	// (3b) Working copy. Hub-direct and CreateWorkflow's saved source are the same thing, so copy by the same
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	177	// rule: byte-for-byte (metadata block included), the saved definition untouched. Failure = no scriptPath; the run still starts,
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	178	// the terminal notification just has no editable file to point to.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	181	// (4) Submit the launch. Submit failure (rejected/thrown) exits before the launch turn -- never swallow into a success-with-runId.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	204	// Graph and script ride the launch turn: the run detail panel and turn-end run card locate the origin row by toolCallId and read display.causalityGraph
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	205	// and input.script; a direct launch has no tool row, so hang the same display and script on the launch metadata
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	206	// (else the direct-launched run's panel has no graph/script). display uses the same analysis->display-graph
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	207	// projection as CreateWorkflow, all three tiers (sites/phases/subagent cards) present -- this used to hand-assemble args with only the causality graph,
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	208	// leaving sites without phases or agent cards, the panel a bare spine.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	222	// Post-(4) failures log without rollback: the run is in flight and cancellable; withdrawing it would mint an ownerless orphan.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	224	// (5) Launch turn: user-visible message (synthetic + workflowLaunch metadata) + history + controlOnly turn
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	225	// boundary; session title = workflow name (ensureSessionPersisted titles by first input).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	245	// (6) Background tracking: synthesize a CreateWorkflow descriptor through the executor's own trackBackgroundTask
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	58	// * the whole point: clicking in the hub IS the consent), and a controlOnly launch turn records the user's
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	59	// * real action into the session (the model first hears of the run on completion/question notification).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	61	// * Fixed order; steps (1)(2) fail BEFORE any persistence (no run, message, event or task); failures after (4) only log,
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	62	// * no rollback (the run is in flight, cancellable from the panel), still returning ok.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	75	// (0) Reject busy sessions. This method only makes sense for a fresh empty session; queueing a launch into the active turn needs controlOnly
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	76	// turns coordinated with provider grammar (future "join this session" work). The GUI only sends it for empty sessions, so normally untriggered.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-start.ts	83	// (1) Parse + args validation: reuse create-workflow-source's normalization (second caller, not copied).
+apps zcode-cli/packages bootstrap/src/app/dynamic-workflow-run-start.ts	57	// * notify/cancel/resume/detail. The only differences: no ToolExecutor.execute (skips permission checks + alwaysAsk --
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-settings.ts	333	// * settlement surface of a never-stopped run per AmendWorkflow's rearm rule.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-settings.ts	335	// * The settings turn still records, but amend carries no predecessorRunId: absent = applied in place; the renderer draws one line,
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-start.ts	247	// input.name feeds the notification subject (workflowTaskSubject); name: CreateWorkflow puts per-tool lifecycle
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-start.ts	248	// dispatch under "workflow" -- notify/cancel/resume/detail untouched.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-start.ts	285	// * The launch turn's model-facing sentence (English, not localized -- it enters the provider transcript, what the model reads next turn).
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-start.ts	286	// * With args, attach them as a JSON block; the last sentence always discourages relaunching (the run is in flight; progress returns via notifications).
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-start.ts	305	// * Merge compile diagnostics into one bounded text (L{line}:C{column} {message} per item). Shared by hub launch and GUI "configure":
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-start.ts	306	// * both hand diagnostics to the GUI's bounded mono block via the ACK message.
+apps zcode-cli/packages/core/src/runtime/methods/dynamic-workflow-run-settings.ts	43	// * The GUI "configure" request (docs/dynamic-workflow/launch.md, "The command"). Both settings keep the tool's tri-state:
+apps zcode-cli/packages/core/src/runtime/methods/dynamic-workflow-run-start.ts	32	// * (house rule: decide on codes, not text), message carrying the human-readable cause for inline GUI display.
+apps zcode-cli/packages/core/src/runtime/methods/dynamic-workflow-run-start.ts	48	/** Bound of the merged compile diagnostics (about 2KB): diagnostics travel in the ACK message; oversized stacks are not readable. */
+apps zcode-cli/packages/core/src/runtime/methods/dynamic-workflow-run-start.ts	52	// * The hub directly launching a saved workflow.
+apps zcode-cli/packages/core/src/runtime/methods/dynamic-workflow-run-start.ts	54	// * It is port.submit's SECOND caller, isomorphic to the CreateWorkflow tool path: the same saved normalization
+apps zcode-cli/packages/core/src/runtime/methods/dynamic-workflow-run-start.ts	55	// * (resolveSavedWorkflow + validateWorkflowArgs, not copied), the same background tracker
+apps zcode-cli/packages/core/src/runtime/methods/dynamic-workflow-run-start.ts	56	// * (trackExternalBackgroundTask feeding a synthetic CreateWorkflow descriptor); the resulting run is indistinguishable for
+apps/zcode-cli/packages/core/src/runtime/methods/dynamic-workflow-run-start.ts	30	// * Structured result of startSavedWorkflowRun. Success carries the run's two linkage keys (runId == backgroundTaskId ==
+apps/zcode-cli/packages/core/src/runtime/methods/dynamic-workflow-run-start.ts	31	// * cancelBackgroundWork's workId; toolCallId links the tool card -> detail page); failure keys on reason

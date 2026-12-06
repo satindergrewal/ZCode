@@ -1,0 +1,126 @@
+Apps zcode-cli/packages/bootstrap/src/app/workflow-driver.ts	35	//      writing no dwf_node row. The escape hatch is cancelAsk -- it rejects the parked escalation deferred too.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	111	//   * Runs that requested admission on this key (observers aside). The growth cap sees only their registered bounds: a big run
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	112	//   * on another model must not raise this key. Removed when the run clears its bound.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	123	// Never let a cooldown timer pin the process: after a run ends or at exit it gets no vote.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	137	/** Bounds registered by in-flight runs (setRunBound/clearRunBound). */
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	138	/** Run-level stall clock (decision 4): every actor's success/retry beats land in this one table. */
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	143	// Lazy bucket, seed = default concurrency; run churn never resets it (only 5-minute idle does, decisions 19/20).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	16	//      -> handler returns success (parking turnControl to stop the turn) -> executeTurn resolves -> report askStats only
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	163	//   * Fan-out: only runs with in-flight/queued requests on this key now (decision 8); alsoTo adds recipients for bound-driven
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	164	//   * changes (runs registered on this key -- see refreshGrowthLimit).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	17	//      (not askTurnEnded: the engine already settled this ask).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	18	//   2. reject (repair within the turn): respondToSubmit(reject, violations) -> deferred resolves
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	185	//   * Recompute a bucket's growth cap: max(2D, largest registered bound among users), and TRY to jump straight to that
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	186	//   * largest bound (docs/dynamic-workflow/concurrency.md, Seeding): a run tuned to 32 makes the cap 32 on the spot,
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	187	//   * not one step per four successes. Below-cap squeezes lower it at once (limit_lowered); a jump rejected within five minutes
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	188	//   * is refused by the controller (no seeded), and the cap climbs as usual.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	19	//      {accept:false, violations} -> handler throws -> error tool_result (no turnControl) -> same turn continues
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	190	//   * Both changes originate from a RUN's bound, not a request, so fan-out goes beyond currently-engaged runs to
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	191	//   * every run registered on the key -- at retune the raised run may have zero requests in flight.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	20	//      -> model retries -> another respond -> another deferred. Exhausted repair budget: engine calls cancelAsk.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	21	//   3. nudge (turn ended unaccepted): executeTurn resolves without accept -> report askTurnEnded -> engine decides nudge
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	210	/** First admission request by a run on this key: record it; its registered bounds count into this bucket. */
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	22	//      -> respondToSubmit(nudge) (NO parked deferred now; the turn ended) -> a BRAND-NEW executeTurn
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	224	//   * A ticket for an admitted attempt: the event mapping stays consistent. Settles on any terminal mapping (idempotent); release()
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	225	//   * without a terminal event counts as ended. Post-settlement publish/release are lazy -- on rare paths the runner
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	226	//   * (post-attempt backstop events) may still deliver.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	23	//      on the same persistent runtime (the nudge prompt).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	238	// Fan out BEFORE decrementing in-flight: the request causing this change is this run's and still engaged -- else a halving caused by a run's only
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	239	// in-flight request would skip that very run as no-longer-in-flight.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	25	// Three-value -> two-value verdict mapping (engine SubmitVerdict ternary; contracts WorkflowSubmitPort binary):
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	251	// Built by. See docs/dynamic-workflow/concurrency.md, Park and unpark.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	26	//   accept -> {accept:true}; reject -> {accept:false, violations} (Violation 1:1); nudge -> no deferred, new turn. See respondToSubmit.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	278	// Non-retryable rate limiting:
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	279	// a main-line/tool-side 429 like 3008, terminal per the classifier, is still literally a concurrency signal --
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	280	// treating it as chain-end would leave the cap never lowered by it. Quota codes take this branch too: one extra halving, the run stops, harmless.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	29	// A FOURTH timeline (escalation Q&A) runs at the same layer:
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	30	//   4. escalate: model calls escalate -> handler blocks in escalatePort -> driver mints qid, parks the deferred,
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	31	//      registers the question in the escalation registry, and emits escalation-raised on both tracks (journal + emit) -> the main agent
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	32	//      looks the table up via the run service's resolveQuestion -> driver.respondToEscalation resolves the deferred and emits
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	33	//      escalation-resolved -> tool result = answer text -> the actor's turn continues in place; the ask settles as usual.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	34	//      The engine core is UNAWARE: escalation happens inside the driver's ask boundary (same layer as repair/nudge turns),
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	38	// transcript-only; the machinery lives in workflow-actor-transcript.ts, this file orchestrates (the three implementations in
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	39	// the modules named below):
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	40	//   - ASK-BOUNDARY ACCOUNTING: after each exchange (repair/nudge turns and post-submit closing messages), write the actor
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	407	// No queueing, no cooldown (decisions 37/47); observe inside grant. The fast path always hits, so the runner never emits
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	408	// queued/admitted for the main agent's requests (decision 44).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	41	//     session's persisted message count into that ask's journal row. Every ask -- any run is a future
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	418	//   * Post-settlement resource release (the engine calls exactly once after run-settled; see WorkflowDriver.dispose).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	42	//     revision's predecessor.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	420	//   * Run the SAME chain app session-close runs for every actor runtime -- closeBrowserSession internally
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	421	//   * beginShutdown, node_repl release, browser close; a second subagent-teardown chain would drift.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	422	//   * execution/MCP/session store stay (the child owns none). Sessions with in-flight turns wait for the tail
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	423	//   * (see SessionState.turn); close failures warn, never throw settlement. All three tables clear.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	425	//   * SYNCHRONOUS, deliberately not awaiting in-flight turns -- the engine contract releases resources right after settlement. The cost:
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	426	//   * settlement resolved does not imply the aborted tail finished; so while releasing, record each session's
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	427	//   * current in-flight turn into the quiet ledger -- amend reads it to trust (or not) a session's message count. The pairing lives in
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	428	//   * {@link releaseActorSessions} (full argument in workflow-driver-quiescence.ts's header).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	43	//   - TRANSCRIPT TRUNCATION: createActorSession with a seed copies the source's first N messages into the minted session, then rehydrates.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	437	// * Process-level singleton (decision 5): default concurrency computed on first use; each app's (session's) main runtime hooks its
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	44	// *   run must not jump other runs' queues via the fast path.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	44	// This round adds a third, transcript-only too, housed in its own module (workflow-driver-quiescence.ts):
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	45	//   - SESSION-QUIET REGISTRATION: at dispose, record per session whether a turn is still writing. When amending an in-flight predecessor, amend
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	45	// * - admit: queue (round-robin across runs) until inFlight < cap and no Retry-After cooldown; aborted signal
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	46	//     needs it to judge whether the counted message total is trustworthy before continuing the unfinished ask.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	46	// *   dequeues and rejects (reason signal.reason).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	47	// * - subscribe: cap changes on any key this run touched; fan-out only to runs with in-flight or queued requests on that key
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	48	// *   (decision 8).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	49	// * - setRunBound/clearRunBound: this run's own bound (registered at launch, overwritten per retune, cleared at launch settlement).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	50	// *   It raises the growth cap of keys this USED: max(2D, the largest bound among them)
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	51	// *   (docs/dynamic-workflow/concurrency.md, The governor) -- a run tuned to 40 is the only way the bucket cap reaches 40,
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	52	// *   else most of 40 subagents stall waiting-for-slot.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	64	//   * The main agent's admission: acquire passes immediately -- no queue, no cooldown -- but counted inFlight
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	65	//   * and signal-feeding (its request providers are equally visible). The main agent's turn is never blocked by workflow traffic.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	73	/** Default concurrency D: bucket seed and idle-reset target; auto-grows to 2 x D. Computed once at startup. */
+apps zcode-cli/packages bootstrap/src app workflow-concurrency-governor.ts	42	// * - tryAdmit: synchronous fast path -- ticket only when the gate is open AND nobody queues; else undefined, caller falls to
+apps zcode-cli/packages bootstrap/src app workflow-concurrency-governor.ts	43	// *   admit and reports waiting-for-slot. Skipping the fast path while others wait is fairness: a request-heavy
+apps zcode-cli/packages bootstrap/src app/workflow-concurrency-governor.ts	10	// no slot held during backoff sleeps. The ticket is that attempt's state-event sink: the runner feeds the attempt's
+apps zcode-cli/packages bootstrap/src app/workflow-concurrency-governor.ts	11	// ModelNetworkStatus events into the ticket too, and the governor reads the outcome from it. This design
+apps zcode-cli/packages bootstrap/src app/workflow-concurrency-governor.ts	12	// drops adapter-level addStatusSink: one event must not feed twice (ticket + adapter sink).
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	1093	/** Overflow degradation (05, two-tier backpressure): clear buffers, re-send a snapshot frame to re-align. */
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	119	//   * This connection's clientHello declared workflowRun.* delta support. Kin to deliveryProfile: trusted-host
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	120	//   * injected, not UI-selectable at subscribe. Default false -- absent bit means legacy consumer.
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	152	/** Byte floor (default 1MiB); the effective ceiling is conversationSubscriberBufferByteLimit. */
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	154	/** Conservative bound of the current wire snapshot logical frame; default 0 = floor-only verdict. */
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	202	// * Subscriber buffer's true byte cap = min(max(floor, snapshot bound), 16MiB - 64KiB) (05, 3).
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	203	// * Fix rationale: overflow means trading backlog deltas for a smaller snapshot; the legacy fixed 1MiB let one large
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	204	// * delta (a 3MiB bash-output tool row upsert) degrade to snapshot, while that same row in the
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	205	// * tail window makes the snapshot only bigger, and the client whole-replaces, dropping paginated history, so the turn navigator
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	206	// * re-pages fully -- once per turn on long sessions. The outer clamp leaves assembly headroom; delta frames stay <=16MiB.
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	302	/** Config seed injection: writes projection initials directly, no delta, no event log. Semantics: ProductProjection.seedConfig. */
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	308	/** Share-import notices are static read-only metadata, outside delta/revision; idempotent to re-seed after hydration. */
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	316	/** Usage seed: cold recovery overlays persisted token levels onto the transcript-synthesized zeros. */
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	329	//   * Delivery snapshot: rows carry the tail window only (snapshotTailWindowRows);
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	330	//   * totalCount/firstRowId keep the full-order view -- the client tests window[0].rowId === firstRowId
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	331	//   * for at-top, pulling earlier history via rows/range. The projection's internal snapshot stays full
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	332	//   * (rows/range source + findRow/messageId anchors need it), trimmed only at frame build.
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	361	//   * One subscriber's snapshot frame: profile picks row visibility, the capability bit picks full vs legacy workflowRuns.
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	363	//   * Snapshot and deltas must share the tier: a legacy client receiving whole-key patches would fail the WHOLE frame
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	364	//   * if a snapshot suddenly carried 512 nodes (its .max(256); parse errors on known keys do not peel one key).
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	376	//   * Folding uses the CURRENT projection, so replayed historical deltas fold to terminal -- intermediates skipped, terminal consistent,
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	377	//   * matching coalesce's existing behavior (conversation-workflow-run-deltas.ts header).
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	389	//   * The admission-candidate projection: the same intent as a full QueueItem, covering text and attachment refs.
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	390	//   * QueueItem metadata is no smaller than the post-launch user row, so anything passing this gate cannot become
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	391	//   * untransmittable at the first snapshot. Read-only; writes no admission/event log.
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	448	// Use the longest regular representation this publisher can produce for subscriptionId/time/seq, so the measure is not payload-only.
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	564	/** Apply an authoritative event: advance the projection + ledger + fan out flush buffers to subscribers. */
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	628	//   * The gateway used to delete the publisher and build a new one: projection recovered, but the old instance's
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	629	//   * subscription registry/ownership/in-flight reservations vanished. Rematerializing is state replacement within one topic authority:
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	630	//   * existing subscriptions must resync, never re-identity.
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	636	// Replay must not clear the live projection/log/subscription delivery first and then replay row by row:
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	637	// any reducer throw leaves the topic half-replayed. The candidate publisher holds no subscriptions;
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	638	// only after full replay (logical-size check included) does one adopt swap the authority data plane.
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	647	// A conservative-bound overflow does not mean the authority exceeds it: restart from an empty candidate with the original per-event
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	648	// atomic admission, keeping the 16MiB fail-closed and reject-one-oversize-continue-terminal semantics.
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	66	// * Cold replay measures ad-hoc deltas at high frequency; TextEncoder would allocate a fresh Uint8Array per measurement.
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	67	// * The CLI always runs on Node: compute the exact UTF-8 length of the same JSON text here, no approximation.
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	718	// 4b-2: plugin resource notifications ride live deltas only, never cold-start measurement.
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	793	/** Production gateway entry: even the initial frame commits only after the physical batch is fully accepted. */
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	859	// resume: keep the in-window (base.seq, current] replay, the same filter->encode->coalesce pipeline as live continuation.
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	97	//   * Whether this subscription understands workflowRun.* key-level deltas (handshake capability bit, injected by the trusted host).
+apps zcode-cli/packages bootstrap/src zcode-protocol-v4/conversation-topic-publisher.ts	98	//   * false = legacy consumer: deltas fold into whole-key patches, snapshots trim to the legacy surface (conversation-workflow-run-deltas.ts).
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-fill.ts	15	//      askSubmitAttempted -> engine validates -> respondToSubmit(accept) -> deferred resolves {accept:true}
+apps zcode-cli/packages/bootstrap/src/app/workflow-concurrency-governor.ts	9	// Gate granularity: EVERY model-request attempt. acquire before each attempt, release at its end;
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver.ts	13	// Three timelines (this file's core invariants):
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver.ts	14	//   1. accept: model calls submit_result -> handler blocks in port.respond -> driver reports
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver.ts	37	// amend-resume adds two driver-private concerns, both

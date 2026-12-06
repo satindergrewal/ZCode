@@ -285,6 +285,7 @@ export type {
   OpenInEditorOptions,
   PostUpdateReleaseNotesPayload,
   RemoteConnectionRuntimeLog,
+  BotRemoteWorkspaceReconnectedEvent,
   RemoteSessionClosedEvent,
   RemoteSessionReconnectedEvent,
   RemoteServiceSession,

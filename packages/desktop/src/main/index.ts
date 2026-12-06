@@ -1746,7 +1746,6 @@ function confirmWindowCloseWithQuitBlockers(win: BrowserWindow): boolean {
     icon: nativeImage.createFromPath(iconPath),
   });
   return result === 0;
->>>>>>> upstream/main
 }
 
 function confirmAppQuit(originWindow?: BrowserWindow | null) {

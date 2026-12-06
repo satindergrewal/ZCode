@@ -1,0 +1,92 @@
+apps/zcode-cli/packages/core/src/runtime/methods/session-fork.ts	72	// A highspeed Selection is single-turn execution fact with selectionScope=execution (highspeed-card-spec 5),
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	73	// valid only paired with the same turn's requestAuth. A child inheriting it would reside on a credential-less highspeed Provider:
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	74	// users would see "the original model did not carry over" and the child's first turn would fail ModelRequestAuthMissing.
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	75	// So skip such messages, keep searching for the latest plain selection, finally falling back to the runtime's resident Selection.
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	98	// A highspeed Provider must not become the child's resident Selection (see modelSelectionFromMessage);
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	99	// when the caller passes one explicitly, skip it too and fall back to history plain / runtime resident Selection.
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	136	/** The complete child-local identity pre-allocated once by stable/compact-edit forks. */
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	451	// hydrate reads part metadata only; a standalone source keeps the fork boundary and does not change checkpoint MCS behavior.
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	471	// The branch notice belongs to the new branch's history and must agree with its persisted state.
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	560	// hydrate reads part metadata; writing only info.source degrades to plain user text.
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	613	// Keep the original stable fork's permission choices; a new entry must not overwrite them with the parent task's current permission.
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	618	// Side-chats deliberately do not copy Goal target/verifier entries; handing the
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	619	// parent message's goalBoundary to the strict fork clone would make any Goal state demand a nonexistent
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	620	// child-local identity. Drop only the Goal-recovery boundary; keep the parent body as model context.
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	689	// Side-panel history inheritance is for the model's reference; the UI starts blank so it is not mistaken for a plain fork.
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	759	// The selection entry commits in the same transaction as child/message/verifier; otherwise the child's first registration reads
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	760	// live state while cold recovery falls back to workspace default thought. Disk wrapping of the entry is the adapter's job.
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	761	// Plan must enter the atomic child bundle together with permission; copying only the creation-time permission is not enough.
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	812	// * Side-panel creation uses the parent active transcript's stable persisted boundary. While generating, keep only the committed
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	813	// * real-user input of the current turn, excluding later assistant/tool deltas; goal, queue and blocking runtime state are not copied.
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	881	// Legacy workspace-fork compat branch. V4 stable/compact-edit entries build the full bundle directly and
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	882	// must not pass through these child-only metadata primitives, or the per-row backfill window returns.
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	905	/** Legacy workspace/checkpoint fork; V4 stable and compact-edit must not call it. */
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	937	// Forks happen after edit-resend and compaction; the copy source must be UI-transcript semantics.
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	938	// activeSessionMessages is model-resume semantics and truncates old worklogs at compact boundaries;
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	939	// a fork child keeps pre-fork visible history but still excludes post-rewind/edit stale branches.
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	979	// A plain conversation fork has no workspace checkpoint, yet the UI needs a structured fork notice to render the divider.
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	980	// Copying history alone left the forked session's first screen without the provenance boundary.
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	1060	/** V4 running stable fork public entry: pure transcript copy, no workspace checkpoint read/restore. */
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	1090	/** compact-covered edit: copy the active conversation prefix before the target's real user input. */
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	1139	// * The stable resolver has given the target product turn's single segment. core keeps the active-transcript prefix before the segment start
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	1140	// * and requires ordered ids strictly consecutive within the active branch; no expansion past the boundary by
+apps zcode-cli/packages core/src/runtime/methods/session-fork.ts	1141	// * parentID or same-assistant-turn heuristics.
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	1326	// anchor present but missing from messageIdMap = the verified assistant postdates the fork (not copied):
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	1327	// this is fork-history boundary filtering, correctly skipped -- the child inherits only pre-fork verifier timeline.
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	1335	// A legacy entry without an anchor is no longer skipped silently -- verifier
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	1336	// facts still copy (no anchor to bound by; keep for provenance), local anchor defaults absent, and readers
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	1337	// treat no-anchor as end-of-known. anchorTurnId points at a parent runtime turn (the child has
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	1338	// no such turn) and always downgrades to originAnchorTurnId.
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	1354	// A verifier entry is the goal iteration's persisted boundary; after a fork it must copy to the
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	1355	// child session with the anchor assistant rewritten to the child message id, or UI recovery loses the divider.
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	1409	// The fork keeps the full visible transcript (no compact provider-scope trim), but rewind-branch
+apps zcode-cli/packages core/src/runtime/methods/session-fork.ts	1410	// and runtime resume / cold projection must share one pure selector.
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	1494	// Post-compact the active branch holds only summary user+assistant; the UI filters summaries.
+apps zcode-cli/packages/core/src/runtime/methods/session-fork.ts	1495	// When forking at that assistant, re-attach the real user input its parentID points at before the compact boundary:
+apps zcode-cli/packages core/src/runtime/methods/session-fork.ts	1496	// visible history bubbles survive while resume still starts at the last compact boundary, model context unchanged.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/v4-bridge.ts	280	// Retry/edit must keep the original row's attachment provenance; re-enumerating fields would lose the material marker.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/v4-bridge.ts	543	// * The fork-bundle commit is the command's point of no return; later catalog/model/resume/snapshot steps only restore reachability.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/v4-bridge.ts	544	// * Failure there must leave retryable facts and a warning, but never flip a durable accepted child to failed.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/v4-bridge.ts	577	/** Narrowed context for persisting turn-terminal elapsed; the structural type guarantees compatibility with the full server context. */
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/v4-bridge.ts	589	// * Turn-terminal hook: lands the projection's accumulated real elapsed split into transcript metadata.highspeed.
+apps zcode-cli/packages/bootstrap/src/zcode-protocol/v4-bridge.ts	590	// * Root cause (2026-08-31 audit #1): the gateway fires it for every TurnComplete/TurnError, and the projection writes
+apps zcode-cli/packages bootstrap/src/zcode-protocol/v4-bridge.ts	591	// * modelDurationMs/toolDurationMs for plain turns too, so the legacy both-undefined guard never fired:
+apps zcode-cli/packages bootstrap/src/zcode-protocol/v4-bridge.ts	592	// * every plain turn terminal did a full sessionStore.messages() scan,
+apps zcode-cli/packages bootstrap/src/zcode-protocol/v4-bridge.ts	593	// * returning only at missing metadata.highspeed -- hot path O(N) IO for long sessions for nothing.
+apps zcode-cli/packages bootstrap/src/zcode-protocol/v4-bridge.ts	594	// * The userInput row carries the persisted highspeed identity; short-circuit on it before scanning.
+apps zcode-cli/packages bootstrap/src/zcode-protocol/v4-bridge.ts	636	// fallbackAt exists only in the live projection: write it into the transcript at terminal so HighspeedMetricsUpdated and cold
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	637	// hydration keep it (spec 5).
+apps zcode-cli/packages bootstrap/src/zcode-protocol/v4-bridge.ts	685	// Highspeed execution material carries ephemeral credentials: keep in memory keyed by session/sourceCommandId only, never into
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	686	// TurnSteerQueued, snapshots or the transcript. Missing after a CLI restart, promotion falls back to the original model.
+apps zcode-cli/packages bootstrap/src/zcode-protocol/v4-bridge.ts	731	// After a paused queue resumes, old items exist only in the projection, not the new activeTurn memory; plain text must
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	732	// queue-head like typed /goal and /compact, so new input cannot jump old paused items.
+apps zcode-cli/packages bootstrap/src/zcode-protocol/v4-bridge.ts	832	// session_input has an FK to session; a draft persists only in startPromptTurn's later phase, so writing the ledger first would
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	833	// FK-fail and leave no authoritative record before accepted. admission therefore runs the runtime's unified
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	834	// first-persist boundary, then the ledger; the handler only executes afterwards.
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	841	// This is the pre-execution ledger's intended delivery; TurnSteerQueued idempotently updates the same row with the actual
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	842	// delivery/fallback reason. startNow must not pose as queue, or post-restart discarded diagnostics lie.
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	1157	// Reason: feedback must land in the transcript before a CLI restart can restore it via cold hydration;
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	1158	// eventStore/projection advance later, and a failed retry can still complete idempotently from the same persisted fact.
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	1195	// -- Transition hooks (sunset: M5 wave 2) -------------------------------------
+apps zcode-cli/packages bootstrap/src/zcode-protocol/v4-bridge.ts	1255	// Group tasks trigger on the first real need; persist isolation authorization before opening tasks and config.
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	1256	// Plain desktop drafts stay deferred.
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	1327	// A fork inherits the fork-point session selection; highspeed-turn messages record single-turn execution Selection -- skip and fall back to the parent's resident selection.
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	1602	// The gateway's single READY promise owns concurrency and watermark; the binder only restores the runtime and returns M0/M1.
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	1734	// Hiding the composer cannot stop stale child tabs from chatting. Type admission must precede
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	1735	// ledger/input-history writes; a detached child without a record gets metadata-only checks, never a second runtime.
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	1821	// The dwf event log: capability lives on the app (present only when the run service built); never degrade to an empty page here --
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	1822	// the gateway returns structured capability-unsupported so the renderer can tell no-events from no-capability.
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	1910	// Detached live children such as dwf workflow actors/subagents have no bootstrap record of their own
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	1911	// (events route through the parent record's sink via ingestDetachedLiveSession).
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	1912	// context.sessions.get missing the record must not return synthesized:false --
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	1913	// else first-subscribe performHydration takes the keep-healthy-live-publisher early exit,
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	1914	// the durable three-source merge never runs, and a live-only-fed projection loses every
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	1915	// persisted body that never appeared as a live event. amend-resume copies the predecessor transcript prefix straight
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	1916	// into the session store to seed the actor session;
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	1917	// that prefix is exactly this case, so the sidebar actor transcript would keep only this session's live delta;
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	1918	// post-crash warm windows likewise miss pre-crash actor messages.
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	1919	// Use resolveConversationBackingRecord instead: with no record of its own, fall to the parent record by persisted
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	1920	// parentID, borrowing only its shared event/artifact stores, while event reads still use
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	1921	// the child's own sessionId (the script workflow child runtime shares the parent event store,
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	1922	// events filed under the child sessionId), so sourceEventSeq remains the child's true watermark.
+apps zcode-cli/packages bootstrap/src zcode-protocol/v4-bridge.ts	1923	// Cost: the contextWindow denominator resolves via the parent record's current model, not the actor's -- display-layer only.

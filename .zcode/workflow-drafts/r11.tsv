@@ -1,0 +1,151 @@
+apps/zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-fill.ts	2	// Dynamic Workflow Run Service: fill one waiting hole's body.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-fill.ts	4	// docs/dynamic-workflow/launch.md "The FillWorkflowHole tool"; engine docs "Holes" -> "The fill
+apps zcode-cli/packages/bootstrap/src app/dynamic-workflow-run-fill.ts	5	// service checks". This is DynamicWorkflowRunPort.fillHole's body; same posture as retuneConcurrency,
+apps zcode-cli/packages/bootstrap/src app/dynamic-workflow-run-fill.ts	6	// opposite of the three launch entries: it mints no run, it speaks to one already in flight.
+apps zcode-cli/packages/bootstrap/src app/dynamic-workflow-run-fill.ts	8	// The order is the whole semantics, and REJECTION = ZERO SIDE EFFECTS (the hole keeps waiting):
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-fill.ts	9	//   1. find the run (journal row U registry) -> run_not_found; not in flight in this process -> hole_not_waiting;
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-fill.ts	10	//   2. read the run's current script, collect the site table, find the open hole by site id -> missing/filled -> hole_not_waiting;
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-fill.ts	11	//   3. splice the body as the call's last arg (spliceHoleBody), run the submit-grade analysis over the WHOLE effective script,
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	12	//      then check named models against this run's binding table (diagnostics split body/draft by position) -> compile_failed;
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	13	//   4. site stability recheck (checkSiteStability): every old id present, positions shifted only by inserted lines, new ids all
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	14	//      written by this fill (the filled hole's prefix, or holes newly left in the body and their inner sites) -> otherwise a host fault ->
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	16	//   5. via the control surface hand holeBodies[siteId], the effective script and its site/phase tables to the engine (fillHole, one
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	17	//      synchronous step: rewrite the run row, record hole-filled, release the stalled branch) -> not_waiting/settled ->
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	19	//   6. only after the engine accepts, touch host state: the registry entry takes the effective script's facts, the draft is rewritten IN PLACE,
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	20	//      scriptPath unchanged. A draft-write failure never undoes the fill -- the journal is truth; the draft is a handle.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	22	// The only host-side persistence BEFORE the engine is the new draft for a run WITHOUT one: its path must ride hole-filled into the journal
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	23	// (cold readers find the draft by it after restart), and the event is recorded in the engine's same synchronous step, so mint first. If the engine
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	24	// then rejects (race: just settled / not waiting) delete that just-minted file -- "never delete drafts" means ones
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	25	// the MODEL edited; a file minted milliseconds ago by this call, seen by nobody, is not that.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	51	//   * Per-run fill serial chain (see {@link fillDynamicWorkflowHole}): runId -> that run's last queued
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	52	//   * fill. The key deletes when the chain drains; not resident for the run's life. Held by the service, one table.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	58	// * Fills of one run run SERIALLY. Root cause (2026-09-28 review): one run can wait at two holes
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	59	// * (two futures, or two branches), and the model may put both FillWorkflowHole calls in one parallel batch;
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	60	// * between reading entry.scriptText and handing the engine the effective script there is an await (draft minting), so the second
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	61	// * call would splice against PRE-first-fill text and the engine's updateRunScript would overwrite the first body whole.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	62	// * So each fill starts only after the previous one FULLY returns, and reads the script at its own turn; a rejected
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	63	// * (even thrown) predecessor never blocks the next. Different runs never queue each other.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	75	// The chain holds the fact ended, success or failure; key deletes on drain (only if still ours).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	87	/** Fallback name for minting a draft when the run has no name and empty phases (same word as the tool side's fallback). */
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	103	// In-flight reads THIS process's registry: journal running + absent here = another process's (or dead process's) run;
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	104	// this service cannot reach its engine. Point stopped runs at ResumeWorkflowRun -- resume re-reaches the hole and asks again.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	116	// 2. The run's current script (the entry's copy IS the engine's: a fill swaps it synchronously). Read at own turn --
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	117	//    earlier queued fills already made it the effective script including that body.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	133	// 3. Splice + submit-grade analysis (9012 and the rest of the authoring rules live there).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	138	// Model names resolve only against this run's binding table (see unboundFillModelDiagnostics): the table sits on the entry and fills serialize per run,
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	139	// so this is the very table the subagent session creation will consult.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	161	// 4. Stability recheck precedes compile artifacts: compiling (schema synthesis, lowering) a script with shifted ids is wasted work.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	187	// Splice and stability fine yet lowering produced no body for this hole: only analyzer/lowering
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	188	// contract drift. Report as a host fault instead of handing undefined to the engine.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	195	// 5. Hand to the engine (one synchronous step: swap tables, rewrite the effective script, record hole-filled, release the stalled branch). A run without
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	196	//    a draft gets one minted (file header); the path journals with the event.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	230	// 6. Engine accepted: host-side facts follow (script, hole table, phase table must describe one script), then the draft.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	257	/** The pre-splice script's phase table (same projection rule); the baseline phasesAdded compares against. */
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	263	// * In-place draft rewrite (docs/dynamic-workflow/launch.md, "The draft after a fill"): with a draft, rewrite
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	264	// * that file at the same path -- the ONE exception to never-overwrite-behind-the-model; this write is what the model asked for.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	265	// * Best effort: failure logs warn, path unchanged (file exists, content stale, the log says why).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	288	// * A run without a draft mints one by the inline rule (the rule lives in the tool layer, injected via deps); unmintable (not injected/unwritable) returns
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	289	// * undefined -- the fill still succeeds, the reply just lacks a path.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-fill.ts	304	/** The engine rejected the fill: the just-minted draft is unseen; delete it (file header); failure to delete logs only. */
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	2	// Dynamic Workflow Run holes (docs/execution-engine.md, "Holes"): compile artifacts, snapshot projection, diagnostics mapping.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	4	// Holes have three host-side read surfaces: run-launched.holes (which phase stops are open holes), holes[] on snapshot/detail
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	5	// (who waits, who filled), and fill-rejection diagnostics (in-body vs in-draft). All three depend only on
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	6	// compile artifacts (site table) and journal events, never the engine -- its stall table is read by the caller via the control surface.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	7	// Pure synthesis rules hence (no IO, no state), same discipline as dynamic-workflow-run-observation.ts.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	28	// * Snapshot cap on hole entries (contracts DynamicWorkflowRunHole docs: <=32). A site reached in a loop
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	29	// * appears per arrival; beyond are repeat arrivals of the same site -- the first 32 already tell the reader it waits.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	33	/** Placeholder when the type argument is absent (9012 demands explicit type args; only analyzer-bypassing scripts land here). */
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	37	// * One hole's compile-time facts: site id, literal name, type-argument source, the call's script line, and whether currently open.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	38	// * Copied from the site table, not holding it: SiteTable carries the whole AST and the entry lives until run settlement.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	44	/** The hole(...) call's line in the script (1-based). */
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	46	/** No body = open hole; false after fill, with nested in-body holes appearing in the table. */
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	50	/** Site table -> per-hole compile facts (source order, open and filled both). */
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	62	// * run-launched.holes: which phase-table indices are OPEN HOLES (docs/execution-engine.md, "Holes").
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	63	// * Holes stand by name in the phase table (9012 keeps hole names and phase markers distinct), so a name match IS it.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	64	// * No phase table or no open holes -> undefined, whole field absent, same rule as phaseAlongside.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	79	/** The two event kinds the snapshot projection reads; reportItems {limit:0} is this surface's fixed shape (no report rows). */
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	85	/** The snapshot's event read: hole events plus the first run-launched (the phase table's cold source), one typed narrow read. */
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	91	// * From these events read the CURRENTLY EFFECTIVE phase table: the last hole-filled carries the effective script's table; never filled
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	92	// * means run-launched's declaration table. Snapshot and cold-replay before/after neighbors both key off it.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	104	/** readRunHoleEvents' return (sequence ascending). */
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	107	//   * The engine's current stall table; undefined = no live engine in this process (cold row, settled, not yet attached).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	108	//   * waiting is TRUE only when present here: after a process death no promise waits; events alone would report an un-asked
+Apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-holes.ts	109	//   * hole as waiting (docs/execution-engine.md, "The run snapshot").
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-holes.ts	112	/** The effective script's hole-facts table (source of type/line); absent = both withheld. */
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-holes.ts	114	/** The currently effective phase table (source of before/after); absent = both withheld. */
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-holes.ts	119	// * holes[] on snapshot/detail (docs/execution-engine.md, "The run snapshot"): one entry per arrival, arrival order; waiting from the
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-holes.ts	120	// * engine stall table, filled from hole-filled events. Arrivals neither waiting nor filled
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	121	// * (previous life stalled at the hole, process died) do NOT appear -- a resume re-reaches and records a fresh hole-reached,
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	122	// * only then is it waiting again. Zero rows -> empty array; the caller then withholds the whole field.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	164	// * Cold row (no entry here) hole facts: when events show real arrivals and the row has a script, build the site table once over the row's (effective) script;
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	165	// * else undefined. Most runs have no holes, so this compile is pay-on-need. Uncompilable rows
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	166	// * (older facade) also undefined -- a read surface must not throw over a derived field.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	182	// * The hole projection entry shared by snapshot/detail: live entries read own facts/phase tables and the engine stall table via the control surface;
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	183	// * cold rows rebuild from events plus the row's script. An entry with ZERO holes (per compile artifacts) reads NOTHING -- that is most
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	184	// * runs, and getTask is polled every second by the tracker; never pay an event read for an empty field.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	209	/** The hole's before/after neighbors in the phase table (holes stand by name); absent when unlisted or neighborless. */
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	226	// * Diagnostics mapping for rejected fills (docs/dynamic-workflow/launch.md, "The fill file"). The splice inserts the body at
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	227	// * script line insertedAtLine for insertedLines-1 rows (last is the closing brace), each prefixed
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	228	// * with call indent plus two spaces. Diagnostics on body rows tag inFill with body-local coordinates; on the closing-brace row
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	229	// * they map to the call's line; past the insertion point they shift up by insertedLines -- rejection writes nothing, the draft is still
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	230	// * the pre-splice script, and line numbers must point at it.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	275	// * The filled script names models outside this run's binding table -> 9011, one per name, at its first occurrence
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	276	// * (effective-script coordinates; {@link mapFillDiagnostics} translates).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	278	// * Fix rationale (MR !2837 review CR-01): the binding table resolves against the catalog once, at run creation, recorded on run-launched;
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	279	* subagent session creation looks names up there. Fills used to compile only, so a body's new model("accurate") sailed through and the hole
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	280	* released, failing only at subagent start with WorkflowActorModelUnboundError -- a model absent from the approval dialog the user saw.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-holes.ts	281	* The fill confirm dialog lists no models, so bodies must reuse table names; model changes go through AmendWorkflow.
+apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-introspection.ts	4	// dynamic-workflow-run-service.ts hits oxlint's max-lines cap (400), so the two OPTIONAL port members listRuns/
+apps zcode-cli/packages/bootstrap/src app dynamic-workflow-run-introspection.ts	5	// getRunDetail and their pendingQuestions slice move here; the public surface still exports from
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	6	// dynamic-workflow-run-service.ts. Both members join the service object only when the journal has the introspection queries --
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	7	// the absent-means-unimplemented verdict stays in the service (see its introspection field docs).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	66	//   * This process's default concurrency (the service's own implementation). The detail surface uses it for the not-worth-mentioning test
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	67	//   * ({@link runConcurrencyField}). A function, not a number: introspection members are built once at service construction, while the default
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	86	// Fetch one extra row SOLELY to decide truncated; it never enters the result page. Never length === limit:
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	87	// exact-equal would misreport, and a misreport sends the model chasing a nonexistent history page. The same convention
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	88	// already exists in the v4 gateway's event pagination (hasMore).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	99	// Registry complement: in the few microtasks after submit returns and before the engine createRun, the journal has
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	100	// no trace at all. Without this branch a just-launched run would vanish from its own project list.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	115	// A gap-window run is necessarily the newest submitted (only microtasks before the journal row), so order it
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	116	// by submit time desc BEFORE the time_updated-desc journal rows; limit bounds the whole page.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	136	// The gap-window cross-section: one event, zero node rows, hence no phase table, empty roster,
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	137	// health all zero. The only content: pendingQuestionsKnown -- the entry is in this session's hand,
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	138	// the stall table is readable (and this is precisely when a question is MOST likely stalled; see pendingQuestions below).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	150	// The concurrency bound's gap copy (see RunRegistryEntry.maxConcurrency): the row is not landed, but the value was
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	151	// fixed at submit; no reason for the detail surface to pretend not knowing during these microtasks.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	155	// The script-named models' gap copy, same argument.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	159	// Usage has no authority yet: honestly 0; the usage BASELINE is known though (a revised run inherits the predecessor's
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	160	// total, see RunRegistryEntry.inheritedTokens) -- reporting 0 would say "this lineage spent nothing".
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	173	// This gap branch is exactly run-in-flight-journal-row-pending, i.e. when a question is MOST
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	174	// likely stalled -- missing it, a just-started run's blocked actor is invisible model-side.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	176	// Holes and stalled questions, same argument: in the gap the entry is in hand, the engine stall table readable; zero rows = field absent.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	188	// Events are read ONCE: the same sequence
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	189	// first reduces through the cold-replay minting chain into run-panel state, then feeds the situation cross-section with node/actor rows.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	190	// Reading twice pays twice for one dataset, and on long runs this query is the most expensive leg.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	191	// report items read only to the projection's bound (same read as cold replay, see dynamic-workflow-run-replay.ts).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	193	// Actor rows read once, without persona (the whole system prompt is the naturally unbounded field; no reader here).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	198	// The persisted bound (dwf_run.caps_max_concurrency), present only when != default. Deliberately NOT into
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	199	// journalRunSummary -- that is the list row cross-section; a rarely-set field must not widen every row.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	201	// This run's subagent model, present only if set. Not a dwf_run column (no migration, by decision) --
+Apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-introspection.ts	202	// the authority is the run-launched event. Snapshot rule: entry present -> read entry (all three creation paths set it);
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	203	// only cold rows scan event headers once. Like the bound, deliberately not in journalRunSummary: a rarely-set
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	204	// field must not widen every list row.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	208	// This run's script file, present only if recorded. Per-entry same as the subagent model: authority is run-launched
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	209	// (no dwf_run column), entry present -> read it, cold rows scan event headers once; also deliberately
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	210	// not in journalRunSummary -- list rows should not widen for a field only AmendWorkflow uses.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	230	// persona deliberately withheld: the whole system prompt is the port's naturally-unbounded field class.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	239	// The roster reads kind/status/coords only: no results, no report rows.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	251	// Holes (docs/execution-engine.md, "The run snapshot"): same source and projection as the snapshot -- the model-side
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	252	// discovery surface of choice when a hole notification was lost. Cold-row facts rebuild from the row's script (only on real arrivals).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	254	// The artifact cross-section attaches in any state, failed/cancelled included
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	255	// -- a run that died at step 12 still delivered the graph it made en route. Uses the SAME artifactsOf as listArtifacts and the
+Apps zcode-cli/packages/bootstrap/src/app/dynamic-workflow-run-introspection.ts	256	// terminal snapshot: one list everywhere (three merges would eventually fork on
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	257	// does-a-failed-row-count-as-a-version). Zero rows = field absent.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	265	// * getRunDetail's pendingQuestions slice.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	267	// * SAME projection source as the getTask snapshot (the in-memory escalation stall table), deliberately not journal replay: the journal has
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	268	// * raised/resolved events, but who still owes an answer is a live in-process fact -- replayed unpaired
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	269	// * raised events lie once the process died (the stalled deferred died with it).
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	271	// * Zero rows = field absent (no empty array, same as the snapshot): an empty array reads asked-and-answered; absence
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	272	// * reads nobody-waiting.
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	282	/** Zero rows = field absent (same rule as pendingQuestions). */
+apps zcode-cli/packages bootstrap/src app dynamic-workflow-run-introspection.ts	290	// * Whether THIS read can answer are-questions-awaiting, and the answer itself.

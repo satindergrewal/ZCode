@@ -214,6 +214,8 @@ export function createRemoteWorkspaceSessionManager(options: {
   providerProvisioningCoordinator?: ProviderProvisioningEnvironmentCoordinator;
 }) {
   const pendingByRequestKey = new Map<string, PendingConnect>();
+  // Bot-driven /reconnect de-duplication per window+workspace; cleared when the promise settles.
+  const reconnectsByWorkspaceKey = new Map<string, Promise<string>>();
   const pendingProjectNavigations = new Map<
     string,
     {
@@ -1636,6 +1638,64 @@ export function createRemoteWorkspaceSessionManager(options: {
     });
   }
 
+
+  function reconnectBotRemoteWorkspaceSession(
+    win: BrowserWindow,
+    params: {
+      target: RemoteTarget;
+      workspacePath: string;
+      workspaceIdentity: string;
+      requestId?: string;
+    },
+  ): Promise<string> {
+    const existing = Array.from(routesBySessionId.entries()).find(([, route]) => {
+      return (
+        route.webContentsId === win.webContents.id &&
+        route.attachmentState === "attachable" &&
+        route.descriptor.workspacePath === params.workspacePath &&
+        route.descriptor.workspaceIdentity === params.workspaceIdentity &&
+        isSameRemoteTarget(route.descriptor.target, params.target)
+      );
+    });
+    if (existing) return Promise.resolve(existing[0]);
+    const key = `${win.webContents.id}\0${params.workspaceIdentity}`;
+    const pending = reconnectsByWorkspaceKey.get(key);
+    if (pending) return pending;
+    const reconnect = createRemoteWorkspaceSession(win, params.target, params.requestId, params);
+    reconnectsByWorkspaceKey.set(key, reconnect);
+    void reconnect.finally(() => {
+      if (reconnectsByWorkspaceKey.get(key) === reconnect) reconnectsByWorkspaceKey.delete(key);
+    });
+    return reconnect;
+  }
+
+  async function createBotRemoteWorkspaceRuntimePort(
+    win: BrowserWindow,
+    params: { target: RemoteTarget; workspacePath: string; workspaceIdentity: string },
+    _requestId?: string,
+  ): Promise<MessagePortMain> {
+    const routeEntry = Array.from(routesBySessionId.entries()).find(([, route]) => {
+      return (
+        route.webContentsId === win.webContents.id &&
+        route.attachmentState === "attachable" &&
+        route.descriptor.workspacePath === params.workspacePath &&
+        route.descriptor.workspaceIdentity === params.workspaceIdentity &&
+        isSameRemoteTarget(route.descriptor.target, params.target)
+      );
+    });
+    if (!routeEntry) {
+      throw new Error("No remote logical session available for Bot attachment");
+    }
+    return attachRemoteWorkspaceSessionHost({
+      windowId: win.id,
+      remoteSessionId: routeEntry[0],
+      workspacePath: params.workspacePath,
+      workspaceIdentity: params.workspaceIdentity,
+      workspaceKey: params.workspaceIdentity,
+      clientMode: "web-remote-replayable",
+    }).port;
+  }
+
   return {
     prepareProjectWorkspace,
     createRemoteWorkspaceSession,
@@ -1644,6 +1704,8 @@ export function createRemoteWorkspaceSessionManager(options: {
     confirmRendererAttachmentReady,
     reattachRemoteWorkspaceSessionsForWindow,
     hasRemoteWorkspaceSessionForTarget,
+    reconnectBotRemoteWorkspaceSession,
+    createBotRemoteWorkspaceRuntimePort,
     getRemoteConnectionStats,
     disposeRemoteWorkspaceSession,
     disposeRemoteWorkspaceSessionsForWindow,

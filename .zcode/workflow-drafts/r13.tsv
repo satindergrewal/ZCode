@@ -1,0 +1,42 @@
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	11	// Why the ledger: to amend an IN-FLIGHT predecessor, amend aborts it, awaits its own settlement promise, then
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	12	// counts the predecessor session's messages, taking that as the continuation point (inFlight.messageBoundary). But
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	13	// dispose() is synchronous: for a session with an in-flight turn it only hangs state.turn.then(close, close),
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	14	// without waiting, and the engine settles immediately after cancelAsk. So "settlement resolved" does not imply
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	15	// the aborted turn finished its tail: the count at that instant may miss a message or catch a half-landed part.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	16	// Completed prefixes are unaffected -- their boundary journaled at ask settlement.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	18	// So at dispose the driver records each session's still-in-flight turns; amend later asks once
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	19	// which sessions have gone quiet, and negotiates continuation only for those.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	21	// NOT a race masked by a timeout: a session still landing at the deadline is not treated as quiet; it merely gets no
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	22	// inFlight -- the pre-feature behavior (drop the in-flight transcript, restart the ask from the complete prefix). Rather lose
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	23	// one optimization than truncate a transcript with a moving count.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	26	// The one thing this gate cannot cover (verified 2026-09-19; accepted by decision)
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	28	// core's turn mainline fully awaits: on abort it awaits abandon(cancelled)
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	29	// (core/src/runtime/methods/turn-model-step.ts:365), persistCancelledStreamSnapshot (:372)
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	30	// and persistAssistantMessage (:401), so this gate's turn-landed does imply those writes.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	32	// What escapes: streaming-tool PARTS, two roads, both count-independent:
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	33	//   1. :633's throwIfTurnAborted runs OUTSIDE abandon's try/catch (drain() at :646), so an abort arriving
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	34	//      in the stream-end->drain window bypasses abandon and drops the in-flight streaming-tool handle;
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	35	//   2. abandon() itself waits only 250ms (streaming-tool-coordinator.ts:38, :121).
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	36	// Both let an already-persisted assistant message grow one more part AFTER this gate releases
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	37	// (:253 pending part, :294 running part). Unwaitable: those handles are detached from the awaited
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	38	// promise; nothing to await -- not a strictness question.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	4	// Two concerns, one module: they are two faces of the same instant. dispose does NOT wait for in-flight turns -- the quiet ledger
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	40	// Why acceptable: the COUNT happens at amend; the COPY at the successor's first dispatch
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	41	// (workflow-actor-transcript.ts seedActorTranscript reads parts too, by messageCount).
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	42	// A part landing in between is copied verbatim; only parts still absent at copy-time are lost. Both shapes rehydrate
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	43	// normally (core/src/agent/session-history-hydrator.ts):
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	44	//   - part present but pending/running: the hydrator branches only for completed/error; everything else
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	45	//     falls to :189's INTERRUPTED_TOOL_RESULT, so pending and running share one road;
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	46	//   - part absent entirely: the assistant's tool calls come from PRESENT parts (:173 addAssistant),
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	47	//     so no result-less tool_use appears; and an assistant with no body, reasoning, tool part or
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	48	//     token baseline is skipped whole (:162), leaving no empty message.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	49	// Neither shape yields provider-illegal history (no tool_use without result, no empty assistant). Also, part states upsert on the SAME part id
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	5	// exists to record exactly that. The release orchestration ({@link releaseActorSessions}) registers whether turns are still
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	50	// (adapters storage/session-store/repositories/messages.ts savePart, on conflict(id) do update),
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	51	// not append, so a late part never changes the message count -- no boundary moves.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	54	// Fix 1 belongs in core (move that throwIfTurnAborted inside abandon's guard), not here.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	6	// writing into the ledger; no second observation point between the two.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	8	// See apps/zcode-cli/packages/dynamic-workflow/docs/execution-engine.md, Amend-resume:
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	9	// the What is imported and Tool contract and refusals rows.
+apps zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	95	// * Mints a session-quiet ledger. Pure memory, no IO; clock injectable so tests never sleep.
+apps/zcode-cli/packages/bootstrap/src/app/workflow-driver-quiescence.ts	2	// AgentRuntime-backed WorkflowDriver: session release at dispose and the quiet ledger.
