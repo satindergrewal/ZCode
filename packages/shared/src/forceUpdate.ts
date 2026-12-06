@@ -116,6 +116,18 @@ export function compareSemverVersions(leftVersion: string, rightVersion: string)
   return comparePrerelease(left.prerelease, right.prerelease);
 }
 
+// Fork builds append a numeric revision to the base release (`3.15.1-30` means v3.15.1
+// plus 30 commits; see resolveForkVersion in packages/desktop/scripts/build-metadata.mjs).
+// Strict semver ranks every prerelease below its own release, so that suffix makes a newer
+// fork build compare as older than a minimum equal to its own base version and trips the
+// startup gate on every launch. The suffix is a commit count, not a prerelease: drop a
+// trailing purely numeric single segment before the gate comparison. Alphanumeric or
+// multi-segment prereleases (for example 4.0.0-beta.1) keep strict semver ordering.
+function stripForkRevisionSuffix(version: string): string {
+  const match = version.trim().replace(/^v/i, "").match(/^(\d+\.\d+\.\d+)-\d+$/);
+  return match?.[1] ?? version;
+}
+
 export function resolveForceUpdateRequirement(params: {
   currentVersion: string;
   forceUpdate?: ForceUpdateConfig | null;
@@ -125,7 +137,10 @@ export function resolveForceUpdateRequirement(params: {
     return null;
   }
 
-  const comparison = compareSemverVersions(params.currentVersion, minimalVersion);
+  const comparison = compareSemverVersions(
+    stripForkRevisionSuffix(params.currentVersion),
+    minimalVersion,
+  );
   if (comparison === null || comparison >= 0) {
     return null;
   }

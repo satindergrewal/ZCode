@@ -86,4 +86,48 @@ describe("forceUpdate", () => {
       }),
     ).toBeNull();
   });
+
+  it("fork revision suffix on the same base version does not trigger the gate", () => {
+    // Fork builds carry a numeric commit-count suffix (3.15.1-30 = v3.15.1 plus 30 commits).
+    // Strict semver would rank it below the plain release and gate every startup.
+    expect(
+      resolveForceUpdateRequirement({
+        currentVersion: "3.15.1-30",
+        forceUpdate: { minimalVersion: "3.15.1" },
+      }),
+    ).toBeNull();
+    expect(
+      resolveForceUpdateRequirement({
+        currentVersion: "v3.15.1-30",
+        forceUpdate: { minimalVersion: "3.15.1" },
+      }),
+    ).toBeNull();
+  });
+
+  it("fork revision suffix on an older base version still triggers the gate", () => {
+    expect(
+      resolveForceUpdateRequirement({
+        currentVersion: "3.15.0-30",
+        forceUpdate: { minimalVersion: "3.15.1" },
+      }),
+    ).toEqual({
+      currentVersion: "3.15.0-30",
+      minimalVersion: "3.15.1",
+    });
+  });
+
+  it("alphanumeric prerelease versions still gate by strict semver", () => {
+    expect(
+      resolveForceUpdateRequirement({
+        currentVersion: "4.0.0-beta.1",
+        forceUpdate: { minimalVersion: "4.0.0" },
+      }),
+    ).toEqual({
+      currentVersion: "4.0.0-beta.1",
+      minimalVersion: "4.0.0",
+    });
+    // The raw comparator keeps strict semver ordering; only the gate resolver
+    // special-cases the fork revision suffix.
+    expect(compareSemverVersions("3.15.1-30", "3.15.1")).toBeLessThan(0);
+  });
 });
