@@ -1,6 +1,29 @@
 # Fork merge plan and survival ledger — upstream v4.0.0
 
-Status: in progress on branch `merge-upstream-v4.0.0`.
+Status: MERGED AND BUILT on branch `merge-upstream-v4.0.0` (2026-12-07 ~05:00 NZDT).
+
+## Outcome
+
+- Merge commit 477d3d82; follow-ups 0c0b8591 (bot-remote/mission surfaces),
+  662de6e1 (docs/test reconciliation), 2bfbde7f (CLI pkg mcpPort/queue/slash fixes + dist refresh).
+- Gates: workspace `pnpm typecheck` 0 errors; `pnpm lint` 0 errors; `pnpm architecture:check` clean;
+  root vitest 180 files / 1160 tests all green; privacy posture verified (no
+  config/private/build-defaults.json -> ARMS/telemetry/auto-update compile OFF;
+  ZCODE_TELEMETRY_ENABLED=false; agent OTLP build-disabled).
+- Artifact: packages/desktop/dist/ZCode-4.0.0-44-mac-arm64.dmg (unsigned local build, as before).
+- CLI packages typecheck clean (tsc per package) after dist rebuild.
+
+## Known remainder (next session, fresh eyes)
+
+1. apps/zcode-cli/packages/core vitest: 3683 passing; failures concentrated in
+   runtime-tool-loop / runtime-command-queue integration files; one reproducible
+   microtask spin (`PromiseFulfillReactionJob` chain, CPU-bound, no timeout) when
+   tests/runtime-tool-loop.test.ts runs standalone. Suspect interplay between upstream's
+   promotion-lease/offPeak path and fork mission hooks under test fakes. Needs
+   single-step debugging with the sample flame (uv__run_timers -> RunMicrotasks).
+2. Full E2E suite not run (desktop e2e infra) — runtime smoke pending on the new DMG.
+3. Upstream Chinese comments remain in upstream-authored regions (per agreed policy).
+
 Baseline tag: `fork-v3.15.1-31` (fork state before merge; upstream base aac47556 = v3.15.1).
 Upstream target: `upstream/main` = a4b44451 = v4.0.0 (squashed release commits
 v3.17.1, v3.17.2, v3.18.x, v4.0.0; 8 commits, ~14.3k files).
