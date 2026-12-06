@@ -8,11 +8,12 @@ const SUPPORTED_DESKTOP_PLATFORM_KEYS = [
   "win32-x64",
 ];
 
-// sharp 通过 optionalDependencies 分发全平台二进制变体。electron-builder 26.17 的
-// pnpm 收集器按 lockfile 全平台图收包，会把 darwin/linux/异架构 win32 变体（Mach-O/ELF，
-// 约 110MB 未压缩）全部带进 app.asar：既撑大安装包，又会被 signApp 送进 Windows 签名
-// 触发 0x8010006a 连锁失败（2026-10-26 CI 实况，签名钩子已按 PE 魔数跳过）。
-// 每个目标平台只保留运行时实际解析的一组变体。
+// sharp ships every platform's binary variant via optionalDependencies. electron-builder
+// 26.17's pnpm collector follows the lockfile's all-platform graph and drags the darwin/linux
+// and wrong-arch win32 variants (Mach-O/ELF, ~110MB uncompressed) into app.asar: it bloats the
+// installer and signApp feeds them to Windows signing, triggering the 0x8010006a cascade
+// (2026-10-26 CI incident; the signing hook now skips non-PE files by magic).
+// Keep only the variant set the runtime actually resolves per target platform.
 const SHARP_VARIANT_PACKAGES = [
   "sharp-win32-x64",
   "sharp-win32-arm64",
@@ -41,7 +42,7 @@ const SHARP_VARIANTS_BY_PLATFORM = {
 
 function assertSupportedTargetPlatformKey(targetPlatformKey) {
   if (!SUPPORTED_DESKTOP_PLATFORM_KEYS.includes(targetPlatformKey)) {
-    throw new Error(`不支持的桌面目标平台: ${targetPlatformKey}`);
+    throw new Error(`Unsupported desktop target platform: ${targetPlatformKey}`);
   }
 }
 
@@ -68,19 +69,19 @@ export function createDesktopNativePackagePrunePatterns(targetPlatformKey) {
     ...keyringVariants
       .filter((name) => name !== keyringPlatformPackage(targetPlatformKey))
       .map((name) => `!node_modules/${name}/**`),
-    // PDF 预览已经由 Vite 打进 renderer，pdfjs-dist 的 Canvas optional dependency
-    // 只服务 Node 渲染；pnpm 跨平台安装的 8 套 Canvas native 不应带进桌面安装包。
+    // PDF preview is bundled into the renderer by Vite; pdfjs-dist's optional Canvas dep only
+    // serves Node-side rendering, so the 8 pnpm cross-platform Canvas natives must stay out of the package.
     "!node_modules/@napi-rs/canvas/**",
     "!node_modules/@napi-rs/canvas-*/**",
-    // Linux prebuild 会在 beforePack 复制进 node-pty；源平台包本身不属于桌面运行时。
+    // Linux prebuilds are copied into node-pty during beforePack; source platform packages are not desktop runtime.
     "!node_modules/@lydell/node-pty-*/**",
-    // 桌面运行时统一使用目标 prebuild，禁止把安装机现场编译物或 ABI bin 缓存带进跨平台包。
+    // Desktop runtime uses target prebuilds only; never ship packaging-host builds or ABI bin caches cross-platform.
     "!node_modules/node-pty/build/**",
     "!node_modules/node-pty/bin/**",
     ...SUPPORTED_DESKTOP_PLATFORM_KEYS.filter((key) => key !== targetPlatformKey).map(
       (key) => `!node_modules/node-pty/prebuilds/${key}/**`,
     ),
-    // 裁剪非目标平台的 @img/sharp 变体；目标平台变体由下方违规检查兜底确认。
+    // Prune non-target @img/sharp variants; the violation check below backstops the target set.
     ...SHARP_VARIANT_PACKAGES.filter(
       (name) => !SHARP_VARIANTS_BY_PLATFORM[targetPlatformKey].includes(name),
     ).map((name) => `!node_modules/@img/${name}/**`),
@@ -100,7 +101,7 @@ export function parseAsarListWithPackState(output) {
     .map((line) => {
       const match = /^(pack|unpack)\s*:\s*(.+)$/.exec(line);
       if (!match) {
-        throw new Error(`无法解析 asar pack state: ${line}`);
+        throw new Error(`Cannot parse asar pack state: ${line}`);
       }
       return { packState: match[1], path: normalizeAsarPath(match[2]) };
     });
@@ -123,28 +124,28 @@ export function findDesktopNativePackageViolations(entries, targetPlatformKey) {
       path.startsWith("/node_modules/@napi-rs/canvas/") ||
       path.startsWith("/node_modules/@napi-rs/canvas-")
     ) {
-      violations.push(`不应打包 renderer 无需的 Canvas native: ${path}`);
+      violations.push(`Canvas native not needed by the renderer must not be packaged: ${path}`);
       continue;
     }
 
     const keyringMatch = /^\/node_modules\/(@napi-rs\/keyring-[a-z0-9-]+)(?:\/|$)/.exec(path);
     if (keyringMatch && keyringMatch[1] !== keyringPlatformPackage(targetPlatformKey)) {
-      violations.push(`keyring 包含非目标平台变体: ${keyringMatch[1]}`);
+      violations.push(`keyring carries a non-target-platform variant: ${keyringMatch[1]}`);
       continue;
     }
 
-    // 裁剪规则漏网或收集器行为回退时，非目标平台的 @img/sharp 变体必须在这里 fail-closed。
+    // When a prune rule leaks or the collector regresses, non-target @img/sharp variants must fail closed here.
     const sharpVariantMatch = /^\/node_modules\/@img\/(sharp-[a-z0-9-]+)(?:\/|$)/.exec(path);
     if (
       sharpVariantMatch &&
       !SHARP_VARIANTS_BY_PLATFORM[targetPlatformKey].includes(sharpVariantMatch[1])
     ) {
-      violations.push(`sharp 包含非目标平台变体: ${sharpVariantMatch[1]} ${path}`);
+      violations.push(`sharp carries a non-target-platform variant: ${sharpVariantMatch[1]} ${path}`);
       continue;
     }
 
     if (path.startsWith("/node_modules/@lydell/node-pty-")) {
-      violations.push(`不应打包仅用于准备 prebuild 的平台源包: ${path}`);
+      violations.push(`Platform source used only to prepare prebuilds must not be packaged: ${path}`);
       continue;
     }
 
@@ -152,18 +153,18 @@ export function findDesktopNativePackageViolations(entries, targetPlatformKey) {
       path.startsWith("/node_modules/node-pty/build/") ||
       path.startsWith("/node_modules/node-pty/bin/")
     ) {
-      violations.push(`不应打包安装机生成的 node-pty 产物: ${path}`);
+      violations.push(`Packaging-host-built node-pty artifact must not be packaged: ${path}`);
       continue;
     }
 
     const nodePtyPrebuildMatch = /^\/node_modules\/node-pty\/prebuilds\/([^/]+)/.exec(path);
     if (nodePtyPrebuildMatch && nodePtyPrebuildMatch[1] !== targetPlatformKey) {
-      violations.push(`node-pty 包含非目标平台 prebuild: ${path}`);
+      violations.push(`node-pty carries a non-target-platform prebuild: ${path}`);
       continue;
     }
 
     if (isNativeRuntimeFile(path, targetPlatformKey) && packState !== "unpack") {
-      violations.push(`native 文件仍作为 packed payload 留在 app.asar: ${path}`);
+      violations.push(`Native file still packed into app.asar payload: ${path}`);
     }
   }
 

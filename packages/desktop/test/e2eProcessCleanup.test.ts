@@ -548,7 +548,12 @@ describe("desktop e2e runner waits", () => {
       ["--import", "tsx", "--input-type=module", "--eval", script],
       { cwd: fileURLToPath(new URL(".", import.meta.url)), encoding: "utf8", timeout: 30_000 },
     );
-    expect(result.stderr).toBe("");
+    // Node 26 emits an unconditional module.register deprecation warning on stderr; assert the
+    // runner itself stayed quiet by ignoring that env-level noise.
+    const stderrLines = result.stderr.split("\n").filter(
+      (line) => line.trim().length > 0 && !line.includes("[DEP0205]") && !line.startsWith("(Use `node"),
+    );
+    expect(stderrLines).toEqual([]);
     expect(result.status).toBe(3);
   });
 });

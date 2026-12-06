@@ -126,6 +126,8 @@ describe("NSIS old uninstaller cleanup protection", () => {
     expect(patchNsisInstallUtilSource(source.replaceAll("\n", "\r\n"))).toContain(
       "customOldUninstallPrepare\r\n",
     );
-    expect(() => patchNsisInstallUtilSource("unknown template")).toThrow("缺少预期锚点");
+    expect(() => patchNsisInstallUtilSource("unknown template")).toThrow(
+      "missing expected anchor: old uninstaller preparation",
+    );
   });
 });
