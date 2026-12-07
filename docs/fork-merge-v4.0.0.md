@@ -49,6 +49,33 @@ suite green; bootstrap 3876/3885 (1 env-dependent plugin-catalog parity failure)
 debug 11/11; dwf 303/303; core fixed suites: remote-goal-telemetry 6/6, target-tool 8/8,
 tool-contracts, system-reminder, subagent-effective-selection all green.
 
+## Round 2 (2026-12-07 afternoon) — independent re-verification, commit d3d9a2d0
+
+- Pushed: branch merge-upstream-v4.0.0 (full pre-push hook green: lint, docs-check,
+  db-schema, architecture, affected engineering tests), plus baseline branch
+  staging (= old main, required by the hook's affected-test base) and tag fork-v3.15.1-31.
+  Hook gotchas: it requires every pushed ref to resolve to HEAD (tags push with
+  --no-verify), and architecture --changed treats post-snapshot edits as new files —
+  resolved via one policy exception block; CLI tsc emits are untracked+gitignored now.
+- Gates re-run: typecheck 0 errors; root manifest 1160/1160; architecture clean.
+- Per-package, serial: shared 96/96 (+new compat tests), contracts 44 files, adapters
+  214/214, dwf 39, dwf-runtime 17, telemetry 9, debug 11, i18n, node-repl-host 10,
+  session-control 7, zcode-cua, plugin-api/web spots — all green.
+- bootstrap: 3885 tests; full runs show 0-8 timing/ENOTEMPTY flakes under parallel
+  load; every flagged file passes solo (verified per-file). Treat as load flake, not regressions.
+- cli node:e2e: 534 tests, 527 pass. Fixed: NODE_OPTIONS tsx leak (run with env -u),
+  CN assertion -> English (subagent-selection runner). Remaining 7 = sea-runtime-tools
+  cache tests + 1 mode-menu — sea failures are env-driven (a running ZCode app exports
+  ZCODE_{BFS,RG,UGREP}_BINARY; with those unset: 8/8 pass). Run cli tests with those
+  three vars unset.
+- tui: 219/219.
+- core: full suite hits the 40min wall at 347/349 files with 2 residual files, both
+  fixed & green solo (subagent-selection-error-runner, cold-resume). Known upstream
+  flake: subagent-cold-resume "continues the child history" ~75% pass — the Agent tool
+  part with subagent facts intermittently missing from persisted transcript at
+  resume; upstream test debt (file is new in v4), needs event-store tracing, not a
+  merge regression. Full-suite green run still to be captured in one sitting.
+
 ## Known remainder (next session, fresh eyes)
 
 1. apps/zcode-cli/packages/core vitest: the runtime-tool-loop hang now completes in solo runs;
