@@ -28,3 +28,7 @@ vendor
 # Runtime artifact: sqlite migration test backups fall back to the package root
 # when a fixture uses a relative dbPath (dataRoot resolves to the cwd).
 packages/adapters/backup/
+
+# tsc in-place emits for the CLI's no-outDir tsconfig; tsx resolves .js imports to .ts sources.
+packages/*/src/**/*.js
+packages/*/src/**/*.js.map

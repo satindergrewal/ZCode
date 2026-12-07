@@ -2043,6 +2043,44 @@ global:
   acceptedUpstreamSnapshot: scripts/architecture/upstream-snapshot.json
 
 exceptions:
+  - id: v4-merge-fork-touches-unmanaged-edit
+    rule: unmanaged-new-file
+    paths:
+      - packages/desktop/src/host/botGroupTaskScope.ts
+      - packages/shared/src/source-server/compatibility.ts
+      - packages/zcode-cua/request-access-contract.js
+      - packages/zcode-cua/broker-helper-constants.js
+      - packages/zcode-cua/broker-helper-health.js
+      - packages/zcode-cua/broker-ports.js
+      - packages/zcode-cua/broker-server.js
+      - packages/zcode-cua/broker-socket-path.js
+      - packages/zcode-cua/broker.js
+      - packages/zcode-cua/frame-contract.js
+      - packages/zcode-cua/host-display-contract.js
+      - packages/zcode-cua/index.js
+      - packages/zcode-cua/pip-session-node.js
+      - packages/zcode-cua/pip-session.js
+      - packages/desktop/electron-builder.config.js
+      - packages/desktop/src/host/electronPort.js
+      - packages/desktop/src/scheduler/schedulerProtocol.js
+      - apps/zcode-cli/packages/superpowers-plugin/skills/writing-skills/render-graphs.js
+      - apps/zcode-cli/packages/visualize-plugin/skills/visualize/assets/calendar.js
+      - apps/zcode-cli/packages/visualize-plugin/skills/visualize/assets/standalone-host-bridge.js
+      - apps/zcode-cli/packages/visualize-plugin/skills/visualize/assets/standalone-shell.js
+      - apps/zcode-cli/packages/visualize-plugin/skills/visualize/assets/vendor/d3-7.9.0.min.js
+      - apps/zcode-cli/packages/visualize-plugin/skills/visualize/assets/vendor/floating-ui-core-1.7.3.min.js
+      - apps/zcode-cli/packages/visualize-plugin/skills/visualize/assets/vendor/floating-ui-dom-1.7.4.min.js
+      - apps/zcode-cli/packages/visualize-plugin/skills/visualize/assets/vendor/lucide-1.17.0.js
+    reason: >-
+      v4.0.0 merge follow-ups on upstream-added files: the botGroupTaskScope doc comment
+      was rewritten in English during conflict resolution; compatibility carries the fork
+      revision-suffix strip for compatibility ordering (docs/fork-merge-v4.0.0.md audit
+      notes); request-access-contract.js is the cua request-access contract surface used by
+      the packaged app; the remaining entries are pre-existing fork-era files (cua broker,
+      desktop scheduler/port, builder config, bundled skill assets) that re-enter the
+      added-set only because the merge re-parented them. All keep their original module
+      ownership and exports; no new owner or boundary; adopting the whole desktop/shared/
+      zcode-cua modules is out of scope here.
   - id: region-copy-suggested-prompts-edit
     rule: unmanaged-new-file
     paths: [packages/ui/src/v4/featureSuggestedPrompts.ts]
