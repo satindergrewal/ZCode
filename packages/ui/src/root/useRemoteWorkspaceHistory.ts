@@ -31,6 +31,9 @@ import {
   stripRemoteTargetSecrets,
 } from "@zcode/shared";
 import type { IServiceAccessor } from "@zcode/services";
+import type { BotRemoteWorkspaceReconnectedEvent } from "@zcode/shared";
+import { refreshRemotePinnedTasksForSession } from "@/store/remotePinnedTaskStore.js";
+import { refreshRemoteTimelineTasksForSession } from "@/store/remoteTimelineTaskStore.js";
 import {
   bindRemoteWorkspaceIdentity,
   bindRemoteWorkspacePath,
@@ -49,6 +52,7 @@ import {
   getRemoteWorkspaceSessionEntries,
   projectRemoteWorkspaceSessionIdentityAliases,
   removeRemoteWorkspaceSessionEntries,
+  buildRemoteWorkspaceIdentity,
 } from "@/lib/remoteWorkspaceHistory.js";
 import { getErrorMessage } from "@/lib/errorMessage.js";
 import { logger } from "@/logger.js";
@@ -202,6 +206,20 @@ type BoundRemoteWorkspaceScope = Pick<
   BindRemoteWorkspaceSessionContextResult,
   "workspacePath" | "workspaceIdentity" | "previousWorkspaceIdentity" | "workspacePurpose"
 >;
+
+export function resolveBotRemoteWorkspaceReconnectedIdentity(params: {
+  event: Pick<BotRemoteWorkspaceReconnectedEvent, "workspaceIdentity">;
+  resolvedWorkspacePath: string;
+  target: BotRemoteWorkspaceReconnectedEvent["target"];
+}): string {
+  const eventWorkspaceIdentity = params.event.workspaceIdentity.trim();
+  if (eventWorkspaceIdentity) {
+    // Bugfix: bot task/stream broadcasts keep the workspaceIdentity captured in the bot context.
+    // Recomputing it from the canonical path would subscribe the UI tab to another key and filter remote results away.
+    return eventWorkspaceIdentity;
+  }
+  return buildRemoteWorkspaceIdentity(params.resolvedWorkspacePath, params.target);
+}
 
 export function shouldPersistRemoteWorkspaceFailure(params: {
   pendingReconnectRequestIds: ReadonlyMap<string, string>;
@@ -2049,6 +2067,75 @@ export function useRemoteWorkspaceHistory({
     ],
   );
 
+  const handleBotRemoteWorkspaceReconnected = useCallback(
+    async (event: BotRemoteWorkspaceReconnectedEvent) => {
+      if (!canUseRemoteWorkspace) {
+        return;
+      }
+
+      const sessionId = event.sessionId.trim();
+      if (!sessionId) {
+        return;
+      }
+
+      try {
+        await waitForRemoteWorkspaceSessionReady(sessionId);
+        const remoteSession = getRemoteWorkspaceSession(sessionId);
+        if (!remoteSession) {
+          throw new Error(`Remote workspace session not found: ${sessionId}`);
+        }
+        if (!remoteSession.target) {
+          // Bugfix: bot reconnection events come from main/host and must carry a persistable target.
+          // Web-relay bridged sessions have no target and never enter the remote-history reconnect branch.
+          throw new Error(`Remote workspace session missing its connection target: ${sessionId}`);
+        }
+        const resolvedWorkspacePath = await resolveRemoteWorkspaceCanonicalPath(
+          sessionId,
+          event.workspacePath,
+        );
+        const resolvedWorkspaceIdentity = resolveBotRemoteWorkspaceReconnectedIdentity({
+          event,
+          resolvedWorkspacePath,
+          target: remoteSession.target,
+        });
+
+        bindRemoteWorkspacePath(resolvedWorkspacePath, sessionId);
+        bindRemoteWorkspaceIdentity(resolvedWorkspaceIdentity, sessionId);
+        // Bugfix: a bot-triggered remote reconnect happens in main/host, never through the sidebar React flow.
+        // On the main success event, bind the created session back onto tab and remote history; only then does the UI flip to connected.
+        tabStoreApi.getState().ensureWorkspaceTab(resolvedWorkspacePath, {
+          remoteSessionId: sessionId,
+          remoteTarget: remoteSession.target,
+          workspaceIdentity: resolvedWorkspaceIdentity,
+        });
+        await commitRemoteWorkspaceSessionMutation(
+          buildRemoteWorkspaceSessionMutation({
+            remoteSessions: remoteWorkspaceSessionsRef.current,
+            workspacePath: resolvedWorkspacePath,
+            workspaceIdentity: resolvedWorkspaceIdentity,
+            target: remoteSession.target,
+            lastConnectionStatus: "connected",
+            touchOpenedAt: true,
+          }),
+        );
+      } catch (error) {
+        logger.warn("[Root] Failed to sync UI state after the bot remote reconnect", {
+          sessionId,
+          workspacePath: event.workspacePath,
+          workspaceIdentity: event.workspaceIdentity,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    },
+    [
+      canUseRemoteWorkspace,
+      commitRemoteWorkspaceSessionMutation,
+      resolveRemoteWorkspaceCanonicalPath,
+      tabStoreApi,
+      waitForRemoteWorkspaceSessionReady,
+    ],
+  );
+
   const handleRemoteWorkspaceSessionClosed = useCallback(
     async (event: RemoteSessionClosedEvent) => {
       const sessionId = event.sessionId.trim();
@@ -2264,6 +2351,12 @@ export function useRemoteWorkspaceHistory({
       void handleRemoteWorkspaceSessionClosed(event);
     });
   }, [handleRemoteWorkspaceSessionClosed, platform]);
+
+  useEffect(() => {
+    return platform.onBotRemoteWorkspaceReconnected?.((event) => {
+      void handleBotRemoteWorkspaceReconnected(event);
+    });
+  }, [handleBotRemoteWorkspaceReconnected, platform]);
 
   useEffect(() => {
     return (

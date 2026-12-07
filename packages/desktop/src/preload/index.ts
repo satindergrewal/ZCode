@@ -86,6 +86,7 @@ import type {
   RendererHeapSample,
   PostUpdateReleaseNotesPayload,
   RemoteSessionClosedEvent,
+  BotRemoteWorkspaceReconnectedEvent,
   RemoteSessionReconnectedEvent,
   UpdateCheckResultPayload,
   UpdateStatePayload,
@@ -425,6 +426,12 @@ contextBridge.exposeInMainWorld("zcode", {
   onRemoteSessionReconnected: (callback: (event: RemoteSessionReconnectedEvent) => void) => {
     const handler = (_event: unknown, payload: unknown) =>
       callback(payload as RemoteSessionReconnectedEvent);
+    ipcRenderer.on(PlatformChannels.RemoteSessionReconnected, handler);
+    return () => ipcRenderer.removeListener(PlatformChannels.RemoteSessionReconnected, handler);
+  },
+  onBotRemoteWorkspaceReconnected: (callback: (event: BotRemoteWorkspaceReconnectedEvent) => void) => {
+    const handler = (_event: unknown, payload: unknown) =>
+      callback(payload as BotRemoteWorkspaceReconnectedEvent);
     ipcRenderer.on(PlatformChannels.RemoteSessionReconnected, handler);
     return () => ipcRenderer.removeListener(PlatformChannels.RemoteSessionReconnected, handler);
   },

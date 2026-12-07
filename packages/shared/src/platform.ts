@@ -913,8 +913,8 @@ export interface IPlatformService {
   /** 订阅 Source transport 自动重连后的 logical session 换代事件。 */
   onRemoteSessionReconnected?(handler: (event: RemoteSessionReconnectedEvent) => void): () => void;
 
-  /** Subscribe to bot-triggered remote workspace reconnect success; returns a disposer */
-  onBotRemoteWorkspaceReconnected(
+  /** Subscribe to bot-triggered remote workspace reconnect success; returns a disposer. Desktop-only relay; web has no local bot host. */
+  onBotRemoteWorkspaceReconnected?(
     handler: (event: BotRemoteWorkspaceReconnectedEvent) => void,
   ): () => void;
 
