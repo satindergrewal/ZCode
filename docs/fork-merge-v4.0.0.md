@@ -13,15 +13,50 @@ Status: MERGED AND BUILT on branch `merge-upstream-v4.0.0` (2026-12-07 ~05:00 NZ
 - Artifact: packages/desktop/dist/ZCode-4.0.0-44-mac-arm64.dmg (unsigned local build, as before).
 - CLI packages typecheck clean (tsc per package) after dist rebuild.
 
+## Audit pass (2026-12-07, second session) — commits 2257bc24 + 979721df
+
+Satinder ordered a full recheck. Findings and fixes:
+
+1. FALSE claims corrected: the root vitest run covers ONLY scripts/engineering-test-files.json
+   (desktop + scripts). shared/ui/services/cli never ran in any gate. Each package suite was run
+   explicitly during the audit; never quote the root-vitest number as full coverage again.
+2. Upstream's sync silently deleted packages/shared/test/forceUpdate.test.ts (fork gate
+   regression tests) and remoteAppConfig.test.ts. Restored from fork-v3.15.1-31.
+3. Same-class bug as the gate fix, live in v4 code: source-server compatibility ranked fork
+   4.0.0-44 below plain 4.0.0 (prerelease ordering). stripForkRevisionSuffix now applied in the
+   compatibility comparator; regression tests in sourceServerCompatibility.test.ts.
+4. bootstrap workflow-artifact-publish dropped contentType from the version record (24 test
+   failures). Restored; the locally decided MIME rides to the caller.
+5. core submit-result entry lost runtimeInputSchema (v2 common-contract violation). Restored.
+6. contracts target verifier lost two fork clauses (documented-blocker, independent-
+   impossibility) in the merge. Re-applied; tests assert them.
+7. mission surface: runtime-command-queue keeps every-prompt continuation, now carrying v4
+   input-origin telemetry; mission_continuation restored to the system-reminder persisted list
+   and test fixtures; queue tests reconciled to fork promotion semantics.
+8. BOT RECONNECT UI CHAIN (biggest miss): v4's UI rewrite deleted remotePinnedTaskStore,
+   remoteTimelineTaskStore, the renderer/preload/globals bridge for
+   BotRemoteWorkspaceReconnected, and the history-hook handler + identity resolver — the
+   desktop would never flip a bot-reconnected workspace to connected. All restored against v4
+   shapes; the listener is optional on IPlatformService (web has no local bot host). Chain
+   verified present in the built renderer bundle.
+9. Test debt reconciled to fork reality: EN source strings (debug/analyzer, cli plan-mode goal
+   message, provider-registry errors), telemetry tests assert the build-disabled OTLP
+   passthrough, lowering snapshots regenerated, Node 26 module.register deprecation tolerated.
+10. adapters/backup/ is a runtime test artifact (cwd-fallback migration backups) — gitignored.
+
+Post-audit gates: typecheck 0 errors; lint 0 errors; architecture clean; shared 96/96; ui spot
+suite green; bootstrap 3876/3885 (1 env-dependent plugin-catalog parity failure); telemetry 4/4;
+debug 11/11; dwf 303/303; core fixed suites: remote-goal-telemetry 6/6, target-tool 8/8,
+tool-contracts, system-reminder, subagent-effective-selection all green.
+
 ## Known remainder (next session, fresh eyes)
 
-1. apps/zcode-cli/packages/core vitest: 3683 passing; failures concentrated in
-   runtime-tool-loop / runtime-command-queue integration files; one reproducible
-   microtask spin (`PromiseFulfillReactionJob` chain, CPU-bound, no timeout) when
-   tests/runtime-tool-loop.test.ts runs standalone. Suspect interplay between upstream's
-   promotion-lease/offPeak path and fork mission hooks under test fakes. Needs
-   single-step debugging with the sample flame (uv__run_timers -> RunMicrotasks).
+1. apps/zcode-cli/packages/core vitest: the runtime-tool-loop hang now completes in solo runs;
+   audit fixed its root causes in the mock contract and mission hooks. Re-run the full core suite
+   standalone as the FIRST task next session and reconcile any residue.
 2. Full E2E suite not run (desktop e2e infra) — runtime smoke pending on the new DMG.
+   4. Final artifact: ZCode-4.0.0-47-mac-arm64.dmg supersedes -44 (-44 predates every audit
+   fix). Runtime smoke, main merge, and push remain Satinder-gated.
 3. Upstream Chinese comments remain in upstream-authored regions (per agreed policy).
 
 Baseline tag: `fork-v3.15.1-31` (fork state before merge; upstream base aac47556 = v3.15.1).
